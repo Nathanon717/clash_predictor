@@ -1,0 +1,39 @@
+# vocab.py — the single source of truth for tokens.
+#
+# Built from cards.json (regenerate with `python refresh_cards.py`). Any model's
+# input/output dimension is `vocab_size`; `vocab_hash` is stamped into every
+# checkpoint and result record so stale comparisons are obvious.
+
+import hashlib
+import json
+from pathlib import Path
+
+_CARDS = json.loads((Path(__file__).parent / "cards.json").read_text())
+
+all_playing_cards = set(_CARDS["cards"])
+evolvable_cards = set(_CARDS["evolutions"])
+all_tower_troops = set(_CARDS["tower_troops"])
+
+# "Evo X" is a distinct token from "X".
+all_tokens = all_playing_cards | {f"Evo {c}" for c in evolvable_cards}
+
+full_vocab = sorted(all_tokens) + sorted(all_tower_troops)
+token_to_idx = {name: i for i, name in enumerate(full_vocab)}
+idx_to_token = {i: t for t, i in token_to_idx.items()}
+vocab_size = len(full_vocab)
+
+vocab_hash = hashlib.sha1("\n".join(full_vocab).encode()).hexdigest()[:12]
+
+# Cards that can appear as tokens (playing cards + their Evo variants).
+playable_tokens = all_tokens
+
+
+def strip_evo(card):
+    return card[4:] if card.startswith("Evo ") else card
+
+
+if __name__ == "__main__":
+    print(f"{vocab_size} tokens  (hash {vocab_hash})")
+    print(f"  {len(all_playing_cards)} cards + {len(evolvable_cards)} evolutions "
+          f"+ {len(all_tower_troops)} tower troops")
+    print(f"  cards.json fetched_at {_CARDS.get('fetched_at')}")

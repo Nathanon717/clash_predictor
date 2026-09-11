@@ -1,0 +1,91 @@
+# data.py — dataset I/O and splitting.
+#
+# Datasets are gzipped newline-delimited JSON in data/datasets/. An optional
+# first line {"_meta": true, ...} carries collection provenance and is skipped
+# on load. Each deck record: {id, arena, cards[8], tower_troop}.
+
+import gzip
+import json
+import random
+from pathlib import Path
+
+from config import DATASET_DIR
+from vocab import token_to_idx
+
+
+def dataset_path(name):
+    p = Path(name)
+    return p if p.is_absolute() or p.exists() else Path(DATASET_DIR) / name
+
+
+def load_dataset(name, with_meta=False):
+    path = dataset_path(name)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    decks, meta = [], None
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("_meta"):
+                meta = entry
+                continue
+            decks.append(entry)
+    return (decks, meta) if with_meta else decks
+
+
+def save_dataset(decks, name, meta=None):
+    path = dataset_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        if meta:
+            f.write(json.dumps({**meta, "_meta": True}) + "\n")
+        for d in decks:
+            f.write(json.dumps(d) + "\n")
+    return path
+
+
+def is_valid_deck(d):
+    """8 known cards, no dups, a known tower troop."""
+    try:
+        cards, tower = d["cards"], d["tower_troop"]
+    except (KeyError, TypeError):
+        return False
+    if not cards or len(cards) != 8 or len(set(cards)) != 8:
+        return False
+    if tower not in token_to_idx:
+        return False
+    return all(c in token_to_idx for c in cards)
+
+
+def clean(decks):
+    return [d for d in decks if is_valid_deck(d)]
+
+
+def dedupe(decks):
+    """Collapse decks with the same card set + tower troop."""
+    seen, out = set(), []
+    for d in decks:
+        try:
+            key = (frozenset(d["cards"]), d["tower_troop"])
+        except (KeyError, TypeError):
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def deck_split(decks, test_frac=0.2, seed=42):
+    """Deck-level train/test split. All leave-one-out rows of a deck stay on the
+    same side, so the encoder never leaks a deck across the boundary."""
+    rng = random.Random(seed)
+    shuffled = decks[:]
+    rng.shuffle(shuffled)
+    n_test = int(len(shuffled) * test_frac)
+    return shuffled[n_test:], shuffled[:n_test]

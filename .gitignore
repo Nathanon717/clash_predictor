@@ -1,0 +1,12 @@
+secret.py
+__pycache__/
+*.pyc
+.pytest_cache/
+data/datasets/*.json.gz
+models/*.pkl
+models/*.pt
+models/*.meta.json
+.venv/
+
+# Claude Code local settings (personal, not shared)
+.claude/settings.local.json
