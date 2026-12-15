@@ -6,7 +6,9 @@
 
 import gzip
 import json
+import os
 import random
+import tempfile
 from pathlib import Path
 
 from clash_predictor.config import DATASET_DIR
@@ -52,14 +54,24 @@ def load_dataset(name, with_meta=False):
     return (decks, meta) if with_meta else decks
 
 
-def save_dataset(decks, name, meta=None):
+def save_dataset(decks, name, meta=None, *, replace=True):
     path = dataset_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        if meta:
-            f.write(json.dumps({**meta, "_meta": True}) + "\n")
-        for d in decks:
-            f.write(json.dumps(d) + "\n")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temporary_path = Path(tmp.name)
+    try:
+        with gzip.open(temporary_path, "wt", encoding="utf-8") as f:
+            if meta:
+                f.write(json.dumps({**meta, "_meta": True}) + "\n")
+            for d in decks:
+                f.write(json.dumps(d) + "\n")
+        if replace:
+            temporary_path.replace(path)
+        else:
+            # Publish atomically while refusing to overwrite a competing writer.
+            os.link(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
     return path
 
 

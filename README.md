@@ -85,9 +85,21 @@ python -m pytest           # test suite (fast; some tests need network)
 Collect a dataset (BFS crawl of the API):
 
 ```bash
-python collect.py --out ranked_100k.json.gz --target 100000 --dedupe
-python collect.py --out ranked_100k.json.gz --target 200000 --extend   # resume/grow
+python collect.py --out ranked_100k.json.gz --target 100000
+python collect.py --out ranked_100k.json.gz --target 100000 --extend   # collect 100k more
 ```
+
+`--target` counts newly accepted observations. Repeated compositions count by
+default. With `--dedupe`, composition deduplication happens after collection and
+the saved total can be lower. `--extend` skips saved observation IDs and adds
+new rows. Use `--replace` to replace an existing dataset.
+
+The final JSON reports the crawl status and separate counts for existing,
+requested, accepted, collapsed, and saved rows. Exit codes are 0 for reaching
+the target, 1 for exhaustion, 2 for API failure, 3 for timeout, and 4 for
+output errors. Exhausted or timed-out crawls publish a partial dataset if
+they accepted new observations. API failures and partial runs with zero new
+observations leave existing datasets untouched.
 
 Run experiments — this is the main interface:
 

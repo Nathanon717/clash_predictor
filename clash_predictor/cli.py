@@ -240,8 +240,8 @@ def main():
     sub.add_parser("models").set_defaults(func=cmd_models)
 
     args = ap.parse_args()
-    args.func(args)
+    return args.func(args)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

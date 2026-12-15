@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 1
+Next: Phase 2
 
 ## Global context
 
@@ -54,6 +54,7 @@ Next: Phase 1
 - [Planning] Seeds steer discovery. Battle fields determine eligibility. Preserve strict arena targeting and natural frequencies within the crawl. No automatic balancing or claim that a crawl represents the whole player population.
 - [Planning] Add deterministic offline tests with synthetic API responses, temporary storage and controlled time in every phase. Run `python -m pytest` at each Verify. Local datasets, credentials and live access must be optional for these tests.
 - [Planning] Scope ends at reliable collection, preparation and compatibility with existing predictors. Leave comparative training, new architectures, patch attribution and incremental model training to research.
+- [Phase 1] Both collection entry points share exit codes and explicit output modes. Preserve atomic publication and the distinction between newly accepted rows and saved rows.
 
 ## Phases
 
@@ -65,19 +66,9 @@ Next: Phase 1
 > Verify passes: load the `phase-done` skill.
 > A future phase that turns out wrong is edited only with the user's approval.
 
-### 1. Collection reports its real outcome and respects the target
+### 1. Collection reports its real outcome and respects the target [done]
 
-**Outcome:** A caller can distinguish success, exhaustion, timeout and API failure. A failed run cannot silently replace a good dataset.
-
-**Steps:**
-1. Distinguish empty logs, bad tags, authentication failures, throttling, transient errors and malformed responses. Fail promptly on bad credentials. Bound retry delays and request timeouts by the remaining budget, respect server backoff and coordinate throttling across workers. Keep credentials out of diagnostics.
-2. Reuse workers across batches. Stop accepting rows exactly at the target, including concurrent completions. Enforce the collection deadline across retries and pending work. Report partial results explicitly and protect existing output unless extension or replacement was requested. Publish completed files atomically.
-3. Preserve the current meaning of `--target` as additional observations before optional composition deduplication. Report existing, requested, accepted, collapsed and saved counts separately. Correct the misleading resume example in the README. Count discovered, fetched, failed and queued players separately from requests, retries and rejected battles.
-4. Fix extension traversal. A previously recorded battle can still lead to an unseen player. Keep one fetch per player per crawl and guard against duplicate observation IDs across runs. Reject malformed identities before indexing them.
-
-**Verify:** With mocked logs, extend A → B → C when A's only observation is already saved and recover the new one from B. Check both perspectives of one match, repeated compositions, empty logs, invalid JSON, 403, 429, 5xx, an expired deadline and simultaneous final responses. Assert exact counts, exit status and preservation of an existing file on failure through both entry points.
-
-**Implementer notes:** The December 2026 smoke test returned zero with the default seed and 10,002 for a target of 10,000 with a working seed. The inner loop's break does not stop the rest of the batch. The current `visited` set includes queued players.
+Verified both CLI paths against offline battle logs in tests/test_collection.py. Collection outcomes and publication rules are documented in README.md.
 
 ### 2. Game updates cannot erase valid observations
 
