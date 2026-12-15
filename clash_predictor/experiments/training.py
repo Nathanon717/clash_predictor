@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from clash_predictor.config import MODEL_DIR, RESULTS_LOG
-from clash_predictor.vocab import vocab_hash
+from clash_predictor.vocab import PINNED_VOCAB
 
 
 def log_result(rec):
@@ -30,11 +30,12 @@ def read_results():
 
 
 def do_run(decks, p, quiet=False):
-    from clash_predictor.data.dataset import deck_split, dedupe, clean
+    from clash_predictor.data.dataset import deck_split, dedupe, is_deck_record
     from clash_predictor.experiments.evaluation import full_report
     from clash_predictor import models
 
-    decks = clean(decks)
+    vocabulary = p.get("vocabulary", PINNED_VOCAB)
+    decks = [deck for deck in decks if is_deck_record(deck)]
     if p.get("dedupe"):
         decks = dedupe(decks)
     if p.get("sample") and p["sample"] < len(decks):
@@ -49,20 +50,20 @@ def do_run(decks, p, quiet=False):
             train, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
             evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], log=(lambda *_: None) if quiet else print,
+            dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
         )
     elif p["backend"] == "transformer":
         model = models.train_transformer(
             train, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
             dropout=p["dropout"], evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], log=(lambda *_: None) if quiet else print,
+            dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
         )
     else:
         model = models.train_sklearn(
             train, hidden=p["hidden"], evo_mode=p["evo_mode"], alpha=p["alpha"],
             lr=p["lr"], batch=p["batch"], max_iter=p["max_iter"],
-            patience=p["patience"], seed=p["seed"], dataset=p["dataset"],
+            patience=p["patience"], seed=p["seed"], dataset=p["dataset"], vocabulary=vocabulary,
         )
     train_time = time.time() - t0
 
@@ -79,9 +80,11 @@ def do_run(decks, p, quiet=False):
         "ts": datetime.now().isoformat(timespec="seconds"),
         "backend": p["backend"],
         "dataset": p["dataset"],
-        "vocab_hash": vocab_hash,
+        **model.vocabulary.metadata(),
+        "evo_mode": model.meta["evo_mode"],
         "n_decks": len(decks),
         "n_train": len(train),
+        "n_train_scored": model.meta["n_train_scored_decks"],
         "n_test": len(test),
         "params": {k: p[k] for k in ("hidden", "evo_mode", "lr", "batch", "alpha",
                                      "embed", "heads", "layers", "dropout", "max_iter",
@@ -96,7 +99,8 @@ def do_run(decks, p, quiet=False):
     log_result(rec)
     if not quiet:
         m = rec["metrics"]
-        print(f"  [{rec['id']}] top1={m['top1']:.3f} top3={m['top3']:.3f} "
-              f"top5={m['top5']:.3f} ece={m.get('ece', 0):.3f}  "
-              f"({train_time:.0f}s, {rec['stop_reason']})")
+        scores = " ".join(f"{key}={m[key]:.3f}" if m[key] is not None else f"{key}=n/a"
+                          for key in ("top1", "top3", "top5", "ece"))
+        print(f"  [{rec['id']}] {scores}  ({m['n_scored_decks']}/{len(test)} held-out decks, "
+              f"{train_time:.0f}s, {rec['stop_reason']})")
     return rec

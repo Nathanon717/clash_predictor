@@ -4,6 +4,7 @@ from pathlib import Path
 HISTORY = Path("models/historical/cli")
 CE = "data-volume_20260328_114520_r0_200k.pt"
 ML = "ml_ml-mask-dist_20260329_124342_r0_low-k.pt"
+TOWERS = frozenset({"Cannoneer", "Dagger Duchess", "Royal Chef", "Tower Princess"})
 
 
 def historical_scores(cards, tower):
@@ -15,7 +16,9 @@ def historical_scores(cards, tower):
     path = HISTORY / (ML if multi else CE)
     tokens = json.loads((HISTORY / "vocab.json").read_text())
     indices = {name: i for i, name in enumerate(tokens)}
-    unknown = set(cards + [tower]) - indices.keys()
+    unknown = set(cards) - (indices.keys() - TOWERS)
+    if tower not in TOWERS or tower not in indices:
+        unknown.add(tower)
     if unknown:
         raise ValueError(f"Outside the historical vocabulary: {sorted(unknown)}")
     meta = json.loads(path.with_suffix(".meta.json").read_text())
@@ -29,4 +32,4 @@ def historical_scores(cards, tower):
     with torch.inference_mode():
         logits = net(torch.tensor([[indices[c] for c in cards + [tower]]]))[0]
         scores = logits.sigmoid() if multi else logits.softmax(0)
-    return dict(zip(tokens, scores.tolist()))
+    return {token: score for token, score in zip(tokens, scores.tolist()) if token not in TOWERS}

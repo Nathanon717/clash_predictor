@@ -14,10 +14,11 @@
 import argparse
 import itertools
 import json
+import sys
 from pathlib import Path
 
 from clash_predictor.config import DATASET_DIR, MODEL_DIR
-from clash_predictor.vocab import vocab_hash
+from clash_predictor.vocab import PINNED_VOCAB, Vocabulary, vocab_hash, vocabulary_from_metadata
 from clash_predictor.experiments.training import do_run, read_results
 
 
@@ -49,11 +50,19 @@ def base_params(a):
     }
 
 
-def _load(dataset):
+def _load(dataset, vocabulary_option):
     from clash_predictor.data.dataset import load_dataset
-    decks = load_dataset(dataset)
+    decks, meta = load_dataset(dataset, with_meta=True)
+    if vocabulary_option == "dataset":
+        if not meta or "mapping" not in meta:
+            raise ValueError("dataset has no embedded vocabulary; supply --vocab PATH or pinned")
+        vocabulary = vocabulary_from_metadata(meta)
+    elif vocabulary_option == "pinned":
+        vocabulary = PINNED_VOCAB
+    else:
+        vocabulary = Vocabulary.read(vocabulary_option)
     print(f"Loaded {len(decks):,} decks from {dataset}")
-    return decks
+    return decks, vocabulary
 
 
 # --------------------------------------------------------------------------- #
@@ -61,11 +70,12 @@ def _load(dataset):
 # --------------------------------------------------------------------------- #
 
 def cmd_run(a):
-    do_run(_load(a.dataset), base_params(a))
+    decks, vocabulary = _load(a.dataset, a.vocab)
+    do_run(decks, {**base_params(a), "vocabulary": vocabulary})
 
 
 def cmd_sweep(a):
-    decks = _load(a.dataset)
+    decks, vocabulary = _load(a.dataset, a.vocab)
     axes = {
         "hidden": [_parse_layers(x) for x in str(a.hidden).replace("|", ";").split(";")],
         "evo_mode": a.evo.split(","),
@@ -86,6 +96,7 @@ def cmd_sweep(a):
         p = base_params(a)
         p.update(dict(zip(keys, combo)))
         p["save"] = None
+        p["vocabulary"] = vocabulary
         label = ", ".join(f"{k}={p[k]}" for k in keys if len(axes[k]) > 1) or "default"
         print(f"[{i}/{len(combos)}] {label}")
         try:
@@ -94,7 +105,7 @@ def cmd_sweep(a):
             print(f"  FAILED: {e}")
     if recs:
         print("\nRanked by top1:")
-        _table(sorted(recs, key=lambda r: -r["metrics"]["top1"]))
+        _table(sorted(recs, key=lambda r: _metric_sort_key(r, "top1")))
 
 
 def cmd_list(a):
@@ -108,7 +119,7 @@ def cmd_list(a):
     if not rows:
         print("No matching results.")
         return
-    rows.sort(key=lambda r: -r["metrics"].get(a.sort, 0))
+    rows.sort(key=lambda r: _metric_sort_key(r, a.sort))
     _table(rows[: a.limit])
 
 
@@ -121,19 +132,19 @@ def cmd_show(a):
 
 
 def cmd_eval(a):
-    from clash_predictor.data.dataset import load_dataset, deck_split, clean
+    from clash_predictor.data.dataset import load_dataset, deck_split
     from clash_predictor.experiments.evaluation import full_report
     from clash_predictor.models import load_model
-    model = load_model(a.model)
+    model = load_model(a.model, snapshot=a.vocab)
     evo = a.evo if a.evo != "auto" else model.meta.get("evo_mode", "default")
-    decks = clean(load_dataset(a.dataset))
+    decks = load_dataset(a.dataset)
     _, test = deck_split(decks, a.test_frac, a.seed)
     rep = full_report(model, test, evo, robustness=True)
     print(f"{a.model}  on {a.dataset}  ({len(test):,} held-out decks, evo={evo})")
-    if model.meta.get("vocab_hash") != vocab_hash:
-        print(f"  WARNING: model vocab {model.meta.get('vocab_hash')} != current {vocab_hash}")
+    print(f"  model vocabulary {model.vocabulary.hash}")
     for k, v in rep.items():
-        print(f"  {k:12} {v:.4f}" if isinstance(v, float) else f"  {k:12} {v}")
+        value = f"{v:.4f}" if isinstance(v, float) else v
+        print(f"  {k:12} {'n/a' if v is None else value}")
 
 
 def cmd_datasets(a):
@@ -154,6 +165,16 @@ def cmd_models(a):
 
 # --------------------------------------------------------------------------- #
 
+def _metric_sort_key(record, metric):
+    value = record["metrics"].get(metric)
+    return float("inf") if value is None else -value
+
+
+def _metric_text(metrics, name):
+    value = metrics.get(name)
+    return "n/a" if value is None else f"{value:.3f}"
+
+
 def _table(records):
     hdr = ["id", "backend", "dataset", "hidden", "evo", "top1", "top3", "top5", "ece", "when"]
     w = [9, 8, 24, 14, 8, 7, 7, 7, 6, 16]
@@ -169,13 +190,14 @@ def _table(records):
         print(fmt.format(
             r["id"], r["backend"], r["dataset"][:24],
             arch[:14], str(pr.get("evo_mode", ""))[:8],
-            f"{m.get('top1', 0):.3f}", f"{m.get('top3', 0):.3f}",
-            f"{m.get('top5', 0):.3f}", f"{m.get('ece', 0):.3f}", r.get("ts", "")[:16],
+            _metric_text(m, "top1"), _metric_text(m, "top3"),
+            _metric_text(m, "top5"), _metric_text(m, "ece"), r.get("ts", "")[:16],
         ))
 
 
 def _add_common(sp):
     sp.add_argument("--dataset", required=True)
+    sp.add_argument("--vocab", default="pinned", help="pinned, dataset, or path to a vocabulary snapshot")
     sp.add_argument("--backend", choices=["sklearn", "torch", "transformer"], default="torch")
     sp.add_argument("--hidden", default="512,256")
     sp.add_argument("--evo", default="default", help="default|ignore|both (sweep: comma list)")
@@ -207,6 +229,7 @@ def main():
     sp.add_argument("--tower", required=True)
     sp.add_argument("--dataset", help="Optional deck file for exact retrieval")
     sp.add_argument("--model", default="historical", help="Fallback checkpoint or historical")
+    sp.add_argument("--vocab", help="Matching vocabulary snapshot for a legacy checkpoint")
     sp.add_argument("--top", type=int, default=8)
     sp.set_defaults(func=cmd_predict)
 
@@ -225,8 +248,9 @@ def main():
 
     sp = sub.add_parser("eval")
     sp.add_argument("--model", required=True)
+    sp.add_argument("--vocab", help="Matching vocabulary snapshot for a legacy checkpoint")
     sp.add_argument("--dataset", required=True)
-    sp.add_argument("--evo", default="auto")
+    sp.add_argument("--evo", default="auto", choices=("auto", "default", "ignore", "both"))
     sp.add_argument("--test-frac", dest="test_frac", type=float, default=0.2)
     sp.add_argument("--seed", type=int, default=42)
     sp.set_defaults(func=cmd_eval)
@@ -247,7 +271,11 @@ def main():
     sub.add_parser("models").set_defaults(func=cmd_models)
 
     args = ap.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError) as error:
+        print(f"{args.cmd} failed: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

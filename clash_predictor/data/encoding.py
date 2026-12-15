@@ -11,35 +11,43 @@
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from clash_predictor.vocab import token_to_idx, vocab_size, strip_evo
+from clash_predictor.data.dataset import is_deck_record
+from clash_predictor.vocab import PINNED_VOCAB, strip_evo
 
 
-def _deck_indices(deck, evo_mode):
-    cards = deck["cards"]
-    tower = deck["tower_troop"]
+def unsupported_tokens(cards, tower, evo_mode, vocabulary):
     if evo_mode == "ignore":
         cards = [strip_evo(c) for c in cards]
-    p_idxs = [token_to_idx[c] for c in cards]          # KeyError -> caller skips
-    t_idx = token_to_idx[tower]
-    base_idxs = []
-    if evo_mode == "both":
-        for c in cards:
-            b = strip_evo(c)
-            base_idxs.append(token_to_idx[b] if b != c and b in token_to_idx else None)
-    else:
-        base_idxs = [None] * len(cards)
-    return p_idxs, t_idx, base_idxs
+    return vocabulary.unsupported(cards, tower)
 
 
-def iter_samples(decks, evo_mode="default"):
-    """Yield (context_idxs, extra_input_idxs, target_idx) per leave-one-out sample."""
+def deck_indices(cards, tower, evo_mode, vocabulary):
+    unknown = unsupported_tokens(cards, tower, evo_mode, vocabulary)
+    if unknown:
+        raise ValueError(f"unsupported inputs for vocabulary {vocabulary.hash}: {', '.join(sorted(unknown))}")
+    primary = [strip_evo(c) for c in cards] if evo_mode == "ignore" else cards
+    indices = vocabulary.indices
+    extras = [indices[strip_evo(card)] if evo_mode == "both" and card.startswith("Evo ") else None
+              for card in cards]
+    return [indices[card] for card in primary], indices[tower], extras
+
+
+def iter_encoded_decks(decks, evo_mode, vocabulary):
+    if evo_mode not in ("default", "ignore", "both"):
+        raise ValueError(f"unknown evolution mode: {evo_mode}")
     for deck in decks:
+        if not is_deck_record(deck):
+            continue
         try:
-            p_idxs, t_idx, base_idxs = _deck_indices(deck, evo_mode)
-        except (KeyError, TypeError):
+            encoded = deck_indices(deck["cards"], deck["tower_troop"], evo_mode, vocabulary)
+        except ValueError:
             continue
-        if len(p_idxs) != 8:
-            continue
+        yield encoded
+
+
+def iter_samples(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
+    """Yield (context_idxs, extra_input_idxs, target_idx) per leave-one-out sample."""
+    for p_idxs, t_idx, base_idxs in iter_encoded_decks(decks, evo_mode, vocabulary):
         for i in range(8):
             target = p_idxs[i]
             context = p_idxs[:i] + p_idxs[i + 1:] + [t_idx]
@@ -47,25 +55,25 @@ def iter_samples(decks, evo_mode="default"):
             yield context, extra, target
 
 
-def encode_sparse(decks, evo_mode="default"):
+def encode_sparse(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
     """Multi-hot CSR matrix (n_samples, vocab_size) + target vector. For sklearn."""
     rows, cols, y = [], [], []
     r = 0
-    for context, extra, target in iter_samples(decks, evo_mode):
+    for context, extra, target in iter_samples(decks, evo_mode, vocabulary):
         for c in set(context + extra):
             rows.append(r)
             cols.append(c)
         y.append(target)
         r += 1
     data = np.ones(len(rows), dtype=np.float32)
-    X = csr_matrix((data, (rows, cols)), shape=(r, vocab_size), dtype=np.float32)
-    return X, np.array(y)
+    X = csr_matrix((data, (rows, cols)), shape=(r, vocabulary.size), dtype=np.float32)
+    return X, np.array(y, dtype=np.int64)
 
 
-def encode_sequences(decks, evo_mode="default"):
+def encode_sequences(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
     """List of (context_token_ids, target) with fixed-length context. For torch."""
     samples = []
-    for context, extra, target in iter_samples(decks, evo_mode):
+    for context, extra, target in iter_samples(decks, evo_mode, vocabulary):
         seq = context + extra          # length 8 (default/ignore) or up to 15 (both)
         samples.append((seq, target))
     return samples

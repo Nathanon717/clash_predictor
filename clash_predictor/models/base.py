@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from clash_predictor.vocab import vocab_size, vocab_hash
+from clash_predictor.vocab import resolve_model_vocabulary
 from clash_predictor.data.encoding import encode_sequences
 
 
@@ -18,12 +18,13 @@ class _TorchBase:
 
     def __init__(self, net, meta):
         self.net = net
+        self.vocabulary = resolve_model_vocabulary(meta)
         self.meta = meta
         self.net.eval()
 
     def _batched_logits(self, seqs, batch=4096):
         torch = _torch()
-        pad = vocab_size
+        pad = self.vocabulary.size
         L = max(len(s) for s in seqs)
         dev = next(self.net.parameters()).device
         out = []
@@ -37,13 +38,16 @@ class _TorchBase:
                 out.append(self.net(x).cpu().numpy())
         return np.concatenate(out, axis=0)
 
-    def proba(self, decks, evo_mode="default"):
-        samples = encode_sequences(decks, evo_mode)
+    def proba(self, decks, evo_mode=None):
+        evo_mode = self.meta.get("evo_mode", "default") if evo_mode is None else evo_mode
+        samples = encode_sequences(decks, evo_mode, self.vocabulary)
         seqs = [s for s, _ in samples]
-        y = np.array([t for _, t in samples])
+        y = np.array([t for _, t in samples], dtype=np.int64)
         return self.score_contexts(seqs), y
 
     def score_contexts(self, seqs):
+        if not len(seqs):
+            return np.empty((0, self.vocabulary.size), dtype=np.float32)
         logits = self._batched_logits(seqs)
         logits -= logits.max(axis=1, keepdims=True)
         e = np.exp(logits)
@@ -57,18 +61,20 @@ class _TorchBase:
         return path
 
     @classmethod
-    def load(cls, path, device=None):
+    def load(cls, path, device=None, *, snapshot=None):
         torch = _torch()
         ckpt = torch.load(Path(path), map_location=device or "cpu", weights_only=False)
+        if "meta" not in ckpt or "state_dict" not in ckpt:
+            raise ValueError("checkpoint has no model metadata with a verifiable vocabulary")
         m = ckpt["meta"]
-        if m.get("vocab_hash") != vocab_hash:
-            raise ValueError(
-                f"vocab mismatch: checkpoint {m.get('vocab_hash')} != current {vocab_hash}"
-            )
+        vocab = resolve_model_vocabulary(m, snapshot)
+        m = {**m, **vocab.metadata()}
         from .mlp import TorchModel
-        subs = {c.kind: c for c in _TorchBase.__subclasses__()}
-        target = subs.get(m.get("kind"), cls if cls is not _TorchBase else TorchModel)
-        net = target._build_from_meta(m)
+        from .transformer import TransformerModel
+        target = {"torch": TorchModel, "transformer": TransformerModel}.get(m.get("kind"))
+        if target is None:
+            raise ValueError(f"unknown Torch checkpoint kind: {m.get('kind')}")
+        net = target._build_from_meta(m, vocab.size)
         net.load_state_dict(ckpt["state_dict"])
         if device:
             net.to(device)
@@ -78,9 +84,9 @@ class _TorchBase:
 
 # --- shared training loop -------------------------------------------------- #
 
-def _encode_matrix(samples):
+def _encode_matrix(samples, size):
     L = max(len(s) for s, _ in samples)
-    X = np.full((len(samples), L), vocab_size, dtype=np.int64)
+    X = np.full((len(samples), L), size, dtype=np.int64)
     y = np.empty(len(samples), dtype=np.int64)
     for r, (s, t) in enumerate(samples):
         X[r, : len(s)] = s
@@ -88,7 +94,7 @@ def _encode_matrix(samples):
     return X, y
 
 
-def _fit_torch(net, samples, *, lr, batch, max_epochs, patience, val_frac, seed, log):
+def _fit_torch(net, samples, *, size, lr, batch, max_epochs, patience, val_frac, seed, log):
     import torch
     import torch.nn as nn
     from torch.utils.data import DataLoader, TensorDataset
@@ -96,7 +102,7 @@ def _fit_torch(net, samples, *, lr, batch, max_epochs, patience, val_frac, seed,
     torch.manual_seed(seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    X, y = _encode_matrix(samples)
+    X, y = _encode_matrix(samples, size)
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(samples))
     n_val = int(len(samples) * val_frac)

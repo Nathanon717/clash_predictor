@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 7
+Next: Phase 8
 
 ## Global context
 
@@ -63,6 +63,8 @@ Next: Phase 7
 - [Phase 5] Keep automatic seed discovery separate from admission. A future resume must retain the actual starting tags, attempted probes, frontier ordering and remaining discovery budget. The local seed pool is advisory and can change between runs.
 
 - [Phase 6] Collection exports list prior source files in `collection_history`. The top-level source path, digest and coverage describe the latest crawl. Extension treats older gzip metadata as partial provenance. Keep SQLite working state out of published dataset inspection.
+
+- [Phase 7] Checkpoint vocabularies determine which deck names and roles a model can score. Report model coverage separately from catalogue or projection coverage; retrieval and training can use the prepared dataset's embedded mapping.
 
 ## Phases
 
@@ -101,18 +103,10 @@ All 75 tests passed, including offline cold starts, stale labels, arena changes,
 Collection uses per-output SQLite state in `data/collection_state.py`. Both CLIs resume the saved crawl and its original filter bounds. Extension streams prior raw IDs and training rows and records source history. The tests cover hard process exit, rollback, concurrent replay, timeout, export recovery and legacy extension. All 97 tests passed.
 Peak Python allocations during the synthetic crawl and export were 3.38 MiB at 1,000 observations, 4.08 MiB at 10,000, and 3.99 MiB at 30,000. Live log rotation and the live smoke test remain for the later end-to-end workflow.
 
-### 7. Saved models keep their own card meanings
+### 7. Saved models keep their own card meanings [done]
 
-**Outcome:** Models trained before a catalogue update still predict and evaluate supported inputs using their original token indices.
-
-**Steps:**
-1. Persist the exact ordered token mapping, roles, variant policy and hash with new checkpoints and experiment records. Bind training, encoding, loading, evaluation and prediction to the appropriate mapping across sklearn, Torch and transformer paths. Keep retrieval and model fallback explicit about unsupported inputs.
-2. Resolve legacy artifacts by verified historical mapping where possible. Explain how to supply a matching snapshot when only a hash is available. Fail clearly if the mapping cannot be established. Never guess based on dimensions, truncate features to fit or silently assign a new card to an old index.
-3. Report unsupported inputs and evaluation coverage. Keep the original label space for old models. Allow newly prepared datasets and new training runs to opt into updated vocabularies independently.
-
-**Verify:** Save small models, insert a token that sorts before existing cards and rename a card in a new catalogue. Reload in a fresh process and compare old token IDs, decoded labels and probabilities within tolerance. Exercise new training, unsupported cards, recoverable legacy hashes, unresolved mappings and same-size reordered vocabularies across supported backends.
-
-**Implementer notes:** Start with `clash_predictor/vocab.py`, `models/base.py`, `models/sklearn.py` and the encoding and prediction imports. The current Torch loader rejects differing hashes while sklearn can slice feature columns. Neither operation reconstructs an older mapping.
+Checkpoint mappings are embedded for all three backends. Legacy hashes resolve from verified snapshots, including a bundled copy of the pre-change pinned mapping. The two original CLI router checkpoints retain their separate format and vocabulary.
+All 102 tests passed. Fresh processes reproduced original token IDs, decoded labels and probabilities after a card insertion and rename. Tests covered same-size reorderings, unresolved hashes, unsupported inputs, evaluation coverage and alternate-vocabulary training.
 
 ### 8. Researchers can audit and repeat a collection
 

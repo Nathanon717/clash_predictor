@@ -1,6 +1,6 @@
-from clash_predictor.vocab import vocab_size, vocab_hash
+from clash_predictor.vocab import PINNED_VOCAB, vocab_size
 from clash_predictor.data.encoding import encode_sequences
-from .base import _TorchBase, _fit_torch, _torch
+from .base import _TorchBase, _fit_torch
 
 
 def _build_net(embed_dim, hidden, dropout, *, size=vocab_size):
@@ -29,25 +29,25 @@ class TorchModel(_TorchBase):
     kind = "torch"
 
     @staticmethod
-    def _build_from_meta(m):
-        return _build_net(m["embed_dim"], tuple(m["hidden"]), m["dropout"])
+    def _build_from_meta(m, size):
+        return _build_net(m["embed_dim"], tuple(m["hidden"]), m["dropout"], size=size)
 
 
 
 
 def train_torch(train_decks, *, embed_dim=64, hidden=(256, 128), dropout=0.2,
                 evo_mode="default", lr=1e-3, batch=1024, max_epochs=50, patience=5,
-                val_frac=0.1, seed=42, dataset=None, log=print):
-    samples = encode_sequences(train_decks, evo_mode)
+                val_frac=0.1, seed=42, dataset=None, log=print, vocabulary=PINNED_VOCAB):
+    samples = encode_sequences(train_decks, evo_mode, vocabulary)
     if not samples:
         raise ValueError("no usable samples")
-    net = _build_net(embed_dim, tuple(hidden), dropout)
-    net, fit = _fit_torch(net, samples, lr=lr, batch=batch, max_epochs=max_epochs,
+    net = _build_net(embed_dim, tuple(hidden), dropout, size=vocabulary.size)
+    net, fit = _fit_torch(net, samples, lr=lr, size=vocabulary.size, batch=batch, max_epochs=max_epochs,
                           patience=patience, val_frac=val_frac, seed=seed, log=log)
     meta = {
-        "kind": "torch", "vocab_hash": vocab_hash, "dataset": dataset,
+        "kind": "torch", **vocabulary.metadata(), "dataset": dataset,
         "embed_dim": embed_dim, "hidden": list(hidden), "dropout": dropout,
         "evo_mode": evo_mode, "lr": lr, "batch": batch, "seed": seed,
-        "n_train_decks": len(train_decks), **fit,
+        "n_train_decks": len(train_decks), "n_train_scored_decks": len(samples) // 8, **fit,
     }
     return TorchModel(net, meta)

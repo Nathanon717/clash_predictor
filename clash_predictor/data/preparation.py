@@ -10,44 +10,16 @@ from clash_predictor.data import population
 from clash_predictor.data.catalogue import load_snapshot
 from clash_predictor.data.dataset import dataset_path, dedupe, load_dataset, save_dataset
 from clash_predictor.data.observations import SOURCE_SCHEMA, project_observations
-from clash_predictor.vocab import PINNED_MAPPING, hash_tokens, strip_evo
+from clash_predictor.vocab import PINNED_MAPPING, Vocabulary, mapping_digest
 
 
 def _encoded(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=True).encode("ascii")
 
 
-def _unique_names(vocab, key):
-    names = vocab[key]
-    if (not isinstance(names, list)
-            or any(not isinstance(name, str) or not name.strip() or "\n" in name for name in names)
-            or len(set(names)) != len(names)):
-        raise ValueError(f"{key} must contain distinct token names")
-    return names
-
-
 def load_mapping(path):
     """Accept an ordered vocabulary export or a cards.json-style vocabulary."""
-    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    towers = _unique_names(data, "tower_troops")
-    if "tokens" in data:
-        tokens = _unique_names(data, "tokens")
-        playable = _unique_names(data, "playable_tokens")
-    else:
-        cards = _unique_names(data, "cards")
-        evolutions = _unique_names(data, "evolutions")
-        playable = sorted(cards + [f"Evo {card}" for card in evolutions])
-        tokens = playable + sorted(towers)
-    if (not playable or not towers or set(playable) & set(towers)
-            or set(tokens) != set(playable) | set(towers)
-            or len(tokens) != len(playable) + len(towers)
-            or any(strip_evo(token) not in playable for token in playable)):
-        raise ValueError("invalid vocabulary roles or missing base tokens")
-    vocab_hash = hash_tokens(tokens)
-    if data.get("vocab_hash", vocab_hash) != vocab_hash:
-        raise ValueError("vocabulary hash does not match the ordered tokens")
-    return {"tokens": tokens, "playable_tokens": sorted(playable),
-            "tower_troops": sorted(towers), "vocab_hash": vocab_hash}
+    return Vocabulary.read(path).export()
 
 
 def projection_metadata(observations, snapshot, mapping=PINNED_MAPPING, *,
@@ -62,7 +34,7 @@ def projection_metadata(observations, snapshot, mapping=PINNED_MAPPING, *,
         "catalogue_snapshot_id": snapshot["snapshot_id"] if snapshot else None,
         "vocab_hash": mapping["vocab_hash"],
         "mapping": interpretation,
-        "mapping_sha256": hashlib.sha256(_encoded(interpretation)).hexdigest(),
+        "mapping_sha256": mapping_digest(interpretation),
         "deduplicated": deduplicated,
     }
 

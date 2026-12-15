@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from clash_predictor.config import DATASET_DIR
-from clash_predictor.vocab import token_to_idx
+from clash_predictor.vocab import PINNED_VOCAB
 
 
 def dataset_path(name):
@@ -20,10 +20,10 @@ def dataset_path(name):
     return p if p.is_absolute() or p.exists() else Path(DATASET_DIR) / name
 
 
-def iter_decks(name):
+def iter_decks(name, vocabulary=PINNED_VOCAB):
     """Stream valid records without retaining a large dataset in memory."""
     for entry in iter_entries(name):
-        if not entry.get("_meta") and is_valid_deck(entry):
+        if not entry.get("_meta") and is_valid_deck(entry, vocabulary):
             yield entry
 
 
@@ -84,21 +84,23 @@ def save_dataset(decks, name, meta=None, *, replace=True):
     return path
 
 
-def is_valid_deck(d):
-    """8 known cards, no dups, a known tower troop."""
+def is_deck_record(d):
+    """Check the structure of a complete deck independently of its vocabulary."""
     try:
         cards, tower = d["cards"], d["tower_troop"]
     except (KeyError, TypeError):
         return False
-    if not cards or len(cards) != 8 or len(set(cards)) != 8:
-        return False
-    if tower not in token_to_idx:
-        return False
-    return all(c in token_to_idx for c in cards)
+    return (isinstance(cards, (list, tuple)) and len(cards) == 8
+            and all(isinstance(card, str) for card in cards) and len(set(cards)) == 8
+            and isinstance(tower, str))
 
 
-def clean(decks):
-    return [d for d in decks if is_valid_deck(d)]
+def is_valid_deck(d, vocabulary=PINNED_VOCAB):
+    return is_deck_record(d) and not vocabulary.unsupported(d["cards"], d["tower_troop"])
+
+
+def clean(decks, vocabulary=PINNED_VOCAB):
+    return [d for d in decks if is_valid_deck(d, vocabulary)]
 
 
 def dedupe(decks):

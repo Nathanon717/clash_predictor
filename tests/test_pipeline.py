@@ -124,8 +124,9 @@ def test_sklearn_save_load(tmp_path):
 def test_report_reuses_predictions():
     from unittest.mock import Mock
 
-    model = Mock()
-    model.proba.return_value = (np.eye(5), np.arange(5))
-    report = evalmod.full_report(model, [], robustness=False)
-    model.proba.assert_called_once_with([], "default")
+    model = Mock(meta={})
+    model.proba.return_value = (np.eye(8), np.arange(8))
+    decks = make_decks(1)
+    report = evalmod.full_report(model, decks, robustness=False)
+    model.proba.assert_called_once_with(decks, "default")
     assert report["top1"] == 1 and report["ece"] == 0

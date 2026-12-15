@@ -29,7 +29,9 @@ Without a match or a dataset, the default local router uses the original
 multi-label model for 1?6 revealed cards and the single-label model for 7.
 It requires the two historical checkpoints and their original 164-token
 vocabulary. For newer cards or a fresh checkout, pass `--model PATH` to use
-a trusted current checkpoint. Scores exclude revealed cards and their variants.
+a trusted checkpoint. Retrieval uses the dataset's vocabulary when it has a
+recorded mapping. Model fallback uses the checkpoint's vocabulary and reports
+unsupported card or tower names. Scores exclude revealed cards and their variants.
 
 ## Local research files
 
@@ -260,8 +262,8 @@ tower pair. The source gzip is preserved, and a prepared output requires
 `--replace` to overwrite an existing file.
 
 `--vocab` accepts a saved ordered mapping from `data/raw/catalogue/vocabularies/`
-or a separate file with the same fields as `cards.json`. Use the default pinned
-vocabulary for current training and retrieval. The gzip header embeds the
+or a separate file with the same fields as `cards.json`. Preparation defaults to
+the pinned vocabulary. The gzip header embeds the
 ordered mapping, its role lists and hash, the selected catalogue and variant
 policy, a digest of all input source rows, and counts for selection, conversion,
 exclusions and deduplication. On collection with `--extend`, the source path and digest refer to
@@ -279,6 +281,32 @@ python exp.py eval  --model models/m1.pt --dataset ranked_100k.json.gz
 python exp.py datasets | models
 ```
 
+Training defaults to the pinned vocabulary. Pass `--vocab dataset` to `run` or
+`sweep` to use a prepared dataset's embedded mapping, or `--vocab PATH` to choose
+a vocabulary independently of the dataset. Use `list --stale-ok` to include runs
+using another vocabulary hash.
+
+New sklearn, Torch and transformer checkpoints and experiment records store the
+ordered tokens, their playing-card and tower roles, the evolution mode and the
+mapping hash. For evaluation and prediction, a checkpoint keeps its original
+output labels after catalogue changes. Use the original names when supplying its
+inputs. Evaluation reports how many held-out decks were scored, how many were
+skipped and which names were unsupported. Metrics are unavailable when no deck
+can be scored.
+
+For older checkpoints with a verifiable vocabulary hash, the loader checks the
+pinned vocabulary and the repository and local vocabulary archives. If you have
+the original ordered mapping or the original `cards.json`, supply its path with
+`--vocab`. Legacy sklearn checkpoints also need their original `.meta.json`
+sidecar containing the hash. If the hash or matching mapping is missing, loading
+fails with an error.
+
+```bash
+python exp.py run --dataset replay.json.gz --vocab dataset --save replay.pt
+python exp.py eval --model models/legacy.pt --dataset replay.json.gz --vocab path/to/original-vocab.json
+python exp.py predict --seen Knight Zap --tower "Tower Princess" --model models/legacy.pt --vocab path/to/original-vocab.json
+```
+
 ## Layout
 
 Run the root scripts from the checkout. The Python package lives in `clash_predictor/`.
@@ -294,9 +322,6 @@ Run the root scripts from the checkout. The Python package lives in `clash_predi
 
 The root `data/`, `models/` and `experiments/` directories hold datasets, checkpoints and run records.
 Both `python collect.py` and `python exp.py collect` accept the same options.
-
-A trained model is only valid against the `cards.json` that produced it —
-checkpoints carry a `vocab_hash` and refuse to load on a mismatch.
 
 ## Conventions
 
