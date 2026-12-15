@@ -123,18 +123,50 @@ leaderboard outcomes, and the exhaustion reason. The local pool stores up to
 including decks with unfamiliar cards, towers, or variants. The training gzip
 keeps its existing JSONL layout and contains rows that project into the pinned
 vocabulary. `--dedupe` collapses identical compositions in the training gzip.
-`--extend` skips IDs already present in that gzip and adds compatible rows. Use
-`--replace` to replace the training gzip. Each run has its own source file, so
-an ID absent from the training gzip can recur across source files.
+`--extend` starts a fresh crawl and can revisit previously checked players.
+It skips IDs from the existing training gzip and from earlier source exports,
+including observations omitted by projection or composition deduplication.
+Keep those source gzips alongside the training dataset. Extension checks the
+recorded population settings and training vocabulary, and keeps prior runs
+in `collection_history`. A relative-age filter resolves against the new
+extension's start time. When older datasets lack source history or population
+metadata, the report lists the missing provenance in `extension_warnings`.
+A gzip with no source history can supply only IDs still present in training.
+Use `--replace` to start over with the same output name.
 
 The final JSON reports accepted source rows, projected rows, composition
 collapses, and total saved training rows separately. It also reports structural
 rejections, projection exclusions, and item-level catalogue coverage. Exit
 codes are 0 for reaching the source target, 1 for exhaustion, 2 for API or CLI
-errors, 3 for timeout, and 4 for output errors. Exhausted or timed-out crawls
-publish a partial training gzip if they projected new rows. API failures leave existing
-training data untouched. Any accepted rows are saved in an independent source
-gzip first, including on partial or failed crawls.
+errors, 3 for timeout, 4 for output or checkpoint errors, and 130 for Ctrl+C.
+Exhausted or timed-out crawls publish a partial training gzip if they projected
+new rows. API failures leave existing training data untouched. When a run
+exports accepted rows, it publishes the source gzip before the training gzip.
+
+```bash
+python collect.py --out ranked_100k.json.gz --resume --max-time 300
+python exp.py collect --out ranked_100k.json.gz --resume
+```
+
+Both commands resume the run saved for that output. The SQLite state in
+`.collection/` beside the output keeps accepted rows, discovered players,
+unfinished logs, original filters with their resolved UTC dates, seed
+decisions and the catalogue snapshot. Resume inherits the target, seed
+settings, worker count and deduplication policy. `--max-time` sets the crawl
+cap for this invocation. Keep the state directory and referenced catalogue
+snapshot until the output has been published successfully. An exhausted
+frontier ends the run. Use `--extend` for another crawl after completion.
+Keep `.collection/` if the exhausted run produced only a source gzip. Its
+checkpoint links those raw IDs to the next extension. Each output permits
+one collection writer at a time.
+
+The collector checkpoints each processed log. Resume refetches dispatched
+logs whose checkpoint did not commit, and those logs may have rotated
+since the previous attempt. Committed rows and their counters are retained.
+Request totals include committed work from prior attempts and activity in
+the current invocation. An interrupted or failed gzip export can be retried
+from the same state. Progress reports show collected and remaining counts,
+throughput and queued players. The final JSON records the stop reason.
 
 The reported `source_path` points into an `observations/` directory beside
 the output gzip. Source files are gzip JSONL with a leading metadata row

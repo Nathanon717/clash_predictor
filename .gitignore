@@ -17,3 +17,6 @@ models/*.meta.json
 data/raw/
 models/historical/
 experiments/historical/
+
+.collection/
+.dataset-*.tmp

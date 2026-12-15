@@ -1,5 +1,6 @@
 import json
 import runpy
+import subprocess
 import sys
 import threading
 from collections import Counter
@@ -914,3 +915,256 @@ def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
     assert meta["mapping"]["tokens"] == tokens
     assert meta["vocab_hash"] == hash_tokens(tokens)
     assert meta["catalogue_snapshot_id"] == new["snapshot_id"]
+
+@pytest.mark.parametrize("cut", ["before_checkpoint", "after_checkpoint", "in_flight"])
+def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, cut):
+    install, calls = api
+    fixed = "2026-12-15T12:00:00.000Z"
+    monkeypatch.setattr(collection, "utc_now", lambda: fixed)
+    monkeypatch.setattr(population, "utc_now", lambda: fixed)
+    logs = {
+        "#AAA": Response(payload=[battle("#BBB"), battle("#CCC")]),
+        "#BBB": Response(payload=[battle("#DDD"), battle("#CCC"), battle("#OTHER", arena="Other")]),
+        "#CCC": Response(payload=[battle("#DDD"), battle("#EEE")]),
+    }
+    install(logs)
+    complete = tmp_path / "complete.gz"
+    options = ["--arena", "Selected", "--max-battle-age", "1", "--target", "4"]
+    code, expected = cli(complete, *options, "--workers", "1")
+    assert code == 0
+    calls.clear()
+
+    original = collection.CrawlProgress.consume
+    battle_logs = collection._battle_logs
+
+    def before_commit(self, owner, outcome, battles, **kwargs):
+        result = original(self, owner, outcome, battles, **kwargs)
+        if owner == "#BBB":
+            raise KeyboardInterrupt
+        return result
+
+    def during_batch(*args, **kwargs):
+        with collection.closing(battle_logs(*args, **kwargs)) as results:
+            for result in results:
+                if result[0] == ("#BBB" if cut == "after_checkpoint" else "#CCC"):
+                    raise KeyboardInterrupt
+                yield result
+
+    path = tmp_path / "resumed.gz"
+    with monkeypatch.context() as interrupt:
+        if cut == "before_checkpoint":
+            interrupt.setattr(collection.CrawlProgress, "consume", before_commit)
+        else:
+            interrupt.setattr(collection, "_battle_logs", during_batch)
+        workers = "2" if cut == "in_flight" else "1"
+        code, stopped = cli(path, *options, "--workers", workers)
+    assert code == 130 and stopped["status"] == "interrupted"
+    assert not path.exists()
+
+    requests_before_resume = len(calls)
+    code, conflict = cli(path, "--resume", "--arena", "Other")
+    assert code == 4 and "--arena differs" in conflict["error"]
+    assert len(calls) == requests_before_resume
+
+    monkeypatch.setattr(population, "utc_now", lambda: "2026-12-19T12:00:00Z")
+    code, resumed = cli(path, "--resume")
+    assert code == 0
+    assert [tag for tag, _, _ in calls[requests_before_resume:]] == (
+        ["#CCC"] if cut == "in_flight" else ["#BBB", "#CCC"]
+    )
+    assert dataset.load_dataset(resumed["source_path"]) == dataset.load_dataset(expected["source_path"])
+    assert dataset.load_dataset(path) == dataset.load_dataset(complete)
+    for field in ("accepted", "requests", "player_outcomes", "battles_skipped_dup",
+                  "rejection_reasons", "population_filters", "population_coverage",
+                  "catalogue_coverage", "projection_exclusions"):
+        assert resumed[field] == expected[field]
+
+
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_export_failure_retries_without_crawling(cli, api, monkeypatch, tmp_path, failure):
+    install, calls = api
+    install({"#AAA": Response(payload=[battle("#BBB")])})
+    path = tmp_path / "decks.gz"
+    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
+    previous = path.read_bytes()
+
+    def fail_with_open_export(rows, name, **kwargs):
+        if name != path:
+            return dataset.save_dataset(rows, name, **kwargs)
+
+        def stop():
+            yield next(iter(rows))
+            raise failure("interrupted training export")
+
+        return dataset.save_dataset(stop(), name, **kwargs)
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(collection, "save_dataset", fail_with_open_export)
+        code, _ = cli(path, "--replace", "--target", "1")
+    assert code == (130 if failure is KeyboardInterrupt else 4)
+    assert path.read_bytes() == previous
+    source, = (tmp_path / "observations").glob("*.json.gz")
+    code, stats = cli(path, "--resume")
+    assert code == 0 and Path(stats["source_path"]) == source
+    assert len(calls) == 1
+    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#BBB_{STAMP}"]
+
+
+def test_extension_skips_unprojectable_and_deduplicated_source_ids(cli, api, tmp_path):
+    install, calls = api
+    omitted = battle("#CCC")
+    del omitted["opponent"][0]["supportCards"]
+    old = [battle("#BBB"), omitted, battle("#DDD")]
+    install({"#AAA": Response(payload=old)})
+    path = tmp_path / "decks.gz"
+    code, first = cli(path, "--target", "3", "--arena", "Selected", "--dedupe")
+    assert code == 0 and first["saved"] == 1
+    code, conflict = cli(path, "--extend", "--target", "1", "--arena", "Other")
+    assert code == 4 and "different population selection" in conflict["error"]
+    assert len(calls) == 1
+
+    install({"#AAA": Response(payload=[*old, battle("#EEE")])})
+    code, second = cli(path, "--extend", "--target", "1", "--arena", "Selected")
+    assert code == 0 and second["battles_skipped_dup"] == 3
+    assert second["existing"] == 1 and second["saved"] == 2
+    _, meta = dataset.load_dataset(path, with_meta=True)
+    assert [entry["source_path"] for entry in meta["collection_history"]] == [
+        first["source_path"], second["source_path"]
+    ]
+
+
+def test_collection_refuses_concurrent_writer(cli, api, tmp_path):
+    _, calls = api
+    path = tmp_path / "decks.gz"
+    with collection.output_lock(tmp_path / ".collection", path.name):
+        code, stats = cli(path, "--replace")
+    assert code == 4 and "another collector owns this output" in stats["error"]
+    assert not calls and not path.exists()
+
+def test_resume_timeout_reuses_partial_export_and_baseline(cli, api, monkeypatch, tmp_path):
+    install, calls = api
+    clock = [100.0]
+    monkeypatch.setattr(collection.time, "monotonic", lambda: clock[0])
+
+    def late():
+        clock[0] += 3
+        return Response(payload=[battle("#CCC")])
+
+    install({"#AAA": Response(payload=[battle("#BBB")]), "#BBB": late})
+    path = tmp_path / "decks.gz"
+    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
+    code, partial = cli(path, "--extend", "--target", "2", "--workers", "1", "--max-time", "2")
+    assert code == 3 and partial["accepted"] == 1
+    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#OLD_{STAMP}", f"#BBB_{STAMP}"]
+
+    install({"#BBB": Response(payload=[battle("#BBB", stamp="20261215T010000.000Z"),
+                                     battle("#CCC")])})
+    code, resumed = cli(path, "--resume")
+    assert code == 0 and resumed["accepted"] == 2 and resumed["existing"] == 1
+    assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB", "#BBB"]
+    assert len(dataset.load_dataset(partial["source_path"])) == 1
+    assert len(dataset.load_dataset(resumed["source_path"])) == 2
+    assert len(dataset.load_dataset(path)) == 3
+
+
+def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, tmp_path):
+    install, calls = api
+    bootstrap = seeds.DEFAULT_SEED_TAG
+    install({
+        bootstrap: Response(payload=[]),
+        LADDER_BOARD: rankings("#ONE"),
+        "#ONE": Response(payload=[battle("#TWO"), battle("#THREE")]),
+    })
+    path = tmp_path / "auto.gz"
+    normal = collection.CrawlProgress.consume
+
+    def stop(self, owner, outcome, battles, **kwargs):
+        if owner == "#ONE":
+            raise KeyboardInterrupt
+        return normal(self, owner, outcome, battles, **kwargs)
+
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(collection.CrawlProgress, "consume", stop)
+        code, result = cli(path, "--mode", "ladder", "--target", "2", automatic=True)
+    assert code == 130 and result["accepted"] == 0
+    seeds.HINTS_PATH.write_text(json.dumps({"Selected": ["#NEW"]}), encoding="utf-8")
+    code, resumed = cli(path, "--resume", automatic=True)
+    assert code == 0 and resumed["seed_discovery"]["discovery_requests"] == 3
+    assert resumed["seed_discovery"]["starting_tags"] == ["#ONE"]
+    assert [tag for tag, _, _ in calls] == [bootstrap, LADDER_BOARD, "#ONE", "#ONE"]
+
+
+def test_extension_retains_ids_from_raw_only_exhaustion(cli, api, tmp_path):
+    install, _ = api
+    omitted = battle("#BBB")
+    del omitted["opponent"][0]["supportCards"]
+    install({"#AAA": Response(payload=[omitted]), "#BBB": Response(payload=[])})
+    path = tmp_path / "raw-only.gz"
+    code, raw_only = cli(path, "--target", "2", "--workers", "1")
+    assert code == 1 and raw_only["accepted"] == 1 and not path.exists()
+    install({"#AAA": Response(payload=[omitted, battle("#CCC")])})
+    code, extension = cli(path, "--extend", "--target", "1")
+    assert code == 0 and extension["battles_skipped_dup"] == 1
+    _, meta = dataset.load_dataset(path, with_meta=True)
+    assert [entry["source_path"] for entry in meta["collection_history"]] == [
+        raw_only["source_path"], extension["source_path"]
+    ]
+
+
+def test_resume_recovers_sqlite_after_process_exit(cli, api, tmp_path):
+    path = tmp_path / "process-exit.gz"
+    script = """
+import os
+import runpy
+import sys
+from pathlib import Path
+
+import requests
+from clash_predictor.data import catalogue, collection, seeds
+
+test = runpy.run_path("tests/test_collection.py")
+battle, Response = test["battle"], test["Response"]
+path = Path(sys.argv[1])
+catalogue.CATALOGUE_DIR = path.parent / "catalogue"
+seeds.POOL_PATH = path.parent / "seed_pool.json"
+seeds.HINTS_PATH = path.parent / "arena_seeds.json"
+collection.get_api_key = lambda: "offline"
+
+def offline(*args, **kwargs):
+    raise requests.ConnectionError
+
+class Session:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def get(self, url, **kwargs):
+        tag = url.split("%23")[1].split("/")[0]
+        return Response(payload=[battle({"AAA": "#BBB", "BBB": "#CCC"}[tag])])
+
+catalogue.requests.get = offline
+collection.requests.Session = Session
+normal = collection.CrawlProgress.consume
+
+def crash(self, owner, outcome, battles, **kwargs):
+    result = normal(self, owner, outcome, battles, **kwargs)
+    if owner == "#BBB":
+        os._exit(79)
+    return result
+
+collection.CrawlProgress.consume = crash
+sys.argv = ["collect.py", "--out", str(path), "--target", "2", "--workers", "1", "--seed", "#AAA"]
+runpy.run_path("collect.py", run_name="__main__")
+"""
+    process = subprocess.run([sys.executable, "-c", script, str(path)], capture_output=True,
+                             text=True, timeout=30)
+    assert process.returncode == 79, process.stderr
+    assert not path.exists()
+    install, calls = api
+    install({"#BBB": Response(payload=[battle("#DDD")])})
+    code, resumed = cli(path, "--resume")
+    assert code == 0 and resumed["accepted"] == 2 and resumed["requests"] == 2
+    assert [tag for tag, _, _ in calls] == ["#BBB"]
+    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#BBB_{STAMP}", f"#DDD_{STAMP}"]

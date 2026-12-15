@@ -91,6 +91,7 @@ class SeedPool:
                         self.hints.setdefault(tag, set()).add(arena)
                         self.sources.setdefault(tag, "arena_hint")
         self.dirty = False
+        self.changed = set()
 
     def add_leaderboard(self, tags, path):
         for tag in tags:
@@ -184,6 +185,7 @@ class SeedPool:
 
     def _remember(self, tag, row):
         self.entries[tag] = row
+        self.changed.add(tag)
         self.dirty = True
         if len(self.entries) > POOL_LIMIT * 2:
             self._trim()
@@ -194,9 +196,9 @@ class SeedPool:
             return (_date(row.get("activity")), _date(row.get("last_success")),
                     _date(row.get("last_check")))
 
-        self.entries = {tag: self.entries[tag] for tag in sorted(
-            self.entries, key=rank, reverse=True
-        )[:POOL_LIMIT]}
+        keep = sorted(self.entries, key=rank, reverse=True)[:POOL_LIMIT]
+        self.changed.update(self.entries.keys() - set(keep))
+        self.entries = {tag: self.entries[tag] for tag in keep}
 
     def save(self):
         if self.dirty:

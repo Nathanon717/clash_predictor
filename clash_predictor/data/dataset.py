@@ -22,12 +22,12 @@ def dataset_path(name):
 
 def iter_decks(name):
     """Stream valid records without retaining a large dataset in memory."""
-    for entry in _entries(name):
+    for entry in iter_entries(name):
         if not entry.get("_meta") and is_valid_deck(entry):
             yield entry
 
 
-def _entries(name, *, strict=False):
+def iter_entries(name, *, strict=False):
     path = dataset_path(name)
     if not path.exists():
         raise FileNotFoundError(path)
@@ -50,7 +50,7 @@ def _entries(name, *, strict=False):
 
 def load_dataset(name, with_meta=False, *, strict=False):
     decks, meta = [], None
-    for entry in _entries(name, strict=strict):
+    for entry in iter_entries(name, strict=strict):
         if entry.get("_meta"):
             if strict and (meta is not None or decks):
                 raise ValueError("expected a single leading metadata record")
@@ -63,7 +63,8 @@ def load_dataset(name, with_meta=False, *, strict=False):
 def save_dataset(decks, name, meta=None, *, replace=True):
     path = dataset_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".dataset-", suffix=".tmp",
+                                         delete=False) as tmp:
         temporary_path = Path(tmp.name)
     try:
         with gzip.open(temporary_path, "wt", encoding="utf-8") as f:
@@ -71,6 +72,8 @@ def save_dataset(decks, name, meta=None, *, replace=True):
                 f.write(json.dumps({**meta, "_meta": True}) + "\n")
             for d in decks:
                 f.write(json.dumps(d) + "\n")
+        with temporary_path.open("r+b") as durable:
+            os.fsync(durable.fileno())
         if replace:
             temporary_path.replace(path)
         else:

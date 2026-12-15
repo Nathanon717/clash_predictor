@@ -1,35 +1,39 @@
 """Breadth-first battle-log crawl against the Clash Royale API."""
 
 import argparse
+import hashlib
+import sqlite3
 import json
 import math
 import re
 import sys
 import time
-from collections import Counter, OrderedDict
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, local
 from uuid import uuid4
 
 import requests
 
 from clash_predictor.config import API_BASE, get_api_key
 from clash_predictor.data import population, seeds
-from clash_predictor.data.catalogue import refresh_catalogue, utc_now
+from clash_predictor.data.catalogue import load_snapshot, refresh_catalogue, utc_now
+from clash_predictor.data.collection_state import Work, output_lock
 from clash_predictor.data.dataset import (
-    dataset_path, dedupe, load_dataset, save_dataset,
+    iter_entries, dataset_path, save_dataset,
 )
 from clash_predictor.data.observations import (
     SOURCE_SCHEMA, build_observation, legacy_deck, project_observations,
 )
 from clash_predictor.data.preparation import projection_metadata
+from clash_predictor.vocab import vocab_hash
 
 BATTLE_TIME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{3}Z")
 EXIT_CODES = {"target_reached": 0, "exhausted": 1, "api_failure": 2, "timeout": 3,
-              "output_error": 4, "invalid_filters": 2}
+              "output_error": 4, "invalid_filters": 2, "interrupted": 130}
 STARTUP_REQUESTS = 12
 DISCOVERY_REQUESTS = 24
 STARTING_PLAYERS = 3
@@ -61,6 +65,11 @@ class BattleLogClient:
         self.requests = self.retries = 0
         self.errors = Counter()
         self.player_outcomes = Counter()
+        self.measured = local()
+
+    def measure(self, request):
+        counts = self.measured.counts = Counter()
+        return (*request(), counts)
 
     def remaining(self):
         return None if self.deadline is None else max(0, self.deadline - time.monotonic())
@@ -75,6 +84,9 @@ class BattleLogClient:
                 if delay <= 0:
                     self.requests += 1
                     self.retries += retry
+                    if getattr(self.measured, "counts", None) is not None:
+                        self.measured.counts["requests"] += 1
+                        self.measured.counts["retries"] += retry
                     return 15 if remaining is None else min(15, remaining)
             self.stopped.wait(min(delay, 15) if remaining is None else min(delay, remaining, 15))
 
@@ -125,6 +137,8 @@ class BattleLogClient:
             with self.lock:
                 if not self.stopped.is_set() and self.remaining() != 0:
                     self.errors[outcome] += 1
+                    if getattr(self.measured, "counts", None) is not None:
+                        self.measured.counts[f"error:{outcome}"] += 1
                     if leaderboard and outcome == "authentication_failed":
                         self.authentication_failed.set()
                     ready_at = time.monotonic() + delay
@@ -154,9 +168,13 @@ def _fetch_logs(client, jobs, results):
             tag = jobs.get()
             if tag is None:
                 break
-            outcome, battles = client.fetch(tag, session)
-            client.record_player(outcome)
-            results.put((tag, outcome, battles))
+            try:
+                outcome, battles, counts = client.measure(lambda: client.fetch(tag, session))
+            except Exception as error:
+                results.put((tag, error, None, None))
+            else:
+                client.record_player(outcome)
+                results.put((tag, outcome, battles, counts))
 
 
 def _battle_logs(frontier, client, max_workers, refill):
@@ -169,23 +187,36 @@ def _battle_logs(frontier, client, max_workers, refill):
         worker.start()
     try:
         while client.remaining() != 0 and not client.authentication_failed.is_set():
-            if not refill() or client.authentication_failed.is_set() or client.remaining() == 0:
-                return
-            batch_size = min(max_workers, len(frontier))
-            if not batch_size:
-                return
-            for _ in range(batch_size):
-                jobs.put(frontier.pop())
-            for _ in range(batch_size):
-                remaining = client.remaining()
-                if remaining == 0 or client.authentication_failed.is_set():
+            tags = frontier.pending()
+            if not tags:
+                if not refill() or client.authentication_failed.is_set() or client.remaining() == 0:
                     return
-                try:
-                    result = results.get(timeout=remaining)
-                except Empty:
+                for _ in range(max_workers):
+                    tag = frontier.pop()
+                    if tag is None:
+                        break
+                    tags.append(tag)
+                if not tags:
                     return
+                frontier.db.commit()
+            for tag in tags:
+                jobs.put(tag)
+            buffered = {}
+            for tag in tags:
+                while tag not in buffered:
+                    remaining = client.remaining()
+                    if remaining == 0 or client.authentication_failed.is_set():
+                        return
+                    try:
+                        result = results.get(timeout=0.25 if remaining is None else min(0.25, remaining))
+                    except Empty:
+                        continue
+                    buffered[result[0]] = result
                 if client.remaining() == 0 or client.authentication_failed.is_set():
                     return
+                result = buffered.pop(tag)
+                if isinstance(result[1], Exception):
+                    raise result[1]
                 yield result
     finally:
         client.stop()
@@ -233,125 +264,214 @@ def extract_deck(battle):
 
 
 class Frontier:
-    def __init__(self, tags):
-        self.discovered = set(tags)
-        self.attempted = set()
-        self.relevant = OrderedDict.fromkeys(tags)
-        self.other = OrderedDict()
-        self.pops = 0
+    def __init__(self, work, tags):
+        self.work = work
+        self.db = work.db
+        for tag in tags:
+            self.discover(tag, relevant=True)
 
     def discover(self, tag, relevant):
-        if tag not in self.discovered:
-            self.discovered.add(tag)
-            (self.relevant if relevant else self.other)[tag] = None
-        elif relevant and tag in self.other:
-            del self.other[tag]
-            self.relevant[tag] = None
+        state = "relevant" if relevant else "other"
+        self.db.execute("INSERT OR IGNORE INTO players (tag, state) VALUES (?, ?)", (tag, state))
+        if relevant:
+            self.move(tag, "relevant", previous="other")
 
-    def claim(self, tag):
-        self.discovered.add(tag)
-        self.attempted.add(tag)
-        self.relevant.pop(tag, None)
-        self.other.pop(tag, None)
+    def _position(self):
+        return self.db.execute("SELECT coalesce(max(seq), 0) + 1 FROM players").fetchone()[0]
+
+    def move(self, tag, state, *, previous=None):
+        # Advancing the row ID moves a promoted or dispatched player to the tail.
+        self.db.execute(
+            "UPDATE players SET seq = ?, state = ? "
+            "WHERE tag = ? AND (? IS NULL OR state = ?)",
+            (self._position(), state, tag, previous, previous),
+        )
+
+    def claim(self, tag, state="probe"):
+        self.discover(tag, relevant=True)
+        self.move(tag, state)
+
+    def attempted(self, tag):
+        row = self.db.execute("SELECT state FROM players WHERE tag = ?", (tag,)).fetchone()
+        return row is not None and row[0] in {"pending", "probe", "done"}
+
+    def complete(self, tag):
+        self.db.execute("UPDATE players SET state = 'done' WHERE tag = ?", (tag,))
+
+    def pending(self):
+        return [tag for tag, in self.db.execute(
+            "SELECT tag FROM players WHERE state = 'pending' ORDER BY seq"
+        )]
+
+    def count(self, *states):
+        if not states:
+            return self.db.execute("SELECT count(*) FROM players").fetchone()[0]
+        placeholders = ",".join("?" for _ in states)
+        return self.db.execute(
+            f"SELECT count(*) FROM players WHERE state IN ({placeholders})", states
+        ).fetchone()[0]
 
     def pop(self):
-        self.pops += 1
-        explore = self.other and self.pops % 4 == 0
-        queue = self.other if explore or not self.relevant else self.relevant
-        tag, _ = queue.popitem(last=False)
-        self.claim(tag)
-        return tag
+        pops = (self.work.get("pops") or 0) + 1
+        preferred = "other" if pops % 4 == 0 else "relevant"
+        for state in (preferred, "other" if preferred == "relevant" else "relevant"):
+            row = self.db.execute(
+                "SELECT tag FROM players WHERE state = ? ORDER BY seq LIMIT 1", (state,)
+            ).fetchone()
+            if row:
+                tag, = row
+                self.work.put("pops", pops)
+                self.move(tag, "pending")
+                return tag
+
+    def __bool__(self):
+        return self.db.execute(
+            "SELECT 1 FROM players WHERE state IN ('relevant', 'other') LIMIT 1"
+        ).fetchone() is not None
 
     def __len__(self):
-        return len(self.relevant) + len(self.other)
+        return self.count("relevant", "other")
 
 
 def _probe_request(client, request):
     def fetch():
         with requests.Session() as session:
-            return request(session)
+            return client.measure(lambda: request(session))
 
     remaining = client.remaining()
     if remaining is None:
         return fetch()
     if remaining == 0:
-        return "cancelled", None
+        return "cancelled", None, Counter()
     results = Queue()
-    Thread(target=lambda: results.put(fetch()), daemon=True).start()
-    try:
-        return results.get(timeout=remaining)
-    except Empty:
-        return "cancelled", None
+    def deliver():
+        try:
+            result = fetch()
+        except Exception as error:
+            result = error
+        results.put(result)
+
+    Thread(target=deliver, daemon=True).start()
+    while remaining:
+        try:
+            result = results.get(timeout=min(0.25, remaining))
+        except Empty:
+            remaining = client.remaining()
+        else:
+            if isinstance(result, Exception):
+                raise result
+            return result
+    return "cancelled", None, Counter()
 
 
 class SeedDiscovery:
-    def __init__(self, pool, frontier, client):
+    def __init__(self, pool, frontier, client, checkpoint, saved):
         self.pool = pool
         self.frontier = frontier
         self.client = client
-        self.paths = iter(seeds.leaderboard_paths(pool.selection))
-        self.leaderboards = []
-        self.probes = []
-        self.requests = 0
+        self.checkpoint = checkpoint
+        self.paths = seeds.leaderboard_paths(pool.selection)
+        self.leaderboards = saved.get("leaderboards", [])
+        self.probes = saved.get("probes", [])
+        self.requests = saved.get("requests", 0)
+        self.pending = saved.get("pending")
 
-    def probe(self, limit, stage, *, manual=False):
+    def state(self):
+        return {"leaderboards": self.leaderboards, "probes": self.probes,
+                "requests": self.requests, "pending": self.pending}
+
+    def choose(self, *, explore=False):
+        attempted = {tag for tag in self.pool.sources if self.frontier.attempted(tag)}
+        return self.pool.choose(attempted, explore=explore)
+
+    def _leaderboard(self, path):
+        if self.pending is None:
+            self.pending = {"path": path}
+            self.requests += 1
+            self.checkpoint()
+        outcome, items, counts = _probe_request(
+            self.client, lambda session: self.client.leaderboard(path, session)
+        )
+        if outcome in {"cancelled", "authentication_failed"} or self.client.remaining() == 0:
+            return False
+        tags = [seeds.player_tag(item.get("tag"))
+                for item in (items or ())[:seeds.LEADERBOARD_LIMIT] if isinstance(item, dict)]
+        self.pool.add_leaderboard(tags, path)
+        self.leaderboards.append({"path": path, "outcome": outcome,
+                                  "candidates": len({tag for tag in tags if tag})})
+        self.pending = None
+        self.checkpoint(counts)
+        return True
+
+    def probe(self, limit, stage, *, manual=False, diagnostic=False):
         if self.client.remaining() == 0 or self.client.authentication_failed.is_set():
             return None
-        if manual:
-            if not self.frontier:
+        if self.pending and "path" in self.pending:
+            if not self._leaderboard(self.pending["path"]):
                 return None
-            tag = self.frontier.pop()
-            source = "manual"
-        else:
-            tag = self.pool.choose(self.frontier.attempted, explore=len(self.probes) % 4 == 3)
-            # Give leaderboards a chance even when many historical hints remain.
-            while self.requests < limit and (tag is None or self.requests == 4):
-                path = next(self.paths, None)
-                if path is None:
-                    break
-                self.requests += 1
-                outcome, items = _probe_request(
-                    self.client, lambda session: self.client.leaderboard(path, session)
-                )
-                tags = [seeds.player_tag(item.get("tag"))
-                        for item in (items or ())[:seeds.LEADERBOARD_LIMIT] if isinstance(item, dict)]
-                self.pool.add_leaderboard(tags, path)
-                self.leaderboards.append({"path": path, "outcome": outcome,
-                                          "candidates": len({tag for tag in tags if tag})})
-                if self.client.authentication_failed.is_set() or self.client.remaining() == 0:
+        if self.pending is None:
+            if manual:
+                if not self.frontier:
                     return None
-                tag = self.pool.choose(self.frontier.attempted)
-            if tag is None or self.requests >= limit:
-                return None
-            source = self.pool.sources[tag]
+                tag = self.frontier.pop()
+                source = "manual"
+            else:
+                tag = self.choose(explore=len(self.probes) % 4 == 3)
+                # Give leaderboards a chance even when many historical hints remain.
+                while self.requests < limit and (tag is None or self.requests == 4):
+                    if len(self.leaderboards) >= len(self.paths):
+                        break
+                    if not self._leaderboard(self.paths[len(self.leaderboards)]):
+                        return None
+                    tag = self.choose()
+                if tag is None or self.requests >= limit:
+                    return None
+                source = self.pool.sources[tag]
             self.frontier.claim(tag)
-        self.requests += 1
-        outcome, battles = _probe_request(
+            self.pending = {"tag": tag, "source": source, "stage": stage}
+            self.requests += 1
+            self.checkpoint()
+        tag = self.pending["tag"]
+        outcome, battles, counts = _probe_request(
             self.client, lambda session: self.client.fetch(tag, session, attempts=1)
         )
         self.client.record_player(outcome)
-        probe = {"tag": tag, "source": source, "stage": stage, "outcome": outcome}
+        if (outcome == "cancelled" or self.client.remaining() == 0
+                or outcome == "authentication_failed" and not diagnostic):
+            return None
+        return {**self.pending, "outcome": outcome}, battles, counts
+
+    def finish(self, probe, counts):
         self.probes.append(probe)
-        return probe, battles
+        self.pending = None
+        self.frontier.complete(probe["tag"])
+        self.checkpoint(counts, probe["outcome"])
 
 
 class CrawlProgress:
-    def __init__(self, selection, pool, frontier, target, existing_ids, automatic):
+    def __init__(self, selection, pool, frontier, target, automatic, saved):
         self.selection = selection
         self.pool = pool
         self.frontier = frontier
         self.target = target
         self.automatic = automatic
-        self.seen_ids = set(existing_ids or ())
-        self.observations = []
-        self.rejected = Counter()
-        self.selection_rejections = Counter()
-        self.coverage = population.PopulationCoverage()
-        self.duplicates = 0
-        self.dry = 0
-        self.start_yield = {}
+        self.work = frontier.work
+        self.rejected = Counter(saved.get("rejected"))
+        self.selection_rejections = Counter(saved.get("selection_rejections"))
+        self.coverage = population.PopulationCoverage(saved.get("coverage"))
+        self.duplicates = saved.get("duplicates", 0)
+        self.dry = saved.get("dry", 0)
+        self.last_reseed = saved.get("last_reseed", 0)
+        self.start_yield = saved.get("start_yield", {})
+        self.startup_done = saved.get("startup_done", False)
 
-    def consume(self, client, owner, outcome, battles, *, diagnostic=False):
+    def state(self):
+        return {"rejected": self.rejected, "selection_rejections": self.selection_rejections,
+                "coverage": self.coverage.report(), "duplicates": self.duplicates, "dry": self.dry,
+                "last_reseed": self.last_reseed, "start_yield": self.start_yield,
+                "startup_done": self.startup_done}
+
+    def consume(self, owner, outcome, battles, *, diagnostic=False):
         coverage = population.PopulationCoverage()
         collected_at = utc_now()
         accepted, eligible, sample = 0, 0, 0
@@ -359,16 +479,14 @@ class CrawlProgress:
         eligible_ids = set()
         rejection_counts = Counter()
         for battle in battles or ():
-            if client.remaining() == 0 or client.authentication_failed.is_set():
-                break
             try:
                 identity = _identity(battle)
             except ValueError:
-                if len(self.observations) < self.target:
+                if self.work.accepted < self.target:
                     self.rejected["malformed_battle"] += 1
                 continue
             if identity is None:
-                if len(self.observations) < self.target:
+                if self.work.accepted < self.target:
                     self.rejected["battle_format"] += 1
                 try:
                     latest_activity = max(latest_activity, _battle_timestamp(battle.get("battleTime")))
@@ -384,10 +502,10 @@ class CrawlProgress:
             })
             coverage.record(own_fields)
             sample += 1
-            full = len(self.observations) >= self.target
+            full = self.work.accepted >= self.target
             if not full and not diagnostic:
                 self.frontier.discover(tag, relevant=not self.automatic)
-            duplicate = observation_id in self.seen_ids
+            duplicate = self.work.has_id(observation_id)
             if duplicate and not full:
                 self.duplicates += 1
             try:
@@ -413,79 +531,84 @@ class CrawlProgress:
                 continue
             self.frontier.discover(tag, relevant=True)
             if not duplicate:
-                self.seen_ids.add(observation_id)
-                self.observations.append(observation)
+                self.work.append(observation)
                 self.coverage.record(fields)
                 accepted += 1
 
         report = coverage.report()
-        if client.remaining() != 0 and not client.authentication_failed.is_set():
-            self.pool.record(owner, outcome, report, sample, eligible, latest_activity)
+        self.pool.record(owner, outcome, report, sample, eligible, latest_activity)
         return {"sample": sample, "eligible": eligible, "accepted": accepted,
                 "selection_rejections": dict(rejection_counts), "owner_coverage": report}
 
-    def crawl(self, client, discovery, starting_tags, max_workers, print_every, diagnostic):
-        if self.automatic or diagnostic:
-            for _ in range(STARTUP_REQUESTS):
-                result = discovery.probe(STARTUP_REQUESTS, "startup", manual=not self.automatic)
+    def crawl(self, client, discovery, starting_tags, max_workers, print_every, diagnostic,
+              checkpoint):
+        started = time.monotonic()
+        if (self.automatic or diagnostic) and not self.startup_done:
+            while self.work.accepted < self.target and (
+                not self.automatic or len(starting_tags) < STARTING_PLAYERS
+            ):
+                if discovery.requests >= STARTUP_REQUESTS and not discovery.pending:
+                    break
+                result = discovery.probe(STARTUP_REQUESTS, "startup", manual=not self.automatic,
+                                         diagnostic=diagnostic)
                 if result is None:
                     break
-                probe, battles = result
-                probe.update(self.consume(client, probe["tag"], probe["outcome"], battles,
+                probe, battles, counts = result
+                probe.update(self.consume(probe["tag"], probe["outcome"], battles,
                                           diagnostic=diagnostic))
                 if self.automatic and probe["eligible"]:
                     starting_tags.append(probe["tag"])
-                if len(self.observations) >= self.target or (
-                    self.automatic and len(starting_tags) >= STARTING_PLAYERS
-                ):
-                    break
-        if diagnostic or len(self.observations) >= self.target:
+                discovery.finish(probe, counts)
+            if client.remaining() == 0 or client.authentication_failed.is_set():
+                return
+            self.startup_done = True
+            checkpoint()
+        if (diagnostic or self.work.accepted >= self.target
+                or self.automatic and self.dry >= DRY_LIMIT):
             client.stop()
             return
 
-        last_reseed = 0
-
-        def refill():
-            nonlocal last_reseed
-            if not self.automatic:
-                return
-            due = self.dry - last_reseed >= RESEED_INTERVAL
-            if due or not self.frontier:
-                last_reseed = self.dry
-                while discovery.requests < DISCOVERY_REQUESTS:
-                    result = discovery.probe(DISCOVERY_REQUESTS, "reseed")
-                    if result is None:
-                        return
-                    probe, battles = result
-                    probe.update(self.consume(client, probe["tag"], probe["outcome"], battles))
-                    if probe["accepted"]:
-                        self.dry = last_reseed = 0
-                    if self.frontier or len(self.observations) >= self.target:
-                        break
-
         def replenish():
-            refill()
-            return len(self.observations) < self.target
+            if self.automatic:
+                due = self.dry - self.last_reseed >= RESEED_INTERVAL
+                if due or not self.frontier or discovery.pending:
+                    self.last_reseed = self.dry
+                    while discovery.requests < DISCOVERY_REQUESTS or discovery.pending:
+                        result = discovery.probe(DISCOVERY_REQUESTS, "reseed")
+                        if result is None:
+                            break
+                        probe, battles, counts = result
+                        probe.update(self.consume(probe["tag"], probe["outcome"], battles))
+                        if probe["accepted"]:
+                            self.dry = self.last_reseed = 0
+                        discovery.finish(probe, counts)
+                        if self.frontier or self.work.accepted >= self.target:
+                            break
+            return self.work.accepted < self.target
 
         manual_starts = set() if self.automatic else set(starting_tags)
-        next_progress = print_every
+        initial = self.work.accepted
+        next_progress = (initial // print_every + 1) * print_every if print_every else 0
         with closing(_battle_logs(self.frontier, client, max_workers, replenish)) as logs:
-            for tag, outcome, battles in logs:
-                result = self.consume(client, tag, outcome, battles)
+            for tag, outcome, battles, counts in logs:
+                result = self.consume(tag, outcome, battles)
                 if tag in manual_starts:
                     self.start_yield[tag] = {"outcome": outcome, **result}
-                if len(self.observations) >= self.target:
-                    break
                 if result["accepted"]:
-                    self.dry = last_reseed = 0
+                    self.dry = self.last_reseed = 0
                 else:
                     self.dry += 1
-                if self.automatic and self.dry >= DRY_LIMIT:
-                    break
-                if print_every and len(self.observations) >= next_progress:
-                    print(f"{len(self.observations):,}/{self.target:,} collected, "
+                self.frontier.complete(tag)
+                checkpoint(counts, outcome)
+                if print_every and self.work.accepted >= next_progress:
+                    elapsed = max(time.monotonic() - started, 0.001)
+                    print(f"{self.work.accepted:,}/{self.target:,} collected, "
+                          f"{self.target - self.work.accepted:,} remaining, "
+                          f"{(self.work.accepted - initial) / elapsed:,.1f}/s, "
                           f"{len(self.frontier):,} queued", file=sys.stderr, flush=True)
-                    next_progress = (len(self.observations) // print_every + 1) * print_every
+                    next_progress = (self.work.accepted // print_every + 1) * print_every
+                if self.work.accepted >= self.target or self.automatic and self.dry >= DRY_LIMIT:
+                    break
 
 
 def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
@@ -493,27 +616,66 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     selection = selection if selection is not None else population.Population(
         arenas=(arena,) if arena else (),
     )
+    with closing(sqlite3.connect(":memory:")) as db:
+        work = Work(db)
+        for identity in existing_ids or ():
+            work.remember_id(identity)
+        stats, snapshot = _crawl(work, seed, target, max_workers, max_time, print_every,
+                                 selection, diagnostic)
+        return list(work.observations()), stats, snapshot
+
+
+def _crawl(work, seed, target, max_workers, max_time, print_every, selection, diagnostic=False):
     started = time.monotonic()
     deadline = None if max_time is None else started + max_time
     supplied = [seed] if isinstance(seed, str) else list(seed or ())
     tags = list(dict.fromkeys(seeds.player_tag(tag) for tag in supplied))
     automatic = not supplied
-    starting_tags = [tag for tag in tags if tag]
-    frontier = Frontier(starting_tags)
-    pool = seeds.SeedPool(selection, utc_now())
-    progress = CrawlProgress(selection, pool, frontier, target, existing_ids, automatic)
+    saved = work.get("checkpoint") or {}
+    starting_tags = saved.get("starting_tags", [tag for tag in tags if tag])
+    frontier = Frontier(work, () if saved else starting_tags)
+    pool = seeds.SeedPool(selection, saved.get("pool_now") or utc_now())
+    if saved:
+        entries = work.seed_entries()
+        pool.entries = {tag: entries[tag] for tag in saved["pool_order"]}
+        pool.sources = saved["pool_sources"]
+        pool.hints = {tag: set(arenas) for tag, arenas in saved["pool_hints"].items()}
+        pool.warnings = saved["pool_warnings"]
+        pool.dirty = saved["pool_dirty"]
+    else:
+        pool.changed.update(pool.entries)
+    progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}))
     client = discovery = snapshot = None
-    player_outcomes = Counter()
+    committed_counts = Counter(saved.get("counts"))
+    committed_outcomes = Counter(saved.get("player_outcomes"))
+    player_outcomes = committed_outcomes.copy()
     api_errors = {}
-    catalogue = {"status": "not_checked", "snapshot_id": None}
+    catalogue = saved.get("catalogue", {"status": "not_checked", "snapshot_id": None})
+    elapsed = saved.get("elapsed_s", 0)
     status = "target_reached"
+
+    def checkpoint(counts=None, outcome=None):
+        committed_counts.update(counts or {})
+        if outcome:
+            committed_outcomes[outcome] += 1
+        work.update_seed_entries(pool.entries, pool.changed)
+        work.put("checkpoint", {
+            "starting_tags": starting_tags, "pool_now": pool.now, "pool_order": list(pool.entries),
+            "pool_sources": pool.sources, "pool_warnings": pool.warnings, "pool_dirty": pool.dirty,
+            "pool_hints": {tag: sorted(arenas) for tag, arenas in pool.hints.items()},
+            "elapsed_s": elapsed + time.monotonic() - started, "counts": committed_counts,
+            "player_outcomes": committed_outcomes, "catalogue": catalogue,
+            "progress": progress.state(), "discovery": discovery.state() if discovery else {},
+        })
+        work.db.commit()
+        pool.changed.clear()
 
     if deadline is not None and time.monotonic() >= deadline:
         status = "timeout"
     elif None in tags:
         player_outcomes["bad_tag"] += 1
         status = "api_failure"
-    elif target:
+    elif target > work.accepted:
         try:
             key = get_api_key()
             if not key:
@@ -524,37 +686,50 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
         else:
             headers = {"Authorization": f"Bearer {key}"}
             client = BattleLogClient(deadline, headers)
-            remaining = client.remaining()
-            catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
-            snapshot, catalogue = refresh_catalogue(headers, timeout=catalogue_timeout)
+            if catalogue["status"] == "not_checked":
+                remaining = client.remaining()
+                catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
+                snapshot, catalogue = refresh_catalogue(headers, timeout=catalogue_timeout)
+            elif catalogue["snapshot_id"]:
+                snapshot = load_snapshot(catalogue["snapshot_id"])
             if catalogue["status"] != "fresh":
                 print(f"Warning: catalogue {catalogue['status']} ({catalogue['error']})",
                       file=sys.stderr)
-            discovery = SeedDiscovery(pool, frontier, client)
-            progress.crawl(client, discovery, starting_tags, max_workers, print_every, diagnostic)
+            discovery = SeedDiscovery(pool, frontier, client, checkpoint, saved.get("discovery", {}))
+            checkpoint()
+            progress.crawl(client, discovery, starting_tags, max_workers, print_every, diagnostic,
+                           checkpoint)
             pool.save()
 
-            player_outcomes = client.player_outcomes
+            player_outcomes.update(client.player_outcomes)
             api_errors = dict(client.errors)
             healthy = {"fetched", "empty_log"} | ({"bad_tag"} if automatic else set())
             if client.authentication_failed.is_set():
                 status = "api_failure"
-            elif len(progress.observations) == target or (diagnostic and any(
+            elif work.accepted == target or (diagnostic and any(
                 probe["eligible"] for probe in discovery.probes
             )):
                 status = "target_reached"
             elif client.remaining() == 0:
                 status = "timeout"
-            elif player_outcomes.keys() - healthy:
+            elif client.player_outcomes.keys() - healthy:
                 status = "api_failure"
             else:
                 status = "exhausted"
+    if snapshot is None and catalogue["snapshot_id"]:
+        snapshot = load_snapshot(catalogue["snapshot_id"])
 
+    for key, count in saved.get("counts", {}).items():
+        if key.startswith("error:"):
+            name = key.removeprefix("error:")
+            api_errors[name] = api_errors.get(name, 0) + count
     fetched = player_outcomes["fetched"] + player_outcomes["empty_log"]
     rejected = progress.rejected + progress.selection_rejections
     selected = progress.coverage.report()
-    probes = discovery.probes if discovery else []
-    leaderboards = discovery.leaderboards if discovery else []
+    discovery_state = discovery.state() if discovery else saved.get("discovery", {})
+    probes = discovery_state.get("probes", [])
+    leaderboards = discovery_state.get("leaderboards", [])
+    discovery_requests = discovery_state.get("requests", 0)
     credentials = "unverified"
     if "missing_credentials" in api_errors or "authentication_failed" in api_errors:
         credentials = "missing" if "missing_credentials" in api_errors else "rejected"
@@ -565,16 +740,16 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     seed_report = {
         "mode": "automatic" if automatic else "manual",
         "starting_tags": starting_tags if automatic else [
-            tag for tag in starting_tags if tag in frontier.attempted
+            tag for tag in starting_tags if frontier.attempted(tag)
         ],
         "requested_tags": supplied,
         "manual_start_yield": progress.start_yield,
         "probes": probes,
         "leaderboards": leaderboards,
-        "discovery_requests": discovery.requests if discovery else 0,
+        "discovery_requests": discovery_requests,
         "discovery_request_limit": DISCOVERY_REQUESTS if automatic else None,
         "known_candidates": len(pool.sources),
-        "untried_candidates": len(pool.sources.keys() - frontier.attempted) if automatic else 0,
+        "untried_candidates": sum(not frontier.attempted(tag) for tag in pool.sources) if automatic else 0,
         "dry_logs": progress.dry,
         "dry_log_limit": DRY_LIMIT if automatic else None,
         "warnings": pool.warnings,
@@ -582,22 +757,22 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     if status == "exhausted":
         if progress.dry >= DRY_LIMIT and automatic:
             seed_report["exhaustion_reason"] = "dry_log_limit"
-        elif automatic and discovery.requests >= DISCOVERY_REQUESTS:
+        elif automatic and discovery_requests >= DISCOVERY_REQUESTS:
             seed_report["exhaustion_reason"] = "discovery_request_limit"
         else:
             seed_report["exhaustion_reason"] = "no_suitable_logs" if diagnostic else "frontier_empty"
     stats = {
         "status": status,
-        "accepted": len(progress.observations),
-        "elapsed_s": round(time.monotonic() - started, 3),
-        "players_discovered": len(frontier.discovered),
+        "accepted": work.accepted,
+        "elapsed_s": round(elapsed + time.monotonic() - started, 3),
+        "players_discovered": frontier.count(),
         "players_fetched": fetched,
         "players_failed": sum(player_outcomes.values()) - fetched,
         "players_queued": len(frontier),
-        "players_pending": len(frontier.attempted) - sum(player_outcomes.values()) if client else 0,
+        "players_pending": max(0, frontier.count() - len(frontier) - sum(player_outcomes.values())),
         "player_outcomes": dict(player_outcomes),
-        "requests": client.requests if client else 0,
-        "retries": client.retries if client else 0,
+        "requests": saved.get("counts", {}).get("requests", 0) + (client.requests if client else 0),
+        "retries": saved.get("counts", {}).get("retries", 0) + (client.retries if client else 0),
         "api_errors": api_errors,
         "credentials": credentials,
         "seed_discovery": seed_report,
@@ -611,7 +786,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
         "source_schema": SOURCE_SCHEMA,
         "catalogue": catalogue,
     }
-    return progress.observations, stats, snapshot
+    return stats, snapshot
 
 
 def _nonnegative_int(value):
@@ -637,15 +812,16 @@ def _duration(value):
 
 def add_arguments(ap):
     ap.add_argument("--out", required=True, help="dataset filename (under data/datasets/)")
-    ap.add_argument("--target", type=_nonnegative_int, default=50000,
-                    help="additional observations to accept before optional deduplication")
+    ap.add_argument("--target", type=_nonnegative_int,
+                    help="additional observations before deduplication (default: 50000)")
     add_seed_arguments(ap)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--extend", action="store_true",
                       help="add observations to --out, skipping IDs already in it")
+    mode.add_argument("--resume", action="store_true", help="continue saved work for --out")
     mode.add_argument("--replace", action="store_true", help="allow replacing an existing --out")
-    ap.add_argument("--workers", type=_positive_int, default=8)
-    ap.add_argument("--dedupe", action="store_true", help="collapse identical decks before saving")
+    ap.add_argument("--workers", type=_positive_int, help="parallel log requests (default: 8)")
+    ap.add_argument("--dedupe", action="store_true", default=None, help="collapse identical decks before saving")
 
 
 def add_seed_arguments(ap):
@@ -687,69 +863,279 @@ def diagnose(args):
     return code
 
 
-def run(args):
-    selection = _selection(args)
-    if selection is None:
-        return EXIT_CODES["invalid_filters"]
-    path = dataset_path(args.out).absolute()
-    existed = path.exists()
-    if existed and not (args.extend or args.replace):
-        print(json.dumps({"status": "output_error", "error": "output exists; use --extend or --replace",
-                          "saved": 0, "path": str(path)}))
-        return EXIT_CODES["output_error"]
+FILTER_ARGUMENTS = {
+    "mode": "modes", "arena": "arenas", "trophies": "trophy_ranges", "league": "ranked_leagues",
+    "battle_from": "battle_from", "battle_to": "battle_to", "max_battle_age": "max_battle_age_days",
+}
 
-    try:
-        existing = load_dataset(path) if args.extend and existed else []
-    except (OSError, EOFError, UnicodeError):
-        print(json.dumps({"status": "output_error", "error": "could not read existing dataset",
-                          "saved": 0, "path": str(path)}))
-        return EXIT_CODES["output_error"]
 
-    observations, stats, snapshot = crawl(
-        args.seed, args.target,
-        existing_ids={d["id"] for d in existing if isinstance(d.get("id"), str)},
-        max_workers=args.workers, max_time=args.max_time, selection=selection,
-    )
-    arena = selection.arenas[0] if len(selection.arenas) == 1 else None
+def _population_policy(settings):
+    return {key: sorted(map(repr, settings[key])) if isinstance(settings[key], list) else settings[key]
+            for key in FILTER_ARGUMENTS.values()}
+
+
+def _resume_options(args, config):
+    if config is None or config.get("complete"):
+        raise ValueError("no unfinished collection for this output")
+    for option in ("target", "workers", "dedupe"):
+        supplied = getattr(args, option)
+        if supplied is not None and supplied != config[option]:
+            raise ValueError(f"--{option} differs from the saved run")
+    if args.seed is not None and list(map(seeds.player_tag, args.seed)) != list(
+        map(seeds.player_tag, config["seed"] or ())
+    ):
+        raise ValueError("--seed differs from the saved run")
+    saved = config["selection"]
+    for argument, key in FILTER_ARGUMENTS.items():
+        supplied = getattr(args, argument)
+        if supplied is None:
+            continue
+        if isinstance(supplied, list):
+            supplied = list(dict.fromkeys(supplied))
+            if argument == "trophies":
+                supplied = list(map(list, supplied))
+        if supplied != saved[key]:
+            raise ValueError(f"--{argument.replace('_', '-')} differs from the saved run")
+    return population.Population.from_settings(saved)
+
+
+def _file_digest(path):
+    if path.exists():
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    return None
+
+
+def _check_destination(path, config):
+    current = _file_digest(path)
+    if current == config["baseline_digest"]:
+        return current is not None
+    if current:
+        with closing(iter_entries(path, strict=True)) as entries:
+            meta = next(entries, {})
+        if meta.get("_meta") and meta.get("collection_run_id") == config["run_id"]:
+            return True
+    raise ValueError("output changed since the collection started")
+
+
+def _import_baseline(work, path, selection, previous, digest):
+    history, warnings = [], []
+    count = 0
+    known_filters = False
+    entries = iter_entries(path, strict=True) if digest else ()
+    for entry in entries:
+        if entry.get("_meta"):
+            filters = entry.get("population_filters")
+            if filters:
+                compatible = _population_policy(filters) == _population_policy(selection.settings)
+                if not compatible:
+                    raise ValueError("existing dataset uses a different population selection")
+                known_filters = True
+            if entry.get("vocab_hash", vocab_hash) != vocab_hash:
+                raise ValueError("existing dataset uses a different training vocabulary")
+            history = entry.get("collection_history") or []
+            warnings = entry.get("extension_warnings", [])
+            if not history and entry.get("source_path"):
+                history = [{"source_path": entry["source_path"],
+                            "population_filters": filters,
+                            "catalogue_snapshot_id": entry.get("catalogue_snapshot_id")}]
+                warnings = [*warnings, "older dataset metadata lists only the latest source export"]
+            continue
+        work.add_baseline(entry)
+        if isinstance(entry.get("id"), str):
+            work.remember_id(entry["id"])
+        count += 1
+    if previous and previous.get("unpublished_history") and previous["baseline_digest"] == digest:
+        if _population_policy(previous["selection"]) != _population_policy(selection.settings):
+            raise ValueError("previous collection uses a different population selection")
+        published_ids = {entry.get("collection_run_id") for entry in history}
+        history.extend(entry for entry in previous["unpublished_history"]
+                       if entry["collection_run_id"] not in published_ids)
+    if digest and not known_filters:
+        warnings = [*warnings, "legacy training rows have no verified population filters"]
+    if digest and not history:
+        warnings = [*warnings, "legacy source IDs are limited to IDs present in training rows"]
+    for previous in history:
+        source = previous.get("source_path")
+        if source:
+            for row in iter_entries(source, strict=True):
+                if not row.get("_meta") and isinstance(row.get("id"), str):
+                    work.remember_id(row["id"])
+    return count, history, list(dict.fromkeys(warnings))
+
+
+def _start_run(work, path, args, selection, previous):
+    digest = _file_digest(path)
+    if previous and not previous.get("complete") and not args.replace:
+        raise ValueError("unfinished collection exists; use --resume or --replace")
+    if digest and not (args.extend or args.replace):
+        raise ValueError("output exists; use --extend or --replace")
+    with work.db:
+        work.reset()
+        count, history, warnings = (0, [], [])
+        if args.extend:
+            count, history, warnings = _import_baseline(work, path, selection, previous, digest)
+        config = {
+            "run_id": uuid4().hex, "seed": args.seed, "target": 50000 if args.target is None else args.target,
+            "workers": args.workers or 8, "dedupe": bool(args.dedupe), "selection": selection.settings,
+            "baseline_digest": digest, "existing": count, "history": history, "warnings": warnings,
+            "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA, "vocab_hash": vocab_hash,
+        }
+        work.put("run", config)
+    return config
+
+
+def _stage_projection(work, snapshot, deduplicate):
+    # The temporary tables are disk-backed. Keep only a projection chunk in Python.
+    db = work.db
+    db.execute("PRAGMA temp_store = FILE")
+    db.execute("CREATE TEMP TABLE training (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+    db.execute("CREATE TEMP TABLE compositions (key TEXT PRIMARY KEY)")
+    excluded, coverage = Counter(), Counter()
+    projected = saved = 0
+
+    def stage(rows):
+        nonlocal saved
+        for row in rows:
+            if deduplicate:
+                try:
+                    cards = set(row["cards"])
+                    key = json.dumps([sorted(cards, key=repr), row["tower_troop"]], sort_keys=True)
+                except (KeyError, TypeError):
+                    continue
+                inserted = db.execute("INSERT OR IGNORE INTO compositions VALUES (?)", (key,))
+                if not inserted.rowcount:
+                    continue
+            db.execute("INSERT INTO training (payload) VALUES (?)", (json.dumps(row),))
+            saved += 1
+
+    stage(work.baseline())
+    for batch in work.observation_batches():
+        rows, omitted, counts = project_observations(batch, snapshot)
+        projected += len(rows)
+        excluded.update(omitted)
+        coverage.update(counts)
+        stage(rows)
+    return saved, projected, dict(excluded), dict(coverage)
+
+
+def _history_entry(config, stats):
+    return {"collection_run_id": config["run_id"], "source_path": stats.get("source_path"),
+            "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"],
+            "population_filters": config["selection"], "status": stats["status"],
+            "accepted": stats["accepted"], "collected_at": config["collected_at"]}
+
+
+def _publish(work, path, config, stats, snapshot):
+    selection = config["selection"]
+    arenas = selection["arenas"]
     manual = stats["seed_discovery"]["requested_tags"]
-    run_meta = {"seed": manual[0] if len(manual) == 1 else None,
-                "starting_tags": stats["seed_discovery"]["starting_tags"],
-                "arena": arena, "target": args.target,
-                "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA,
-                "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"],
-                "population_filters": stats["population_filters"],
-                "population_coverage": stats["population_coverage"]}
-    stats.update(existing=len(existing), requested=args.target, saved=0, path=str(path))
-    if observations:
-        source = path.parent / "observations" / f"{path.name}.{uuid4().hex}.json.gz"
-        try:
-            save_dataset(observations, source, meta={**run_meta, "crawl_stats": stats}, replace=False)
-        except OSError:
-            stats.update(status="output_error", error="could not publish source observations")
-            print(json.dumps(stats, indent=2))
-            return EXIT_CODES["output_error"]
+    run_meta = {
+        "collection_run_id": config["run_id"], "seed": manual[0] if len(manual) == 1 else None,
+        "starting_tags": stats["seed_discovery"]["starting_tags"],
+        "arena": arenas[0] if len(arenas) == 1 else None, "target": config["target"],
+        "collected_at": config["collected_at"], "source_schema": SOURCE_SCHEMA,
+        "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"],
+        "population_filters": selection, "population_coverage": stats["population_coverage"],
+    }
+    elapsed = stats["elapsed_s"]
+    stats.update(existing=config["existing"], requested=config["target"], saved=0, path=str(path),
+                 remaining=config["target"] - work.accepted, extension_warnings=config["warnings"],
+                 observations_per_s=round(work.accepted / elapsed, 2) if elapsed else None)
+    if work.accepted:
+        source = path.parent / "observations" / (
+            f"{path.name}.{config['run_id']}.{work.accepted}.json.gz"
+        )
+        if not source.exists():
+            try:
+                save_dataset(work.observations(), source,
+                             meta={**run_meta, "crawl_stats": stats}, replace=False)
+            except OSError:
+                stats.update(status="output_error", error="could not publish source observations")
+                return
         stats["source_path"] = str(source)
 
-    decks, excluded, coverage = project_observations(observations, snapshot)
-    all_decks = existing + decks
-    if args.dedupe:
-        all_decks = dedupe(all_decks)
-    stats.update(projected=len(decks), projection_exclusions=excluded, catalogue_coverage=coverage,
-                 collapsed=len(existing) + len(decks) - len(all_decks))
+    saved, projected, excluded, coverage = _stage_projection(work, snapshot, config["dedupe"])
+    stats.update(projected=projected, projection_exclusions=excluded, catalogue_coverage=coverage,
+                 collapsed=config["existing"] + projected - saved)
     status = stats["status"]
-    if status == "target_reached" or (decks and status in {"exhausted", "timeout"}):
-        stats["saved"] = len(all_decks)
+    if status == "target_reached" or (projected and status in {"exhausted", "timeout"}):
+        stats["saved"] = saved
         meta = {
-            **run_meta, **projection_metadata(observations, snapshot, deduplicated=args.dedupe),
-            "deck_count": len(all_decks), "crawl_stats": stats,
-            "source_path": stats.get("source_path"),
+            **run_meta, **projection_metadata(work.observations(), snapshot, deduplicated=config["dedupe"]),
+            "deck_count": saved, "crawl_stats": stats, "source_path": stats.get("source_path"),
+            "collection_history": [*config["history"], _history_entry(config, stats)],
+            "extension_warnings": config["warnings"],
         }
+        decks = (json.loads(row) for row, in work.db.execute("SELECT payload FROM training ORDER BY seq"))
         try:
-            save_dataset(all_decks, path, meta=meta, replace=existed)
+            save_dataset(decks, path, meta=meta, replace=_check_destination(path, config))
         except OSError:
             stats.update(status="output_error", error="could not publish dataset", saved=0)
+
+
+def run(args):
+    selection = None if args.resume else _selection(args)
+    if not args.resume and selection is None:
+        return EXIT_CODES["invalid_filters"]
+    path = dataset_path(args.out).resolve()
+    directory = path.parent / ".collection"
+    stats = {"status": "output_error", "saved": 0, "path": str(path)}
+    try:
+        with output_lock(directory, path.name), closing(
+            sqlite3.connect(directory / f"{path.name}.sqlite3")
+        ) as db:
+            work = Work(db)
+            previous = work.get("run")
+            if args.resume:
+                config = previous
+                selection = _resume_options(args, config)
+                if config["source_schema"] != SOURCE_SCHEMA or config["vocab_hash"] != vocab_hash:
+                    raise ValueError("saved run uses a different source schema or training vocabulary")
+                _check_destination(path, config)
+            else:
+                config = _start_run(work, path, args, selection, previous)
+            try:
+                stats = _finish_run(work, path, config, selection, args.max_time)
+            except KeyboardInterrupt:
+                db.rollback()
+                accepted, = db.execute("SELECT count(*) FROM observations").fetchone()
+                stats = {"status": "interrupted", "saved": 0, "path": str(path),
+                         "accepted": accepted, "remaining": config["target"] - accepted}
+    except KeyboardInterrupt:
+        stats = {"status": "interrupted", "saved": 0, "path": str(path)}
+    except (OSError, EOFError, ValueError, sqlite3.Error) as error:
+        stats = {"status": "output_error", "error": str(error), "saved": 0, "path": str(path)}
     print(json.dumps(stats, indent=2))
     return EXIT_CODES[stats["status"]]
+
+
+def _finish_run(work, path, config, selection, max_time):
+    db = work.db
+    finished = work.get("finished_crawl")
+    if finished is None:
+        stats, snapshot = _crawl(work, config["seed"], config["target"], config["workers"],
+                                 max_time, 500, selection)
+        if stats["status"] in {"target_reached", "exhausted"}:
+            with db:
+                work.put("finished_crawl", stats)
+    else:
+        stats = finished
+        snapshot_id = stats["catalogue"]["snapshot_id"]
+        snapshot = load_snapshot(snapshot_id) if snapshot_id else None
+    _publish(work, path, config, stats, snapshot)
+    if stats["status"] in {"target_reached", "exhausted"}:
+        if stats["status"] == "exhausted" and not stats["projected"]:
+            # An exhausted run can have raw rows without a new training gzip.
+            config["unpublished_history"] = [
+                entry for entry in config["history"] if entry.get("raw_only")
+            ]
+            if stats.get("source_path"):
+                config["unpublished_history"].append({**_history_entry(config, stats),
+                                                       "raw_only": True})
+        with db:
+            work.put("run", {**config, "complete": True})
+    return stats
 
 
 if __name__ == "__main__":

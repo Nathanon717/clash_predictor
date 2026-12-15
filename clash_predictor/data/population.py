@@ -130,6 +130,16 @@ class Population:
                    leagues=args.league or (), battle_from=args.battle_from,
                    battle_to=args.battle_to, max_age=args.max_battle_age)
 
+    @classmethod
+    def from_settings(cls, settings):
+        selection = cls(modes=settings["modes"], arenas=settings["arenas"],
+                        trophies=map(tuple, settings["trophy_ranges"]),
+                        leagues=settings["ranked_leagues"],
+                        battle_from=settings["resolved_battle_from"],
+                        battle_to=settings["resolved_battle_to"])
+        selection.settings = settings
+        return selection
+
     def rejection(self, fields):
         if self.modes:
             if fields.mode is None:
@@ -188,14 +198,18 @@ class BattleFields:
 
 
 class PopulationCoverage:
-    def __init__(self):
-        self.modes = Counter()
-        self.arenas = Counter()
-        self.trophies = Counter()
-        self.leagues = Counter()
-        self.battle_leagues = Counter()
-        self.missing = Counter()
-        self.start = self.end = None
+    def __init__(self, report=None):
+        report = report or {}
+        self.modes = Counter(report.get("modes"))
+        self.arenas = Counter(report.get("arenas"))
+        self.trophies = Counter({int(key): n for key, n in report.get("starting_trophies", {}).items()})
+        self.leagues = Counter({int(key): n for key, n in report.get("ranked_leagues", {}).items()})
+        self.battle_leagues = Counter({
+            int(key): n for key, n in report.get("ranked_battle_leagues", {}).items()
+        })
+        self.missing = Counter(report.get("missing_fields"))
+        self.start = _timestamp(report.get("battle_from"))
+        self.end = _timestamp(report.get("battle_to"))
 
     def record(self, fields):
         for label, value, counts in (

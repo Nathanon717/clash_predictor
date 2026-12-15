@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 6
+Next: Phase 7
 
 ## Global context
 
@@ -61,6 +61,8 @@ Next: Phase 6
 - [Phase 4] `data/population.py` owns admission, resolved UTC bounds and selected source coverage. Preserve discovery across rejected populations. Ranked match-level league is audit data only. League and trophy filters require the deck owner's battle-time fields, which were absent on Ranked participants in the local capture.
 
 - [Phase 5] Keep automatic seed discovery separate from admission. A future resume must retain the actual starting tags, attempted probes, frontier ordering and remaining discovery budget. The local seed pool is advisory and can change between runs.
+
+- [Phase 6] Collection exports list prior source files in `collection_history`. The top-level source path, digest and coverage describe the latest crawl. Extension treats older gzip metadata as partial provenance. Keep SQLite working state out of published dataset inspection.
 
 ## Phases
 
@@ -94,17 +96,10 @@ The local API capture showed match-level league numbers on 142 Ranked battles an
 `data/seeds.py` ranks historical hints and bounded local evidence. Collection reuses startup logs, reseeds dry branches and records the seed decisions. Both entry points expose diagnostics and repeatable manual seeds.
 All 75 tests passed, including offline cold starts, stale labels, arena changes, dry branches, authentication failure, exhaustion and second-run reuse. Live leaderboard availability remains for the end-to-end smoke test.
 
-### 6. Long collections survive interruptions and extend safely
+### 6. Long collections survive interruptions and extend safely [done]
 
-**Outcome:** Large runs stream to durable storage, can resume after a crash and can later collect fresh observations without losing prior data.
-
-**Steps:**
-1. Persist incremental observation batches with consistent checkpoints for committed rows, IDs, pending and in-flight work, visited players, counters, filters, seed choices and source versions. Bound memory growth with disk-backed indexing where needed. Keep partial state distinguishable from published datasets.
-2. Resume the same run with its original selection rules, resolved dates and remaining target. Recover incomplete writes and replay unfinished work safely. Detect incompatible state or concurrent writers. Document what may change when live logs rotate.
-3. Keep extension distinct from resume. Allow revisiting players for fresh battles while excluding already recorded observations. Preserve earlier run history, detect incompatible selections and support legacy datasets with explicit limits on recoverable fields. Avoid loading the entire existing dataset into memory.
-4. Publish gzip exports safely and retain recoverable state through export failure, Ctrl+C and timeout. Report progress, throughput, remaining work and stop reason. Ignore generated local state in Git.
-
-**Verify:** Interrupt a deterministic crawl before and after checkpoint publication, during an in-flight batch and during export. Resume and compare IDs, counters and projections with an uninterrupted single-worker run. Test concurrent replay for uniqueness and exact count, extend with fresh logs, reject incompatible settings and verify the prior export survives simulated write failure. Measure memory on increasing synthetic workloads.
+Collection uses per-output SQLite state in `data/collection_state.py`. Both CLIs resume the saved crawl and its original filter bounds. Extension streams prior raw IDs and training rows and records source history. The tests cover hard process exit, rollback, concurrent replay, timeout, export recovery and legacy extension. All 97 tests passed.
+Peak Python allocations during the synthetic crawl and export were 3.38 MiB at 1,000 observations, 4.08 MiB at 10,000, and 3.99 MiB at 30,000. Live log rotation and the live smoke test remain for the later end-to-end workflow.
 
 ### 7. Saved models keep their own card meanings
 
