@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 5
+Next: Phase 6
 
 ## Global context
 
@@ -59,6 +59,8 @@ Next: Phase 5
 - [Phase 2] Keep the pinned `cards.json` vocabulary independent from content-addressed API snapshots. The source schema preserves exact evolution levels even when the pinned projection merges positive levels.
 - [Phase 3] `data/observations.py` projects source rows for both collection and preparation. Preserve its separate exclusion and item-coverage counts when adding population selection. Exported mappings record ordered tokens and roles. Current consumers still use the pinned vocabulary.
 - [Phase 4] `data/population.py` owns admission, resolved UTC bounds and selected source coverage. Preserve discovery across rejected populations. Ranked match-level league is audit data only. League and trophy filters require the deck owner's battle-time fields, which were absent on Ranked participants in the local capture.
+
+- [Phase 5] Keep automatic seed discovery separate from admission. A future resume must retain the actual starting tags, attempted probes, frontier ordering and remaining discovery budget. The local seed pool is advisory and can change between runs.
 
 ## Phases
 
@@ -87,17 +89,10 @@ Verified both CLI paths against offline battle logs in tests/test_collection.py.
 `data/population.py` provides shared eligibility and coverage. Both collection entry points matched offline preparation on mixed replay logs in `tests/test_collection.py`. All 58 tests passed.
 The local API capture showed match-level league numbers on 142 Ranked battles and no Ranked owner trophies or league numbers. The 10k historical run included 143 Ranked observations from a crawl spanning November 1 to December 15. Historical arena labels and experiment comparisons need verification against actual populations.
 
-### 5. Targeted crawls start and recover without manual seed hunting
+### 5. Targeted crawls start and recover without manual seed hunting [done]
 
-**Outcome:** A fresh checkout and a returning user can request a population without knowing an active player tag. Explicit seeds still support controlled experiments.
-
-**Steps:**
-1. Provide a small bootstrap source usable on a fresh checkout. Import the optional local `data/raw/arena_seeds.json` when available. It contains 140 historical candidates across 28 arenas and is git-ignored. Treat those labels as hints. Support leaderboard discovery where the available API and requested population make it useful.
-2. Maintain a bounded local seed pool from routine crawls. Track recent activity, last fetch success, observed modes, arenas, trophy ranges, sample sizes and yield for the requested population. Age evidence, retry stale candidates periodically and distinguish player inactivity from service outages.
-3. Probe promising candidates within a bounded request budget, reuse returned logs and start from multiple suitable players. Prefer relevant opponents as the crawl progresses. Allow limited exploration and reseeding when yield falls. Report exhaustion with concrete diagnostics when no route works.
-4. Keep explicit `--seed` overrides predictable, including multiple supplied tags. Record actual starting tags, fallback choices and yield. Expose a diagnostic command for credentials, catalogue freshness and candidate suitability without creating a dataset.
-
-**Verify:** Simulate an empty installation, stale seed labels, an inactive default, a player who changed arenas, a dry branch, global authentication failure and complete exhaustion. Check bounded requests, strict eligibility, no duplicate processing of probes, manual control and reuse of newly discovered candidates on a second run.
+`data/seeds.py` ranks historical hints and bounded local evidence. Collection reuses startup logs, reseeds dry branches and records the seed decisions. Both entry points expose diagnostics and repeatable manual seeds.
+All 75 tests passed, including offline cold starts, stale labels, arena changes, dry branches, authentication failure, exhaustion and second-run reuse. Live leaderboard availability remains for the end-to-end smoke test.
 
 ### 6. Long collections survive interruptions and extend safely
 

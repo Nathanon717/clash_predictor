@@ -235,6 +235,9 @@ def main():
     sp = sub.add_parser("collect")
     collection.add_arguments(sp)
     sp.set_defaults(func=collection.run)
+    sp = sub.add_parser("diagnose", help="Check collection credentials, catalogue and seeds")
+    collection.add_seed_arguments(sp)
+    sp.set_defaults(func=collection.diagnose)
 
     sp = sub.add_parser("prepare", help="Build a training dataset from saved observations")
     preparation.add_arguments(sp)

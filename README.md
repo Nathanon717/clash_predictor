@@ -89,6 +89,36 @@ python collect.py --out ranked_100k.json.gz --target 100000
 python collect.py --out ranked_100k.json.gz --target 100000 --extend   # collect 100k more
 ```
 
+Collection chooses starting players automatically when you omit `--seed`.
+It uses the bundled starter tag, recent evidence in `data/raw/seed_pool.json`,
+and the optional historical arena candidates in `data/raw/arena_seeds.json`.
+When applicable, it also tries global Ladder or Ranked leaderboards. A
+candidate's arena label or leaderboard position guides discovery. Only the
+battle log determines whether a deck qualifies. Sparse populations and
+historical date ranges can exhaust the available logs.
+
+```bash
+python collect.py diagnose --mode ladder --arena "Legendary Arena" --max-time 30
+python exp.py diagnose --mode ranked --max-time 30
+python collect.py --out controlled.json.gz --seed "#TAG1" --seed "#TAG2" --workers 1
+```
+
+Repeat `--seed` to supply all starting tags explicitly and disable automatic
+probing and reseeding. The crawler still visits opponents discovered in their
+logs. Use one worker for a predictable traversal order in controlled replays.
+Both diagnostic commands check credentials, catalogue freshness, and candidate
+logs without writing a dataset. They can refresh the local catalogue and seed
+pool. Exit codes are 0 when an eligible log is found, 1 when no suitable log is
+found, 2 for an API or argument error, and 3 for timeout.
+
+Automatic discovery uses up to 12 requests before the crawl and 24 across
+startup and reseeding combined, including leaderboard requests. The crawl
+favors relevant opponents while periodically following other branches. It
+stops after 80 consecutive crawl logs without a new eligible observation.
+The `seed_discovery` report records starting tags, probe sources and yield,
+leaderboard outcomes, and the exhaustion reason. The local pool stores up to
+500 players and ages suitability evidence as battle logs rotate.
+
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
 keeps its existing JSONL layout and contains rows that project into the pinned
