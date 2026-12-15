@@ -78,8 +78,8 @@ git-ignored; collect and train to regenerate them.
 ## Usage
 
 ```bash
-python refresh_cards.py    # pull the authoritative card list -> cards.json
-python -m pytest           # test suite (fast; some tests need network)
+python refresh_cards.py    # check and cache the live API card catalogue
+python -m pytest           # run the offline suite
 ```
 
 Collect a dataset (BFS crawl of the API):
@@ -89,17 +89,45 @@ python collect.py --out ranked_100k.json.gz --target 100000
 python collect.py --out ranked_100k.json.gz --target 100000 --extend   # collect 100k more
 ```
 
-`--target` counts newly accepted observations. Repeated compositions count by
-default. With `--dedupe`, composition deduplication happens after collection and
-the saved total can be lower. `--extend` skips saved observation IDs and adds
-new rows. Use `--replace` to replace an existing dataset.
+`--target` counts structurally valid observations in the requested arena,
+including decks with unfamiliar cards, towers, or variants. The training gzip
+keeps its existing JSONL layout and contains rows that project into the pinned
+vocabulary. `--dedupe` collapses identical compositions in the training gzip.
+`--extend` skips IDs already present in that gzip and adds compatible rows. Use
+`--replace` to replace the training gzip. Each run has its own source file, so
+an ID absent from the training gzip can recur across source files.
 
-The final JSON reports the crawl status and separate counts for existing,
-requested, accepted, collapsed, and saved rows. Exit codes are 0 for reaching
-the target, 1 for exhaustion, 2 for API failure, 3 for timeout, and 4 for
-output errors. Exhausted or timed-out crawls publish a partial dataset if
-they accepted new observations. API failures and partial runs with zero new
-observations leave existing datasets untouched.
+The final JSON reports accepted source rows, projected rows, composition
+collapses, and total saved training rows separately. It also reports structural
+rejections, projection exclusions, and item-level catalogue coverage. Exit
+codes are 0 for reaching the source target, 1 for exhaustion, 2 for API failure,
+3 for timeout, and 4 for output errors. Exhausted or timed-out crawls publish a
+partial training gzip if they projected new rows. API failures leave existing
+training data untouched. Any accepted rows are saved in an independent source
+gzip first, including on partial or failed crawls.
+
+The reported `source_path` points into an `observations/` directory beside
+the output gzip. Source files are gzip JSONL with a leading metadata row
+identifying the schema and catalogue snapshot. The observed deck owner comes
+from the battle log's `opponent` side, and the opposing player comes from its
+`team` side. Battle time comes from `battleTime` and collection time is the
+local receive-and-process time, both in UTC. Arena, game mode, league, trophies
+and trophy changes come from battle and participant fields. The result is
+computed from crowns when both counts are available, and any API-supplied
+result is stored separately. Cards and support cards keep their API fields,
+including levels and variant metadata. Missing optional fields are null.
+An explicit empty support list stays empty. The pinned training format maps
+positive evolution levels to `Evo` tokens where those tokens exist.
+
+Collection checks the catalogue at startup. The final JSON reports added,
+missing, renamed or changed entries by ID. Catalogue checks are separate from
+the battle-log request counts. If the endpoint is unavailable or the response
+is incomplete, collection warns and uses the last successful snapshot when
+available. Save `data/raw/catalogue/` with your source files to retain the
+referenced snapshots and their first-seen dates across catalogue changes.
+`refresh_cards.py` now updates this local cache. The committed `cards.json`
+remains the pinned vocabulary for existing datasets and model indices, and its
+ordered token mapping is archived by vocabulary hash before a refresh.
 
 Run experiments — this is the main interface:
 

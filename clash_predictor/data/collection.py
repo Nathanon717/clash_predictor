@@ -8,17 +8,23 @@ import sys
 import time
 from collections import Counter, deque
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
+from uuid import uuid4
 
 import requests
 
 from clash_predictor.config import API_BASE, DEFAULT_SEED_TAG, get_api_key
+from clash_predictor.data.catalogue import refresh_catalogue, utc_now
 from clash_predictor.data.dataset import (
-    dataset_path, dedupe, is_valid_deck, load_dataset, save_dataset,
+    dataset_path, dedupe, load_dataset, save_dataset,
 )
+from clash_predictor.data.observations import (
+    SOURCE_SCHEMA, build_observation, legacy_deck, project_observations,
+)
+from clash_predictor.vocab import vocab_hash
 
 VALID_TYPES = {"PvP", "pathOfLegend", "riverRacePvP", "casual1v1"}
 PLAYER_TAG = re.compile(r"#?[A-Z0-9]+")
@@ -187,29 +193,28 @@ def _identity(battle):
     if len(team) != 1 or len(opponent) != 1:
         return None
     battle_time = battle.get("battleTime")
-    tag = _player_tag(opponent[0].get("tag")) if isinstance(opponent[0], dict) else None
+    tags = [_player_tag(side.get("tag")) if isinstance(side, dict) else None
+            for side in (opponent[0], team[0])]
+    tag, opposing_tag = tags
     if not tag or not isinstance(battle_time, str) or not BATTLE_TIME.fullmatch(battle_time):
         raise ValueError("invalid observation identity")
-    datetime.strptime(battle_time, "%Y%m%dT%H%M%S.%fZ")
-    return tag, f"{tag}_{battle_time}"
+    if not isinstance(team[0], dict) or tag == opposing_tag:
+        raise ValueError("invalid opposing participant")
+    timestamp = datetime.strptime(battle_time, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
+    return tag, opposing_tag, f"{tag}_{battle_time}", timestamp.isoformat(
+        timespec="milliseconds"
+    ).replace("+00:00", "Z")
 
 
 def extract_deck(battle):
-    opp = battle["opponent"][0]
-    cards = []
-    for card in opp["cards"]:
-        name = card["name"]
-        if card.get("evolutionLevel", 0) >= 1:
-            name = f"Evo {name}"
-        cards.append(name)
-    support = opp.get("supportCards") or []
-    return {
-        "id": f"{_player_tag(opp['tag'])}_{battle['battleTime']}",
-        "arena": (battle.get("arena") or {}).get("name"),
-        "mode": (battle.get("gameMode") or {}).get("name"),
-        "cards": cards,
-        "tower_troop": support[0].get("name") if support else None,
-    }
+    """Convert an API battle to the original training row format."""
+    player = battle["opponent"][0]
+    return legacy_deck(
+        f"{_player_tag(player['tag'])}_{battle['battleTime']}",
+        (battle.get("arena") or {}).get("name"),
+        (battle.get("gameMode") or {}).get("name"),
+        player["cards"], player.get("supportCards"),
+    )
 
 
 def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
@@ -220,7 +225,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     seed = _player_tag(seed)
     discovered = {seed} if seed else set()
     queue = deque(discovered)
-    decks = []
+    observations = []
     arenas = Counter()
     player_outcomes = Counter()
     rejected = Counter()
@@ -229,6 +234,8 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     api_errors = {}
     next_progress = print_every
     status = "target_reached"
+    snapshot = None
+    catalogue = {"status": "not_checked", "snapshot_id": None}
 
     if deadline is not None and time.monotonic() >= deadline:
         status = "timeout"
@@ -246,6 +253,12 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
             status = "api_failure"
         else:
             client = BattleLogClient(deadline, headers)
+            remaining = client.remaining()
+            catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
+            snapshot, catalogue = refresh_catalogue(headers, timeout=catalogue_timeout)
+            if catalogue["status"] != "fresh":
+                print(f"Warning: catalogue {catalogue['status']} ({catalogue['error']})",
+                      file=sys.stderr)
             with closing(_battle_logs(queue, client, max_workers)) as logs:
                 for battles in logs:
                     for battle in battles:
@@ -256,7 +269,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
                             if identity is None:
                                 rejected["battle_format"] += 1
                                 continue
-                            tag, observation_id = identity
+                            tag, opposing_tag, observation_id, battle_time = identity
                         except ValueError:
                             rejected["malformed_battle"] += 1
                             continue
@@ -267,32 +280,29 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
                             duplicates += 1
                             continue
                         try:
-                            deck = extract_deck(battle)
-                            valid = is_valid_deck(deck)
-                            arena_name = deck["arena"]
-                            if arena_name is not None and not isinstance(arena_name, str):
-                                raise ValueError("invalid arena")
-                        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-                            rejected["malformed_deck"] += 1
+                            observation = build_observation(
+                                battle, observation_id, tag, opposing_tag, battle_time, utc_now()
+                            )
+                        except ValueError as error:
+                            rejected[str(error)] += 1
                             continue
+                        arena_name = observation["arena"]["name"]
                         if arena and arena_name != arena:
                             rejected["arena"] += 1
-                        elif not valid:
-                            rejected["invalid_deck"] += 1
                         else:
                             if client.remaining() == 0 or client.authentication_failed.is_set():
                                 break
                             seen_ids.add(observation_id)
-                            decks.append(deck)
+                            observations.append(observation)
                             arenas[arena_name] += 1
-                            if len(decks) == target:
+                            if len(observations) == target:
                                 break
-                    if len(decks) == target:
+                    if len(observations) == target:
                         break
-                    if print_every and len(decks) >= next_progress:
-                        print(f"{len(decks):,}/{target:,} collected, {len(queue):,} queued",
+                    if print_every and len(observations) >= next_progress:
+                        print(f"{len(observations):,}/{target:,} collected, {len(queue):,} queued",
                               file=sys.stderr, flush=True)
-                        next_progress = (len(decks) // print_every + 1) * print_every
+                        next_progress = (len(observations) // print_every + 1) * print_every
 
             player_outcomes = client.player_outcomes
             api_errors = dict(client.errors)
@@ -300,7 +310,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
             pending = len(discovered) - len(queue) - sum(player_outcomes.values())
             if client.authentication_failed.is_set():
                 status = "api_failure"
-            elif len(decks) == target:
+            elif len(observations) == target:
                 status = "target_reached"
             elif client.remaining() == 0:
                 status = "timeout"
@@ -312,7 +322,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     fetched = player_outcomes["fetched"] + player_outcomes["empty_log"]
     stats = {
         "status": status,
-        "accepted": len(decks),
+        "accepted": len(observations),
         "elapsed_s": round(time.monotonic() - started, 3),
         "players_discovered": len(discovered),
         "players_fetched": fetched,
@@ -327,8 +337,10 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
         "battles_rejected": sum(rejected.values()),
         "rejection_reasons": dict(rejected),
         "top_arenas": arenas.most_common(8),
+        "source_schema": SOURCE_SCHEMA,
+        "catalogue": catalogue,
     }
-    return decks, stats
+    return observations, stats, snapshot
 
 
 def _nonnegative_int(value):
@@ -388,21 +400,37 @@ def run(args):
                           "saved": 0, "path": str(path)}))
         return EXIT_CODES["output_error"]
 
-    decks, stats = crawl(args.seed, args.target, existing_ids={d.get("id") for d in existing
-                                                              if isinstance(d.get("id"), str)},
-                         arena=args.arena, max_workers=args.workers, max_time=args.max_time)
+    observations, stats, snapshot = crawl(
+        args.seed, args.target,
+        existing_ids={d["id"] for d in existing if isinstance(d.get("id"), str)},
+        arena=args.arena, max_workers=args.workers, max_time=args.max_time,
+    )
+    run_meta = {"seed": args.seed, "arena": args.arena, "target": args.target,
+                "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA,
+                "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"]}
+    stats.update(existing=len(existing), requested=args.target, saved=0, path=str(path))
+    if observations:
+        source = path.parent / "observations" / f"{path.name}.{uuid4().hex}.json.gz"
+        try:
+            save_dataset(observations, source, meta={**run_meta, "crawl_stats": stats}, replace=False)
+        except OSError:
+            stats.update(status="output_error", error="could not publish source observations")
+            print(json.dumps(stats, indent=2))
+            return EXIT_CODES["output_error"]
+        stats["source_path"] = str(source)
+
+    decks, excluded, coverage = project_observations(observations, snapshot)
     all_decks = existing + decks
     if args.dedupe:
         all_decks = dedupe(all_decks)
-    stats.update(existing=len(existing), requested=args.target,
-                 collapsed=len(existing) + len(decks) - len(all_decks), saved=0, path=str(path))
+    stats.update(projected=len(decks), projection_exclusions=excluded, catalogue_coverage=coverage,
+                 collapsed=len(existing) + len(decks) - len(all_decks))
     status = stats["status"]
     if status == "target_reached" or (decks and status in {"exhausted", "timeout"}):
         stats["saved"] = len(all_decks)
         meta = {
-            "seed": args.seed, "arena": args.arena, "target": args.target,
-            "collected_at": time.strftime("%Y-%m-%d"), "deck_count": len(all_decks),
-            "crawl_stats": stats,
+            **run_meta, "deck_count": len(all_decks), "crawl_stats": stats,
+            "source_path": stats.get("source_path"), "vocab_hash": vocab_hash,
         }
         try:
             save_dataset(all_decks, path, meta=meta, replace=existed)

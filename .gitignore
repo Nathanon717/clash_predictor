@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/datasets/*.json.gz
+data/datasets/observations/
+data/datasets/observations/
 models/*.pkl
 models/*.pt
 models/*.meta.json

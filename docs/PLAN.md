@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 2
+Next: Phase 3
 
 ## Global context
 
@@ -55,6 +55,8 @@ Next: Phase 2
 - [Planning] Add deterministic offline tests with synthetic API responses, temporary storage and controlled time in every phase. Run `python -m pytest` at each Verify. Local datasets, credentials and live access must be optional for these tests.
 - [Planning] Scope ends at reliable collection, preparation and compatibility with existing predictors. Leave comparative training, new architectures, patch attribution and incremental model training to research.
 - [Phase 1] Both collection entry points share exit codes and explicit output modes. Preserve atomic publication and the distinction between newly accepted rows and saved rows.
+- [Phase 2] Collection targets count source observations before projection. Each run publishes its own gzip first, and `--extend` skips IDs already in the training gzip. Cross-run source uniqueness belongs to resumable extension.
+- [Phase 2] Keep the pinned `cards.json` vocabulary independent from content-addressed API snapshots. The source schema preserves exact evolution levels even when the pinned projection merges positive levels.
 
 ## Phases
 
@@ -70,19 +72,9 @@ Next: Phase 2
 
 Verified both CLI paths against offline battle logs in tests/test_collection.py. Collection outcomes and publication rules are documented in README.md.
 
-### 2. Game updates cannot erase valid observations
+### 2. Game updates cannot erase valid observations [done]
 
-**Outcome:** A new card, tower or unfamiliar variant survives collection and can be reinterpreted offline. Catalogue refreshes preserve previous versions.
-
-**Steps:**
-1. Evolve `refresh_cards.py` and the catalogue around API IDs, observed names, variant metadata and first-seen dates. Preserve renames, missing entries and the existing ordered vocabulary before any refresh. Give snapshots stable content identifiers independent of fetch time.
-2. Check for changes automatically at collection start. Cache successful snapshots, report differences and warn on stale or unavailable catalogue data. Never overwrite a working snapshot with an incomplete response. Keep collection possible when only the catalogue endpoint fails.
-3. Persist versioned, compressed observations before model-specific validation. Retain player and opponent identifiers, battle time and collection time in UTC, battle type, game mode, deck selection, arena IDs and names, available battle-time trophies and league, result, card and support IDs, names, levels and raw variant fields. Preserve missing optional values explicitly and document field provenance.
-4. Separate structural checks from catalogue coverage. Count malformed rows by reason and unfamiliar IDs or variants separately. Keep the existing training dataset usable via a compatible projection while retaining all eligible source observations. Identify the source schema and catalogue in run metadata.
-
-**Verify:** Replay a fixture with two catalogue versions, a rename, a removed entry, an unknown card and tower, missing support data and evolution levels 0, 1 and 2. Round-trip raw fields, check counts, simulate an offline refresh and verify that prior snapshots, legacy gzip files and active model indices are unchanged.
-
-**Implementer notes:** In a 20-log follow-up, all 36 rejected decks contained entries missing from the local vocabulary. The old extractor labels every positive evolution level as Evo. Preserve the distinction even when a particular model intentionally merges it.
+`data/catalogue.py` caches API snapshots, and `data/observations.py` defines the source schema and pinned projection. `tests/test_collection.py` replays both CLI paths across catalogue changes, offline fallback, and training output failure. All 50 tests passed.
 
 ### 3. Research datasets can be rebuilt from observations
 

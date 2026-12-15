@@ -1,6 +1,6 @@
 # vocab.py — the single source of truth for tokens.
 #
-# Built from cards.json (regenerate with `python refresh_cards.py`). Any model's
+# Built from the pinned cards.json. Live catalogue refreshes are independent. Any model's
 # input/output dimension is `vocab_size`; `vocab_hash` is stamped into every
 # checkpoint and result record so stale comparisons are obvious.
 

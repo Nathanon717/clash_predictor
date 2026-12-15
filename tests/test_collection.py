@@ -3,11 +3,14 @@ import runpy
 import sys
 import threading
 from collections import Counter
+from copy import deepcopy
+from pathlib import Path
 
 import pytest
+import requests
 
-from clash_predictor.data import collection, dataset
-from clash_predictor.vocab import full_vocab
+from clash_predictor.data import catalogue, collection, dataset
+from clash_predictor.vocab import evolvable_cards, full_vocab, token_to_idx, vocab_hash
 
 
 STAMP = "20261215T000000.000Z"
@@ -39,6 +42,22 @@ class Response:
         if isinstance(self.payload, Exception):
             raise self.payload
         return self.payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError
+
+
+@pytest.fixture(autouse=True)
+def isolated_catalogue(monkeypatch, tmp_path):
+    directory = tmp_path / "catalogue"
+    monkeypatch.setattr(catalogue, "CATALOGUE_DIR", directory)
+
+    def offline(*args, **kwargs):
+        raise requests.ConnectionError
+
+    monkeypatch.setattr(catalogue.requests, "get", offline)
+    return directory
 
 
 @pytest.fixture
@@ -286,3 +305,174 @@ def test_atomic_write_preserves_previous_file(tmp_path):
         dataset.save_dataset([], path, replace=False)
     assert path.read_bytes() == original
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_source_survives_training_output_failure(cli, api, monkeypatch, tmp_path):
+    install, _ = api
+    install({"#AAA": Response(payload=[battle("#BBB")])})
+    path = tmp_path / "decks.json.gz"
+    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
+    original = path.read_bytes()
+    project = collection.project_observations
+
+    def checked_projection(observations, snapshot):
+        source, = (tmp_path / "observations").glob("*.json.gz")
+        assert dataset.load_dataset(source) == observations
+        return project(observations, snapshot)
+
+    def save(rows, name, **kwargs):
+        if name == path:
+            raise OSError("simulated training output failure")
+        return dataset.save_dataset(rows, name, **kwargs)
+
+    monkeypatch.setattr(collection, "project_observations", checked_projection)
+    monkeypatch.setattr(collection, "save_dataset", save)
+    code, stats = cli(path, "--replace", "--target", "1")
+    assert code == 4
+    assert stats["accepted"] == stats["projected"] == 1
+    assert stats["saved"] == 0
+    assert Path(stats["source_path"]).exists()
+    assert path.read_bytes() == original
+
+
+def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, tmp_path):
+    install, _ = api
+    vocabulary_file = Path(collection.__file__).resolve().parents[2] / "cards.json"
+    original_cards = vocabulary_file.read_bytes()
+    original_indices = token_to_idx.copy()
+    legacy = tmp_path / "legacy.json.gz"
+    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], legacy)
+    original_legacy = legacy.read_bytes()
+    path = tmp_path / "new.json.gz"
+    day_one, day_two, day_three = (
+        "2026-12-13T00:00:00.000Z", "2026-12-14T00:00:00.000Z", "2026-12-15T00:00:00.000Z",
+    )
+    now = [day_one]
+    monkeypatch.setattr(catalogue, "utc_now", lambda: now[0])
+    monkeypatch.setattr(collection, "utc_now", lambda: now[0])
+
+    names = sorted(evolvable_cards.difference(CARDS))[:2] + CARDS[2:]
+    cards = [{"id": i, "name": name, "maxEvolutionLevel": 1}
+             for i, name in enumerate(names, 1)]
+    source_v1 = {"items": cards + [{"id": 9, "name": "Removed"}],
+                 "supportItems": [{"id": 10, "name": TOWER}]}
+    payload = [source_v1]
+
+    def fetch(url, *, headers, timeout):
+        assert url.endswith("/cards") and timeout > 0
+        return Response(payload=payload[0])
+
+    monkeypatch.setattr(catalogue.requests, "get", fetch)
+    first, first_report = catalogue.refresh_catalogue({})
+    assert first_report["status"] == "fresh"
+    directory = isolated_catalogue / "snapshots"
+    first_path = directory / f"{first['snapshot_id']}.json"
+    first_bytes = first_path.read_bytes()
+    vocab_path = isolated_catalogue / "vocabularies" / f"{vocab_hash}.json"
+    assert json.loads(vocab_path.read_bytes())["tokens"] == full_vocab
+
+    now[0] = day_two
+    repeated, _ = catalogue.refresh_catalogue({})
+    assert repeated == first
+    source_v2 = deepcopy(source_v1)
+    source_v2["items"][0]["name"] = "Renamed"
+    source_v2["items"].pop()
+    source_v2["items"].append({"id": 11, "name": "New Catalogue Card"})
+    payload[0] = source_v2
+
+    def source_battle(tag):
+        row = battle(tag)
+        row.update(arena={"id": 42, "name": "Selected"}, gameMode={"id": 20, "name": "Ladder"})
+        row["team"][0]["crowns"] = 1
+        row["opponent"][0].update(
+            cards=[{"id": card["id"], "name": card["name"], "level": 12,
+                    "evolutionLevel": level}
+                   for card, level in zip(cards, [1, 2, 0, 0, 0, 0, 0, 0])],
+            supportCards=[{"id": 10, "name": TOWER, "level": 14}],
+            startingTrophies=6000, trophyChange=30, leagueNumber=2, crowns=2,
+        )
+        return row
+
+    unknown, missing, malformed = (source_battle(tag) for tag in ("#CCC", "#DDD", "#EEE"))
+    unknown["opponent"][0]["cards"][2].update(
+        id=99, name="New Battle Card", variant={"skin": "test"}, maxLevel=16
+    )
+    unknown["opponent"][0]["supportCards"][0].update(id=100, name="New Tower")
+    del missing["opponent"][0]["supportCards"]
+    malformed["opponent"][0]["cards"].pop()
+    install({"#AAA": Response(payload=[malformed, source_battle("#BBB"), unknown, missing])})
+
+    code, stats = cli(path, "--target", "3", "--workers", "1")
+    assert code == 0
+    assert (stats["accepted"], stats["projected"], stats["saved"]) == (3, 1, 1)
+    assert stats["rejection_reasons"] == {"malformed_cards": 1}
+    assert stats["projection_exclusions"] == {"unsupported_tokens": 1, "missing_support": 1}
+    assert stats["catalogue_coverage"] == {
+        "unknown_cards": 1, "unknown_towers": 1, "unfamiliar_variants": 4,
+    }
+    report = stats["catalogue"]
+    assert report["status"] == "fresh"
+    assert report["changes"]["cards"] == {
+        "added": ["11"], "missing": ["9"],
+        "renamed": {"1": {"from": names[0], "to": "Renamed"}}, "changed": ["1"],
+    }
+    second_path = directory / f'{report["snapshot_id"]}.json'
+    second_bytes = second_path.read_bytes()
+    second = json.loads(second_bytes)
+    assert second["first_seen"]["cards"]["1"] == day_one
+    assert second["first_seen"]["cards"]["11"] == day_two
+
+    rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
+    assert meta["source_schema"] == "clash-royale-observation-v1"
+    assert meta["catalogue_snapshot_id"] == report["snapshot_id"]
+    assert [row["player"]["tag"] for row in rows] == ["#BBB", "#CCC", "#DDD"]
+    good = rows[0]
+    assert good["battle_time"] == "2026-12-15T00:00:00.000Z"
+    assert good["collected_at"] == day_two
+    assert good["opponent"]["tag"] == "#AAA"
+    assert good["player"]["startingTrophies"] == 6000
+    assert good["opponent"]["startingTrophies"] is None
+    assert good["player"]["leagueNumber"] == 2
+    assert good["result"] == "win"
+    assert good["battle_type"] == "PvP"
+    assert good["deck_selection"] == "collection"
+    assert good["arena"] == {"id": 42, "name": "Selected"}
+    assert good["game_mode"] == {"id": 20, "name": "Ladder"}
+    assert [card["evolutionLevel"] for card in good["cards"][:3]] == [1, 2, 0]
+    assert good["cards"][0]["level"] == 12
+    assert good["support_cards"][0]["level"] == 14
+    assert rows[1]["cards"][2]["variant"] == {"skin": "test"}
+    assert rows[1]["cards"][2]["maxLevel"] == 16
+    assert rows[1]["support_cards"][0]["id"] == 100
+    assert rows[2]["support_cards"] is None
+    projected, projected_meta = dataset.load_dataset(path, with_meta=True)
+    assert projected[0]["cards"][:2] == [f"Evo {name}" for name in names[:2]]
+    assert projected_meta["vocab_hash"] == vocab_hash
+    assert projected_meta["source_path"] == stats["source_path"]
+
+    now[0] = day_three
+    payload[0] = {"items": source_v2["items"]}
+    fallback, invalid = catalogue.refresh_catalogue({})
+    assert (fallback, invalid["status"], invalid["error"]) == (second, "stale", "invalid_response")
+    payload[0] = {"items": source_v2["items"][:1], "supportItems": source_v2["supportItems"]}
+    fallback, truncated = catalogue.refresh_catalogue({})
+    assert (fallback, truncated["status"], truncated["error"]) == (second, "stale", "invalid_response")
+
+    def offline(*args, **kwargs):
+        raise requests.ConnectionError
+
+    monkeypatch.setattr(catalogue.requests, "get", offline)
+    install({"#AAA": Response(payload=[source_battle("#FFF")])})
+    code, offline_stats = cli(tmp_path / "offline.json.gz", "--target", "1")
+    assert code == 0
+    assert offline_stats["saved"] == 1
+    assert offline_stats["catalogue"] == {
+        "status": "stale", "snapshot_id": report["snapshot_id"], "checked_at": day_two,
+        "error": "request_failed",
+    }
+    assert list(sorted(directory.glob("*.json"))) == sorted((first_path, second_path))
+    assert first_path.read_bytes() == first_bytes
+    assert second_path.read_bytes() == second_bytes
+    assert original_legacy == legacy.read_bytes()
+    assert original_cards == vocabulary_file.read_bytes()
+    assert original_indices == token_to_idx
