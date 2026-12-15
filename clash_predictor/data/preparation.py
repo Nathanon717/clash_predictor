@@ -3,8 +3,10 @@
 import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
+from clash_predictor.data import population
 from clash_predictor.data.catalogue import load_snapshot
 from clash_predictor.data.dataset import dataset_path, dedupe, load_dataset, save_dataset
 from clash_predictor.data.observations import SOURCE_SCHEMA, project_observations
@@ -68,6 +70,7 @@ def projection_metadata(observations, snapshot, mapping=PINNED_MAPPING, *,
 def add_arguments(parser):
     parser.add_argument("--source", required=True, help="saved observation gzip")
     parser.add_argument("--out", required=True, help="output training gzip")
+    population.add_arguments(parser)
     parser.add_argument("--catalogue", default="source",
                         help="source, none, or the full ID of a cached catalogue snapshot")
     parser.add_argument("--vocab", default="pinned",
@@ -83,6 +86,7 @@ def add_arguments(parser):
 
 def run(args):
     try:
+        selection = population.Population.from_args(args)
         source = dataset_path(args.source).resolve()
         output = dataset_path(args.out).absolute()
         if source == output.resolve():
@@ -97,11 +101,25 @@ def run(args):
         if args.names == "catalogue" and snapshot is None:
             raise ValueError("--names catalogue requires a catalogue snapshot")
         mapping = PINNED_MAPPING if args.vocab == "pinned" else load_mapping(args.vocab)
+        selected = []
+        selection_rejections = Counter()
+        population_coverage = population.PopulationCoverage()
+        for observation in observations:
+            fields = population.BattleFields(observation)
+            reason = selection.rejection(fields)
+            if reason:
+                selection_rejections[reason] += 1
+            else:
+                selected.append(observation)
+                population_coverage.record(fields)
         decks, excluded, coverage = project_observations(
-            observations, snapshot, mapping, variant_policy=args.variants, names=args.names,
+            selected, snapshot, mapping, variant_policy=args.variants, names=args.names,
         )
         rows = dedupe(decks) if args.dedupe else decks
         report = {"source_path": str(source), "source_count": len(observations),
+                  "selected": len(selected), "selection_rejections": dict(selection_rejections),
+                  "population_filters": selection.settings,
+                  "population_coverage": population_coverage.report(),
                   "projected": len(decks), "projection_exclusions": excluded,
                   "catalogue_coverage": coverage, "collapsed": len(decks) - len(rows),
                   "deck_count": len(rows)}
@@ -110,7 +128,7 @@ def run(args):
             deduplicated=args.dedupe,
         )
         save_dataset(rows, output, meta={**provenance, **report}, replace=args.replace)
-    except (OSError, EOFError, ValueError, TypeError, KeyError) as error:
+    except (OSError, EOFError, ValueError, TypeError, KeyError, OverflowError) as error:
         print(f"Preparation failed: {error}", file=sys.stderr)
         return 1
     print(json.dumps({**report, "path": str(output), "vocab_hash": provenance["vocab_hash"],

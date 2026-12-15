@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 4
+Next: Phase 5
 
 ## Global context
 
@@ -58,6 +58,7 @@ Next: Phase 4
 - [Phase 2] Collection targets count source observations before projection. Each run publishes its own gzip first, and `--extend` skips IDs already in the training gzip. Cross-run source uniqueness belongs to resumable extension.
 - [Phase 2] Keep the pinned `cards.json` vocabulary independent from content-addressed API snapshots. The source schema preserves exact evolution levels even when the pinned projection merges positive levels.
 - [Phase 3] `data/observations.py` projects source rows for both collection and preparation. Preserve its separate exclusion and item-coverage counts when adding population selection. Exported mappings record ordered tokens and roles. Current consumers still use the pinned vocabulary.
+- [Phase 4] `data/population.py` owns admission, resolved UTC bounds and selected source coverage. Preserve discovery across rejected populations. Ranked match-level league is audit data only. League and trophy filters require the deck owner's battle-time fields, which were absent on Ranked participants in the local capture.
 
 ## Phases
 
@@ -81,18 +82,10 @@ Verified both CLI paths against offline battle logs in tests/test_collection.py.
 
 `exp.py prepare` uses the collection projector and records the source digest, catalogue snapshot, mapping and row counts. Tests replay collection output, recover an unresolved card offline, and load prepared rows through training and retrieval. All 52 tests passed. Model binding for alternate vocabularies is deferred.
 
-### 4. Population filters mean the same thing during collection and preparation
+### 4. Population filters mean the same thing during collection and preparation [done]
 
-**Outcome:** Researchers can collect only a chosen arena or derive the same subset from a broader capture. Saved metadata distinguishes requested criteria from actual coverage.
-
-**Steps:**
-1. Share eligibility rules for explicit modes, arenas, trophy ranges, ranked leagues, UTC battle date ranges and maximum battle age. Support multiple selected populations and unrestricted collection within the supported 1v1 collection-deck format. Resolve relative ages once per run and persist absolute bounds.
-2. Check observed API fields and document mode aliases, boundary inclusion, missing values and whose trophies are measured. Use the observed deck owner's battle-time attributes. Surface unsupported filters clearly when the API lacks the required data. Never infer historical rank from a current profile or silently broaden a filter.
-3. Keep discovery independent of admission. Only qualifying observations count toward the target. Track exclusions by reason, including unavailable fields. Record the actual distributions and date span alongside the filter settings.
-
-**Verify:** Use mixed Ladder and Ranked logs with arena changes, missing league, exact trophy and UTC boundaries, old battles from active players and a combination of filters. Compare live-path and offline selection on the same fixtures. Confirm strict arena output even when discovery crosses arenas and no duplicate rows from overlapping selections.
-
-**Implementer notes:** The 10k run included only 143 Ranked observations and spanned November 1 to December 15. Historical files labelled with a single arena can contain several. Experiment 7 in `docs/research.md` used different evaluation populations. Future comparisons need common held-out populations, matched dates and sample sizes.
+`data/population.py` provides shared eligibility and coverage. Both collection entry points matched offline preparation on mixed replay logs in `tests/test_collection.py`. All 58 tests passed.
+The local API capture showed match-level league numbers on 142 Ranked battles and no Ranked owner trophies or league numbers. The 10k historical run included 143 Ranked observations from a crawl spanning November 1 to December 15. Historical arena labels and experiment comparisons need verification against actual populations.
 
 ### 5. Targeted crawls start and recover without manual seed hunting
 

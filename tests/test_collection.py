@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from clash_predictor.data import catalogue, collection, dataset
+from clash_predictor.data import catalogue, collection, dataset, population
 from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation
 from clash_predictor.vocab import PINNED_MAPPING, evolvable_cards, full_vocab, hash_tokens
 from clash_predictor.vocab import token_to_idx, vocab_hash
@@ -497,6 +497,125 @@ def experiment(monkeypatch, capsys):
         return code, capsys.readouterr()
 
     return run
+
+
+def test_collect_and_prepare_select_the_same_battle_populations(
+    cli, api, experiment, monkeypatch, tmp_path,
+):
+    clock = []
+
+    def now():
+        clock.append("read")
+        return "2026-12-15T12:00:00.000Z"
+
+    monkeypatch.setattr(population, "utc_now", now)
+
+    def fight(tag, stamp, trophies, *, ranked=False, arena="Selected", league=None):
+        row = battle(tag, stamp, arena)
+        if ranked:
+            row.update(type="pathOfLegend", gameMode={"name": "Ranked1v1_NewArena"}, leagueNumber=2)
+        row["opponent"][0].update(startingTrophies=trophies, leagueNumber=league)
+        row["team"][0].update(startingTrophies=6000, leagueNumber=2)
+        return row
+
+    start = "20261214T120000.000Z"
+    end = "20261215T000000.000Z"
+    upper = "20261215T120000.000Z"
+    ladder = fight("#LOWER", start, 6000)
+    ranked = fight("#UPPER", end, 6500, ranked=True, league=2)
+    via = fight("#VIA", "20261215T000000.001Z", 6250, ranked=True, league=3)
+    rows = [
+        fight("#PATH", STAMP, 6000, arena="Other"),
+        ladder,
+        fight("#OLD", "20261214T115959.999Z", 6000),
+        ranked,
+        fight("#NOLEAGUE", end, 6300, ranked=True),
+        fight("#NOTROPHIES", end, None, ranked=True, league=2),
+        fight("#LOWTROPHIES", end, 5999),
+        fight("#WRONGLEAGUE", end, 6300, ranked=True, league=4),
+        fight("#ATNOW", upper, 6000),
+        fight("#FUTURE", "20261215T120000.001Z", 6000),
+        {**fight("#CASUAL", end, 6300), "type": "casual1v1"},
+    ]
+    logs = {"#AAA": Response(payload=rows), "#PATH": Response(payload=[via])}
+    logs.update({row["opponent"][0]["tag"]: Response(payload=[])
+                 for row in [*rows[1:], via]})
+    install, calls = api
+    install(logs)
+
+    broad = tmp_path / "broad.gz"
+    code, stats = cli(broad, "--target", str(len(rows) + 1), "--workers", "1")
+    assert code == 0
+    assert stats["population_coverage"]["ranked_battle_leagues"] == {"2": 5}
+    assert stats["population_coverage"]["missing_fields"] == {"trophies": 1, "ranked_league": 1}
+    assert clock == []
+    broad_source = stats["source_path"]
+
+    filters = [
+        "--mode", "PvP", "--mode", "Ladder", "--mode", "pathOfLegend",
+        "--arena", "Selected", "--arena", "Never Seen",
+        "--trophies", "6000:6500", "--trophies", "6250:7000",
+        "--battle-from", "2026-12-14", "--max-battle-age", "1",
+    ]
+    cases = [
+        ([], [ladder, ranked, rows[4], rows[7], rows[8], via],
+         {"arena": 1, "battle_time": 2, "missing_trophies": 1, "trophies": 1, "mode": 1}),
+        (["--league", "2", "--league", "3", "--battle-to", "2026-12-15T00:00:00Z"], [ranked],
+         {"arena": 1, "ranked_league": 5, "missing_ranked_league": 1,
+          "missing_trophies": 1, "trophies": 1, "mode": 1, "battle_time": 1}),
+    ]
+    for i, (extra, expected, rejected) in enumerate(cases):
+        calls.clear()
+        requested = [*filters, *extra]
+        live, replay = (tmp_path / f"{name}-{i}.gz" for name in ("live", "replay"))
+        # Exhaust the fixture to compare every exclusion against the offline pass.
+        code, stats = cli(live, "--target", "100", "--workers", "1", *requested)
+        assert code == 1
+        assert [tag for tag, _, _ in calls][:2] == ["#AAA", "#PATH"]
+        assert stats["accepted"] == len(expected)
+        assert stats["selection_rejections"] == rejected
+        assert stats["population_filters"]["modes"] == ["ladder", "ranked"]
+        assert stats["population_filters"]["resolved_battle_from"] == "2026-12-14T12:00:00Z"
+        assert stats["population_coverage"]["arenas"] == {"Selected": len(expected)}
+        live_rows, live_meta = dataset.load_dataset(live, with_meta=True)
+        assert [row["id"] for row in live_rows] == [collection.extract_deck(row)["id"] for row in expected]
+        code, output = experiment("prepare", "--source", broad_source, "--out", replay, *requested)
+        assert code == 0, output.err
+        replay_rows, replay_meta = dataset.load_dataset(replay, with_meta=True)
+        assert replay_rows == live_rows
+        assert replay_meta["source_count"] == replay_meta["selected"] + sum(rejected.values())
+        assert replay_meta["selection_rejections"] == rejected
+        _, source_meta = dataset.load_dataset(stats["source_path"], with_meta=True)
+        for key in ("population_filters", "population_coverage"):
+            assert source_meta[key] == live_meta[key] == replay_meta[key] == stats[key]
+        assert len(clock) == 2 * (i + 1)
+
+    code, output = experiment("prepare", "--source", broad_source, "--out", tmp_path / "date.gz",
+                              "--battle-from", "2026-12-15", "--battle-to", "2026-12-15")
+    assert code == 0, output.err
+    report = json.loads(output.out)
+    assert report["population_filters"]["resolved_battle_to"] == "2026-12-15T23:59:59.999999Z"
+    assert report["population_coverage"]["battle_from"] == "2026-12-15T00:00:00Z"
+    assert report["population_coverage"]["battle_to"] == "2026-12-15T12:00:00.001000Z"
+
+
+@pytest.mark.parametrize("filters,error", [
+    (["--mode", "ladder", "--league", "2"], "ranked"),
+    (["--battle-to", "2000-01-01", "--max-battle-age", "1"], "do not overlap"),
+])
+def test_collect_rejects_incompatible_population_filters_before_api(
+    cli, api, monkeypatch, tmp_path, filters, error,
+):
+    monkeypatch.setattr(population, "utc_now", lambda: "2026-12-15T12:00:00Z")
+    install, calls = api
+    install({})
+    path = tmp_path / "invalid.gz"
+    code, stats = cli(path, *filters)
+    assert code == 2
+    assert stats["status"] == "invalid_filters"
+    assert error in stats["error"]
+    assert not calls
+    assert not path.exists()
 
 
 def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(

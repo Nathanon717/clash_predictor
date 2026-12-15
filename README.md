@@ -89,7 +89,7 @@ python collect.py --out ranked_100k.json.gz --target 100000
 python collect.py --out ranked_100k.json.gz --target 100000 --extend   # collect 100k more
 ```
 
-`--target` counts structurally valid observations in the requested arena,
+`--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
 keeps its existing JSONL layout and contains rows that project into the pinned
 vocabulary. `--dedupe` collapses identical compositions in the training gzip.
@@ -100,9 +100,9 @@ an ID absent from the training gzip can recur across source files.
 The final JSON reports accepted source rows, projected rows, composition
 collapses, and total saved training rows separately. It also reports structural
 rejections, projection exclusions, and item-level catalogue coverage. Exit
-codes are 0 for reaching the source target, 1 for exhaustion, 2 for API failure,
-3 for timeout, and 4 for output errors. Exhausted or timed-out crawls publish a
-partial training gzip if they projected new rows. API failures leave existing
+codes are 0 for reaching the source target, 1 for exhaustion, 2 for API or CLI
+errors, 3 for timeout, and 4 for output errors. Exhausted or timed-out crawls
+publish a partial training gzip if they projected new rows. API failures leave existing
 training data untouched. Any accepted rows are saved in an independent source
 gzip first, including on partial or failed crawls.
 
@@ -128,6 +128,50 @@ referenced snapshots and their first-seen dates across catalogue changes.
 `refresh_cards.py` now updates this local cache. The committed `cards.json`
 remains the pinned vocabulary for existing datasets and model indices, and its
 ordered token mapping is archived by vocabulary hash before a refresh.
+
+### Population filters
+
+Both collection commands and `python exp.py prepare` accept the same filters.
+With no filters, collection covers the four supported battle types below when
+both sides have one player and use collection decks. Seeds determine where
+the crawl starts, and players discovered in excluded battles can still lead to
+eligible observations.
+
+```bash
+python collect.py --out ladder.json.gz --mode ladder --arena "Legendary Arena" --trophies 6000:7000
+python exp.py prepare --source path/to/source.json.gz --out december.json.gz --mode ladder --mode ranked --battle-from 2026-12-01 --battle-to 2026-12-15
+```
+
+| Filter | Battle-log field and matching rule |
+| --- | --- |
+| `--mode` | `ladder` (`PvP`), `ranked` (`pathOfLegend`), `clan-war` (`riverRacePvP`), or `casual` (`casual1v1`). CLI names and API type aliases are case-insensitive. Classification uses the battle's `type` field. |
+| `--arena` | Exact, case-sensitive battle arena name. |
+| `--trophies MIN:MAX` | Inclusive range on the observed deck owner's `startingTrophies`. Either endpoint can be omitted, as in `6000:`. |
+| `--league` | Positive integer league number on the observed deck owner's Ranked battle participant record. This restricts the selection to Ranked rows. |
+| `--battle-from`, `--battle-to` | Inclusive UTC bounds on battle time. Use `YYYY-MM-DD` for the whole UTC day at that endpoint or an ISO 8601 timestamp such as `2026-12-15T12:00:00Z`. |
+| `--max-battle-age DAYS` | Nonnegative whole days. The run resolves the interval from that many days before start through the start time, and intersects it with any explicit UTC bounds. |
+
+Repeat mode, arena, trophy range, or league flags to accept any requested value
+within that filter. A deck must satisfy every active filter and can enter the
+selection only once. The sample battle logs contain match-level `leagueNumber`
+for Ranked battles but lack a league number and starting trophies on the Ranked
+deck owner. Those rows are excluded by `--league` and `--trophies`, respectively.
+Selection uses the deck owner's battle-time fields. Missing or unusable
+values appear in `selection_rejections` with a `missing_` reason. Each rejected
+row is counted once, at the first mismatch in the order shown above.
+
+The report and gzip headers record `population_filters` with both requested
+settings and resolved UTC bounds. To replay a relative-age selection later,
+pass its recorded bounds as `--battle-from` and `--battle-to`. They also record
+`population_coverage` with mode, arena, trophy and league counts, counts of
+missing fields, and the actual UTC battle span. Ranked match-level league
+counts appear separately for inspection. Coverage describes the selected
+source rows before projection and composition deduplication. With `--extend`,
+coverage describes the current crawl and earlier training rows stay in the
+combined gzip. Use a fresh output or `--replace` for a filtered training file
+when the previous output used a different population.
+
+### Offline preparation
 
 Rebuild a training gzip offline using the `source_path` reported by collection.
 
@@ -157,8 +201,8 @@ tower pair. The source gzip is preserved, and a prepared output requires
 or a separate file with the same fields as `cards.json`. Use the default pinned
 vocabulary for current training and retrieval. The gzip header embeds the
 ordered mapping, its role lists and hash, the selected catalogue and variant
-policy, a source row digest, and counts for conversion, exclusions and
-deduplication. On collection with `--extend`, the source path and digest refer to
+policy, a digest of all input source rows, and counts for selection, conversion,
+exclusions and deduplication. On collection with `--extend`, the source path and digest refer to
 the new observations for that run, and the deck count covers the combined gzip.
 
 Run experiments — this is the main interface:

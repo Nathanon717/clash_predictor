@@ -17,6 +17,7 @@ from uuid import uuid4
 import requests
 
 from clash_predictor.config import API_BASE, DEFAULT_SEED_TAG, get_api_key
+from clash_predictor.data import population
 from clash_predictor.data.catalogue import refresh_catalogue, utc_now
 from clash_predictor.data.dataset import (
     dataset_path, dedupe, load_dataset, save_dataset,
@@ -26,11 +27,10 @@ from clash_predictor.data.observations import (
 )
 from clash_predictor.data.preparation import projection_metadata
 
-VALID_TYPES = {"PvP", "pathOfLegend", "riverRacePvP", "casual1v1"}
 PLAYER_TAG = re.compile(r"#?[A-Z0-9]+")
 BATTLE_TIME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{3}Z")
 EXIT_CODES = {"target_reached": 0, "exhausted": 1, "api_failure": 2, "timeout": 3,
-              "output_error": 4}
+              "output_error": 4, "invalid_filters": 2}
 
 
 def _player_tag(value):
@@ -185,7 +185,7 @@ def _battle_logs(queue, client, max_workers):
 def _identity(battle):
     if not isinstance(battle, dict) or not isinstance(battle.get("type"), str):
         raise ValueError("invalid battle")
-    if battle["type"] not in VALID_TYPES or battle.get("deckSelection") != "collection":
+    if battle["type"] not in population.MODES or battle.get("deckSelection") != "collection":
         return None
     team, opponent = battle.get("team"), battle.get("opponent")
     if not isinstance(team, list) or not isinstance(opponent, list):
@@ -218,7 +218,10 @@ def extract_deck(battle):
 
 
 def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
-          max_time=None, print_every=500):
+          max_time=None, print_every=500, *, selection=None):
+    selection = selection if selection is not None else population.Population(
+        arenas=(arena,) if arena else (),
+    )
     started = time.monotonic()
     deadline = None if max_time is None else started + max_time
     seen_ids = set(existing_ids or ())
@@ -229,6 +232,8 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
     arenas = Counter()
     player_outcomes = Counter()
     rejected = Counter()
+    selection_rejections = Counter()
+    coverage = population.PopulationCoverage()
     duplicates = pending = 0
     request_count = retry_count = 0
     api_errors = {}
@@ -286,17 +291,19 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
                         except ValueError as error:
                             rejected[str(error)] += 1
                             continue
-                        arena_name = observation["arena"]["name"]
-                        if arena and arena_name != arena:
-                            rejected["arena"] += 1
-                        else:
-                            if client.remaining() == 0 or client.authentication_failed.is_set():
-                                break
-                            seen_ids.add(observation_id)
-                            observations.append(observation)
-                            arenas[arena_name] += 1
-                            if len(observations) == target:
-                                break
+                        fields = population.BattleFields(observation)
+                        reason = selection.rejection(fields)
+                        if reason:
+                            selection_rejections[reason] += 1
+                            continue
+                        if client.remaining() == 0 or client.authentication_failed.is_set():
+                            break
+                        seen_ids.add(observation_id)
+                        observations.append(observation)
+                        arenas[observation["arena"]["name"]] += 1
+                        coverage.record(fields)
+                        if len(observations) == target:
+                            break
                     if len(observations) == target:
                         break
                     if print_every and len(observations) >= next_progress:
@@ -320,6 +327,7 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
                 status = "exhausted"
 
     fetched = player_outcomes["fetched"] + player_outcomes["empty_log"]
+    rejected.update(selection_rejections)
     stats = {
         "status": status,
         "accepted": len(observations),
@@ -336,6 +344,9 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
         "battles_skipped_dup": duplicates,
         "battles_rejected": sum(rejected.values()),
         "rejection_reasons": dict(rejected),
+        "selection_rejections": dict(selection_rejections),
+        "population_filters": selection.settings,
+        "population_coverage": coverage.report(),
         "top_arenas": arenas.most_common(8),
         "source_schema": SOURCE_SCHEMA,
         "catalogue": catalogue,
@@ -369,7 +380,7 @@ def add_arguments(ap):
     ap.add_argument("--target", type=_nonnegative_int, default=50000,
                     help="additional observations to accept before optional deduplication")
     ap.add_argument("--seed", default=DEFAULT_SEED_TAG, help="starting player tag")
-    ap.add_argument("--arena", default=None, help="keep only decks from this arena")
+    population.add_arguments(ap)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--extend", action="store_true",
                       help="add observations to --out, skipping IDs already in it")
@@ -386,6 +397,11 @@ def main():
 
 
 def run(args):
+    try:
+        selection = population.Population.from_args(args)
+    except (ValueError, OverflowError) as error:
+        print(json.dumps({"status": "invalid_filters", "error": str(error), "saved": 0}))
+        return EXIT_CODES["invalid_filters"]
     path = dataset_path(args.out).absolute()
     existed = path.exists()
     if existed and not (args.extend or args.replace):
@@ -403,11 +419,14 @@ def run(args):
     observations, stats, snapshot = crawl(
         args.seed, args.target,
         existing_ids={d["id"] for d in existing if isinstance(d.get("id"), str)},
-        arena=args.arena, max_workers=args.workers, max_time=args.max_time,
+        max_workers=args.workers, max_time=args.max_time, selection=selection,
     )
-    run_meta = {"seed": args.seed, "arena": args.arena, "target": args.target,
+    arena = selection.arenas[0] if len(selection.arenas) == 1 else None
+    run_meta = {"seed": args.seed, "arena": arena, "target": args.target,
                 "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA,
-                "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"]}
+                "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"],
+                "population_filters": stats["population_filters"],
+                "population_coverage": stats["population_coverage"]}
     stats.update(existing=len(existing), requested=args.target, saved=0, path=str(path))
     if observations:
         source = path.parent / "observations" / f"{path.name}.{uuid4().hex}.json.gz"
