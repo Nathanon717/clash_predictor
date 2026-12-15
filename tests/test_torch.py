@@ -3,14 +3,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-import data as datamod
-import eval as evalmod
-from vocab import vocab_size, vocab_hash
+from clash_predictor.data import dataset as datamod
+from clash_predictor.experiments import evaluation as evalmod
+from clash_predictor.vocab import vocab_size, vocab_hash
 from tests.test_pipeline import make_decks
 
 
 def test_torch_train_eval_save_load(tmp_path):
-    import models
+    from clash_predictor import models
     decks = make_decks(200, seed=7)
     train, test = datamod.deck_split(decks, 0.2, 7)
     model = models.train_torch(train, embed_dim=16, hidden=(32,), max_epochs=3,

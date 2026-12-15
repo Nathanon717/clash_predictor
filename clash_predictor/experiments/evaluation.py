@@ -7,7 +7,8 @@
 
 import numpy as np
 
-from vocab import token_to_idx, idx_to_token, vocab_size
+from clash_predictor.vocab import token_to_idx, idx_to_token
+from clash_predictor.prediction.inference import score_partial
 
 
 def _topk_hits(probs, y, k):
@@ -18,6 +19,10 @@ def _topk_hits(probs, y, k):
 
 def basic_metrics(model, test_decks, evo_mode="default"):
     probs, y = model.proba(test_decks, evo_mode)
+    return _accuracy(probs, y)
+
+
+def _accuracy(probs, y):
     return {
         "top1": float(_topk_hits(probs, y, 1).mean()),
         "top3": float(_topk_hits(probs, y, 3).mean()),
@@ -28,6 +33,10 @@ def basic_metrics(model, test_decks, evo_mode="default"):
 
 def calibration_error(model, test_decks, evo_mode="default", bins=10):
     probs, y = model.proba(test_decks, evo_mode)
+    return _calibration(probs, y, bins)
+
+
+def _calibration(probs, y, bins=10):
     conf = probs.max(axis=1)
     pred = probs.argmax(axis=1)
     correct = (pred == y).astype(float)
@@ -43,7 +52,7 @@ def calibration_error(model, test_decks, evo_mode="default", bins=10):
 def robustness_curve(model, test_decks, ks=(2, 4, 6), n_contexts=3, seed=0):
     """Top-5 accuracy as a function of how many cards are already revealed.
 
-    Builds synthetic partial-reveal decks and reuses model.proba by faking a
+    Builds a partial
     'deck' of the revealed cards; targets are drawn from the hidden remainder.
     """
     rng = np.random.default_rng(seed)
@@ -65,52 +74,22 @@ def robustness_curve(model, test_decks, ks=(2, 4, 6), n_contexts=3, seed=0):
                 perm = rng.permutation(8)
                 revealed = [p[i] for i in perm[:k]]
                 target = p[perm[k]]
-                # pad revealed up to 7 by repeating is wrong; instead pass a deck
-                # whose 'cards' are the revealed ones + placeholders we then mask
                 decks_k.append({
                     "cards": [idx_to_token[i] for i in revealed],
                     "tower_troop": idx_to_token[t],
-                    "_target": target,
                 })
                 targets.append(target)
-        probs = _proba_partial(model, decks_k)
+        probs = score_partial(model, decks_k)
         hits = _topk_hits(probs, np.array(targets), 5)
         out[f"robust@k{k}"] = float(hits.mean())
     return out
 
 
-def _proba_partial(model, decks):
-    """Score partial decks: multi-hot the revealed cards + tower, one row each."""
-    idxs_list = []
-    for d in decks:
-        ctx = [token_to_idx[c] for c in d["cards"]] + [token_to_idx[d["tower_troop"]]]
-        idxs_list.append(ctx)
-
-    if model.kind == "sklearn":
-        from scipy.sparse import csr_matrix
-        r, c = [], []
-        for i, ctx in enumerate(idxs_list):
-            for j in set(ctx):
-                r.append(i)
-                c.append(j)
-        X = csr_matrix((np.ones(len(r), np.float32), (r, c)),
-                       shape=(len(idxs_list), vocab_size), dtype=np.float32)
-        if X.shape[1] != model.clf.n_features_in_:
-            X = X[:, : model.clf.n_features_in_]
-        p = model.clf.predict_proba(X)
-        full = np.zeros((p.shape[0], vocab_size), dtype=np.float32)
-        full[:, model.clf.classes_] = p
-        return full
-    else:
-        logits = model._batched_logits(idxs_list)
-        logits -= logits.max(axis=1, keepdims=True)
-        e = np.exp(logits)
-        return e / e.sum(axis=1, keepdims=True)
-
-
 def full_report(model, test_decks, evo_mode="default", robustness=True):
-    m = basic_metrics(model, test_decks, evo_mode)
-    m["ece"] = calibration_error(model, test_decks, evo_mode)
+    probs, y = model.proba(test_decks, evo_mode)
+    m = _accuracy(probs, y)
+    m["ece"] = _calibration(probs, y)
+    del probs, y
     if robustness:
         m.update(robustness_curve(model, test_decks))
     return m

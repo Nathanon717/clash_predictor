@@ -3,10 +3,10 @@ import random
 import numpy as np
 import pytest
 
-from vocab import full_vocab, vocab_size, token_to_idx, idx_to_token, vocab_hash, strip_evo
-import encode
-import data as datamod
-import eval as evalmod
+from clash_predictor.vocab import full_vocab, vocab_size, token_to_idx, idx_to_token, vocab_hash, strip_evo
+from clash_predictor.data import encoding as encode
+from clash_predictor.data import dataset as datamod
+from clash_predictor.experiments import evaluation as evalmod
 
 
 CARDS = [c for c in full_vocab if c not in {"Cannoneer", "Dagger Duchess", "Royal Chef",
@@ -96,7 +96,7 @@ def test_clean_drops_bad_decks():
 # --- model + eval (sklearn, tiny) ----------------------------------------- -
 
 def test_sklearn_train_eval_smoke():
-    import models
+    from clash_predictor import models
     decks = make_decks(120, seed=3)
     train, test = datamod.deck_split(decks, 0.2, 3)
     model = models.train_sklearn(train, hidden=(32,), max_iter=8, dataset="synthetic")
@@ -109,7 +109,7 @@ def test_sklearn_train_eval_smoke():
 
 
 def test_sklearn_save_load(tmp_path):
-    import models
+    from clash_predictor import models
     decks = make_decks(80, seed=4)
     model = models.train_sklearn(decks, hidden=(16,), max_iter=5, dataset="synthetic")
     f = tmp_path / "m.pkl"
@@ -119,3 +119,13 @@ def test_sklearn_save_load(tmp_path):
     p1, _ = model.proba(decks[:5])
     p2, _ = back.proba(decks[:5])
     assert np.allclose(p1, p2)
+
+
+def test_report_reuses_predictions():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.proba.return_value = (np.eye(5), np.arange(5))
+    report = evalmod.full_report(model, [], robustness=False)
+    model.proba.assert_called_once_with([], "default")
+    assert report["top1"] == 1 and report["ece"] == 0

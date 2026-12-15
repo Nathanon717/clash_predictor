@@ -11,7 +11,7 @@
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from vocab import token_to_idx, vocab_size, strip_evo
+from clash_predictor.vocab import token_to_idx, vocab_size, strip_evo
 
 
 def _deck_indices(deck, evo_mode):

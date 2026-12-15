@@ -8,7 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 
-_CARDS = json.loads((Path(__file__).parent / "cards.json").read_text())
+_CARDS = json.loads((Path(__file__).resolve().parents[1] / "cards.json").read_text())
 
 all_playing_cards = set(_CARDS["cards"])
 evolvable_cards = set(_CARDS["evolutions"])

@@ -1,39 +1,12 @@
 """Frequency-weighted exact retrieval and optional model fallback."""
 from collections import Counter
-import json
-from pathlib import Path
 
-from vocab import all_tower_troops, playable_tokens, strip_evo, token_to_idx
-
-HISTORY = Path("models/historical/cli")
-CE = "data-volume_20260328_114520_r0_200k.pt"
-ML = "ml_ml-mask-dist_20260329_124342_r0_low-k.pt"
+from clash_predictor.vocab import all_tower_troops, playable_tokens, strip_evo, token_to_idx
 
 
 def historical_scores(cards, tower):
-    """Run the original CLI router with its own token order and padding."""
-    import torch
-    from models import _build_net
-
-    multi = len(cards) < 7
-    path = HISTORY / (ML if multi else CE)
-    tokens = json.loads((HISTORY / "vocab.json").read_text())
-    indices = {name: i for i, name in enumerate(tokens)}
-    unknown = set(cards + [tower]) - indices.keys()
-    if unknown:
-        raise ValueError(f"Outside the historical vocabulary: {sorted(unknown)}")
-    meta = json.loads(path.with_suffix(".meta.json").read_text())
-    net = _build_net(meta["embed_dim"], meta["hidden"], meta["dropout"], size=len(tokens))
-    state = torch.load(path, weights_only=True, map_location="cpu")
-    if not multi:
-        # The old CE embedding has no extra padding row.
-        state["embed.weight"] = torch.nn.functional.pad(state["embed.weight"], (0, 0, 0, 1))
-    net.load_state_dict(state)
-    net.eval()
-    with torch.inference_mode():
-        logits = net(torch.tensor([[indices[c] for c in cards + [tower]]]))[0]
-        scores = logits.sigmoid() if multi else logits.softmax(0)
-    return dict(zip(tokens, scores.tolist()))
+    from clash_predictor.models.historical import historical_scores as score
+    return score(cards, tower)
 
 
 def predict(cards, tower, decks=(), model=None, top=8):
@@ -58,8 +31,8 @@ def predict(cards, tower, decks=(), model=None, top=8):
         scores = historical_scores(cards, tower)
         source = "historical"
     elif model:
-        from eval import _proba_partial
-        from models import load_model
+        from .inference import score_partial
+        from clash_predictor.models import load_model
 
         net = load_model(model)
         mode = net.meta.get("evo_mode", "default")
@@ -68,7 +41,7 @@ def predict(cards, tower, decks=(), model=None, top=8):
             context = sorted(bases)
         elif mode == "both":
             context.extend(sorted(bases - seen))
-        row = _proba_partial(net, [{"cards": context, "tower_troop": tower}])[0]
+        row = score_partial(net, [{"cards": context, "tower_troop": tower}])[0]
         scores = {c: float(row[token_to_idx[c]]) for c in playable_tokens}
         source = "model"
     else:
@@ -79,7 +52,7 @@ def predict(cards, tower, decks=(), model=None, top=8):
 
 
 def cmd_predict(args):
-    from data import iter_decks
+    from clash_predictor.data.dataset import iter_decks
 
     decks = iter_decks(args.dataset) if args.dataset else ()
     try:

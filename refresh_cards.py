@@ -13,7 +13,7 @@ from pathlib import Path
 
 import requests
 
-from config import API_BASE, get_api_key
+from clash_predictor.config import API_BASE, get_api_key
 
 CARDS_JSON = Path(__file__).parent / "cards.json"
 

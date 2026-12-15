@@ -3,14 +3,14 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-import data as datamod
-import eval as evalmod
-from vocab import vocab_size, vocab_hash
+from clash_predictor.data import dataset as datamod
+from clash_predictor.experiments import evaluation as evalmod
+from clash_predictor.vocab import vocab_size, vocab_hash
 from tests.test_pipeline import make_decks
 
 
 def test_transformer_train_eval_save_load(tmp_path):
-    import models
+    from clash_predictor import models
     decks = make_decks(200, seed=7)
     train, test = datamod.deck_split(decks, 0.2, 7)
     model = models.train_transformer(train, d_model=32, nhead=4, num_layers=2,
@@ -35,7 +35,7 @@ def test_transformer_train_eval_save_load(tmp_path):
 
 
 def test_transformer_rejects_bad_head_dim():
-    import models
+    from clash_predictor import models
     decks = make_decks(40, seed=1)
     with pytest.raises(ValueError):
         models.train_transformer(decks, d_model=30, nhead=4, log=lambda *_: None)

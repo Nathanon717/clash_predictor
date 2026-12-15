@@ -1,0 +1,102 @@
+import json
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from clash_predictor.config import MODEL_DIR, RESULTS_LOG
+from clash_predictor.vocab import vocab_hash
+
+
+def log_result(rec):
+    Path(RESULTS_LOG).parent.mkdir(exist_ok=True)
+    with open(RESULTS_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def read_results():
+    p = Path(RESULTS_LOG)
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def do_run(decks, p, quiet=False):
+    from clash_predictor.data.dataset import deck_split, dedupe, clean
+    from clash_predictor.experiments.evaluation import full_report
+    from clash_predictor import models
+
+    decks = clean(decks)
+    if p.get("dedupe"):
+        decks = dedupe(decks)
+    if p.get("sample") and p["sample"] < len(decks):
+        import random
+        decks = random.Random(p["seed"]).sample(decks, p["sample"])
+
+    train, test = deck_split(decks, p["test_frac"], p["seed"])
+
+    t0 = time.time()
+    if p["backend"] == "torch":
+        model = models.train_torch(
+            train, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
+            evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
+            max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
+            dataset=p["dataset"], log=(lambda *_: None) if quiet else print,
+        )
+    elif p["backend"] == "transformer":
+        model = models.train_transformer(
+            train, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
+            dropout=p["dropout"], evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
+            max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
+            dataset=p["dataset"], log=(lambda *_: None) if quiet else print,
+        )
+    else:
+        model = models.train_sklearn(
+            train, hidden=p["hidden"], evo_mode=p["evo_mode"], alpha=p["alpha"],
+            lr=p["lr"], batch=p["batch"], max_iter=p["max_iter"],
+            patience=p["patience"], seed=p["seed"], dataset=p["dataset"],
+        )
+    train_time = time.time() - t0
+
+    metrics = full_report(model, test, p["evo_mode"], robustness=p["robustness"])
+
+    model_file = None
+    if p.get("save"):
+        model_file = str(Path(MODEL_DIR) / p["save"])
+        Path(MODEL_DIR).mkdir(exist_ok=True)
+        model.save(model_file)
+
+    rec = {
+        "id": uuid.uuid4().hex[:8],
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "backend": p["backend"],
+        "dataset": p["dataset"],
+        "vocab_hash": vocab_hash,
+        "n_decks": len(decks),
+        "n_train": len(train),
+        "n_test": len(test),
+        "params": {k: p[k] for k in ("hidden", "evo_mode", "lr", "batch", "alpha",
+                                     "embed", "heads", "layers", "dropout", "max_iter",
+                                     "patience", "seed", "sample", "dedupe")},
+        "metrics": {k: (round(v, 4) if isinstance(v, float) else v)
+                    for k, v in metrics.items()},
+        "train_time_s": round(train_time, 1),
+        "stop_reason": model.meta.get("stop_reason"),
+        "model_file": model_file,
+        "tag": p.get("tag"),
+    }
+    log_result(rec)
+    if not quiet:
+        m = rec["metrics"]
+        print(f"  [{rec['id']}] top1={m['top1']:.3f} top3={m['top3']:.3f} "
+              f"top5={m['top5']:.3f} ece={m.get('ece', 0):.3f}  "
+              f"({train_time:.0f}s, {rec['stop_reason']})")
+    return rec

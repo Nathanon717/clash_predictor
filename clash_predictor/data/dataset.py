@@ -9,8 +9,8 @@ import json
 import random
 from pathlib import Path
 
-from config import DATASET_DIR
-from vocab import token_to_idx
+from clash_predictor.config import DATASET_DIR
+from clash_predictor.vocab import token_to_idx
 
 
 def dataset_path(name):

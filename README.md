@@ -103,19 +103,19 @@ python exp.py datasets | models
 
 ## Layout
 
-Small single-purpose modules sharing one vocabulary:
+Run the root scripts from the checkout. The Python package lives in `clash_predictor/`.
 
-| file              | role                                                                                                                                       |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cards.json`      | Committed snapshot of the API card list. Regenerate with `refresh_cards.py`.                                                                 |
-| `vocab.py`        | Builds `full_vocab` from `cards.json` (`X` and `Evo X` are distinct tokens) plus tower troops. `vocab_hash` stamps checkpoints and results.   |
-| `config.py`       | Paths and API access.                                                                                                                        |
-| `collect.py`      | BFS crawl of `/players/{tag}/battlelog`; keeps 1v1 collection-deck battles, walks opponent tags outward, retries on 429/5xx.                  |
-| `data.py`         | Load/save, validation, dedupe, and `deck_split` — all 8 leave-one-out rows of a deck stay on one side of the split.                           |
-| `encode.py`       | The leave-one-out framing. Sparse multi-hot for sklearn, token-id sequences for torch. `evo_mode` is `default` / `ignore` / `both`.           |
-| `models.py`       | Three backends behind one interface: `SklearnModel`, `TorchModel` (embedding + masked sum-pool + MLP), `TransformerModel` (CLS + encoder).    |
-| `eval.py`         | `full_report`: top-1/3/5, calibration (`ece`), and `robust@k`.                                                                                |
-| `exp.py`          | The runner. Trains, evaluates, and logs to `experiments/results.jsonl`.                                                                      |
+| Path inside the package | Responsibility |
+| --- | --- |
+| `cli.py` | Commands exposed by `exp.py` |
+| `config.py`, `vocab.py` | Paths, API configuration and vocabulary from the root `cards.json` |
+| `data/` | Collection, validation, deck splitting and encoding |
+| `models/` | Scikit-learn, MLP, Transformer, shared PyTorch code and historical checkpoints |
+| `prediction/` | Exact retrieval and partial-deck inference |
+| `experiments/` | Training runs, results logging and evaluation |
+
+The root `data/`, `models/` and `experiments/` directories hold datasets, checkpoints and run records.
+Both `python collect.py` and `python exp.py collect` accept the same options.
 
 A trained model is only valid against the `cards.json` that produced it —
 checkpoints carry a `vocab_hash` and refuse to load on a mismatch.

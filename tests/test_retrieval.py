@@ -1,6 +1,6 @@
 import pytest
 
-from retrieval import predict
+from clash_predictor.prediction.retrieval import predict
 
 TOWER = "Tower Princess"
 
@@ -14,7 +14,7 @@ def test_frequency_and_fallback_order():
 
 
 def test_router_on_miss(monkeypatch):
-    monkeypatch.setattr("retrieval.historical_scores",
+    monkeypatch.setattr("clash_predictor.prediction.retrieval.historical_scores",
                         lambda cards, tower: {"Knight": .7, "Evo Knight": .2, "Zap": .1})
     assert predict(["Knight"], TOWER, model="historical") == ("historical", [("Zap", .1)])
     with pytest.raises(ValueError):
