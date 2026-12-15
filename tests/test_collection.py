@@ -10,7 +10,9 @@ import pytest
 import requests
 
 from clash_predictor.data import catalogue, collection, dataset
-from clash_predictor.vocab import evolvable_cards, full_vocab, token_to_idx, vocab_hash
+from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation
+from clash_predictor.vocab import PINNED_MAPPING, evolvable_cards, full_vocab, hash_tokens
+from clash_predictor.vocab import token_to_idx, vocab_hash
 
 
 STAMP = "20261215T000000.000Z"
@@ -335,7 +337,7 @@ def test_source_survives_training_output_failure(cli, api, monkeypatch, tmp_path
     assert path.read_bytes() == original
 
 
-def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, tmp_path):
+def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, tmp_path, experiment):
     install, _ = api
     vocabulary_file = Path(collection.__file__).resolve().parents[2] / "cards.json"
     original_cards = vocabulary_file.read_bytes()
@@ -449,6 +451,13 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert projected[0]["cards"][:2] == [f"Evo {name}" for name in names[:2]]
     assert projected_meta["vocab_hash"] == vocab_hash
     assert projected_meta["source_path"] == stats["source_path"]
+    replay = tmp_path / "replay.gz"
+    code, output = experiment("prepare", "--source", stats["source_path"], "--out", replay)
+    assert code == 0, output.err
+    rebuilt, rebuilt_meta = dataset.load_dataset(replay, with_meta=True)
+    assert rebuilt == projected
+    for key in ("mapping_sha256", "source_rows_sha256", "catalogue_snapshot_id"):
+        assert rebuilt_meta[key] == projected_meta[key]
 
     now[0] = day_three
     payload[0] = {"items": source_v2["items"]}
@@ -476,3 +485,128 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert original_legacy == legacy.read_bytes()
     assert original_cards == vocabulary_file.read_bytes()
     assert original_indices == token_to_idx
+
+
+@pytest.fixture
+def experiment(monkeypatch, capsys):
+    from clash_predictor.cli import main
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["exp.py", *map(str, args)])
+        code = main()
+        return code, capsys.readouterr()
+
+    return run
+
+
+def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
+    tmp_path, experiment, monkeypatch,
+):
+    from clash_predictor.experiments import training
+
+    stamp = "2026-12-15T00:00:00.000Z"
+    names = ["Knight", *CARDS[1:]]
+    observations = []
+    for i in range(18):
+        tag = f"#P{i % 9}"
+        row = battle(tag)
+        player = row["opponent"][0]
+        player["cards"] = [{"name": name} for name in (names if i % 2 == 0 else names[::-1])]
+        if i % 3 == 2:
+            player["supportCards"] = [{"name": "Cannoneer"}]
+        observations.append(build_observation(row, f"{tag}_{i}", tag, "#AAA", stamp, stamp))
+
+    wrong_card, wrong_tower, repeated_base, many_towers, unfamiliar = (
+        deepcopy(observations[0]) for _ in range(5)
+    )
+    wrong_card["cards"][0]["name"] = TOWER
+    wrong_tower["support_cards"][0]["name"] = "Knight"
+    repeated_base["cards"][1].update(name="Knight", evolutionLevel=1)
+    many_towers["support_cards"].append({"name": "Cannoneer"})
+    unfamiliar["cards"][0]["heroLevel"] = 1
+    for i, rejected in enumerate((wrong_card, wrong_tower, repeated_base, many_towers, unfamiliar)):
+        rejected["id"] = f"#REJECTED_{i}"
+        observations.append(rejected)
+
+    source = tmp_path / "source.gz"
+    dataset.save_dataset(observations, source, meta={"source_schema": SOURCE_SCHEMA,
+                                                     "catalogue_snapshot_id": None})
+    original = source.read_bytes()
+    first, second, collapsed = (tmp_path / f"{name}.gz" for name in ("first", "second", "collapsed"))
+    for out, extra in ((first, []), (second, []), (collapsed, ["--dedupe"])):
+        code, output = experiment("prepare", "--source", source, "--out", out,
+                                  "--variants", "strict", *extra)
+        assert code == 0, output.err
+        report = json.loads(output.out)
+        assert report["projection_exclusions"] == {
+            "invalid_role": 2, "invalid_deck": 1, "invalid_support": 1, "unsupported_variant": 1,
+        }
+        assert report["source_count"] == (
+            sum(report["projection_exclusions"].values()) + report["deck_count"] + report["collapsed"]
+        )
+
+    rows, meta = dataset.load_dataset(first, with_meta=True)
+    assert (rows, meta) == dataset.load_dataset(second, with_meta=True)
+    assert len(rows) == 18
+    assert meta["mapping"]["tokens"] == full_vocab
+    assert meta["vocab_hash"] == vocab_hash
+    assert [row["id"] for row in dataset.load_dataset(collapsed)] == [rows[0]["id"], rows[2]["id"]]
+    assert source.read_bytes() == original
+    assert experiment("prepare", "--source", source, "--out", source, "--replace")[0] == 1
+    assert experiment("prepare", "--source", first, "--out", second, "--replace")[0] == 1
+    assert experiment("prepare", "--source", source, "--out", first)[0] == 1
+    assert source.read_bytes() == original
+
+    monkeypatch.setattr(training, "RESULTS_LOG", tmp_path / "results.jsonl")
+    assert experiment("run", "--dataset", first, "--backend", "sklearn", "--hidden", "8",
+                      "--batch", "16", "--max-iter", "2")[0] is None
+    assert training.read_results()[0]["n_decks"] == 18
+    code, output = experiment("predict", "--dataset", first, "--tower", TOWER, "--seen", *names[:7])
+    assert code is None
+    assert output.out.splitlines() == ["retrieval", f"100.00%  {names[-1]}"]
+
+
+def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
+    tmp_path, experiment, monkeypatch,
+):
+    stamp = "2026-12-15T00:00:00.000Z"
+    payload = {"items": [{"id": i, "name": name} for i, name in enumerate(CARDS, 1)],
+               "supportItems": [{"id": 100, "name": TOWER}]}
+    monkeypatch.setattr(catalogue, "utc_now", lambda: stamp)
+    monkeypatch.setattr(catalogue.requests, "get", lambda *a, **k: Response(payload=payload))
+    old, _ = catalogue.refresh_catalogue({})
+    payload["items"].append({"id": 200, "name": "New Fixture Card", "maxEvolutionLevel": 1})
+    new, _ = catalogue.refresh_catalogue({})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("offline preparation accessed the API")
+
+    monkeypatch.setattr(catalogue.requests, "get", forbidden)
+    data = battle("#BBB")
+    data["opponent"][0]["cards"][0] = {"id": 200, "evolutionLevel": 1}
+    row = build_observation(data, f"#BBB_{STAMP}", "#BBB", "#AAA", stamp, stamp)
+    source, output = tmp_path / "source.gz", tmp_path / "out.gz"
+    dataset.save_dataset([row], source, meta={"source_schema": SOURCE_SCHEMA,
+                                             "catalogue_snapshot_id": old["snapshot_id"]})
+    code, stdout = experiment("prepare", "--source", source, "--out", output)
+    assert code == 0
+    assert json.loads(stdout.out)["projection_exclusions"] == {"unresolved_entry": 1}
+    code, stdout = experiment("prepare", "--source", source, "--out", output, "--replace",
+                              "--catalogue", new["snapshot_id"], "--variants", "base")
+    assert code == 0
+    assert json.loads(stdout.out)["projection_exclusions"] == {"unsupported_tokens": 1}
+    vocab = tmp_path / "custom.json"
+    tokens = ["New Fixture Card", *full_vocab]
+    vocab.write_text(json.dumps({**PINNED_MAPPING, "tokens": tokens,
+                                 "vocab_hash": hash_tokens(tokens),
+                                 "playable_tokens": ["New Fixture Card",
+                                                     *PINNED_MAPPING["playable_tokens"]]}))
+    code, stdout = experiment("prepare", "--source", source, "--out", output, "--replace",
+                              "--catalogue", new["snapshot_id"], "--variants", "base",
+                              "--vocab", vocab)
+    assert code == 0, stdout.err
+    rows, meta = dataset.load_dataset(output, with_meta=True)
+    assert rows[0]["cards"] == ["New Fixture Card", *CARDS[1:]]
+    assert meta["mapping"]["tokens"] == tokens
+    assert meta["vocab_hash"] == hash_tokens(tokens)
+    assert meta["catalogue_snapshot_id"] == new["snapshot_id"]

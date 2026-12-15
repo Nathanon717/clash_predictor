@@ -22,10 +22,21 @@ token_to_idx = {name: i for i, name in enumerate(full_vocab)}
 idx_to_token = {i: t for t, i in token_to_idx.items()}
 vocab_size = len(full_vocab)
 
-vocab_hash = hashlib.sha1("\n".join(full_vocab).encode()).hexdigest()[:12]
+def hash_tokens(tokens):
+    return hashlib.sha1("\n".join(tokens).encode()).hexdigest()[:12]
+
+
+vocab_hash = hash_tokens(full_vocab)
 
 # Cards that can appear as tokens (playing cards + their Evo variants).
 playable_tokens = all_tokens
+
+PINNED_MAPPING = {
+    "vocab_hash": vocab_hash,
+    "tokens": full_vocab,
+    "playable_tokens": sorted(playable_tokens),
+    "tower_troops": sorted(all_tower_troops),
+}
 
 
 def strip_evo(card):

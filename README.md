@@ -129,6 +129,38 @@ referenced snapshots and their first-seen dates across catalogue changes.
 remains the pinned vocabulary for existing datasets and model indices, and its
 ordered token mapping is archived by vocabulary hash before a refresh.
 
+Rebuild a training gzip offline using the `source_path` reported by collection.
+
+```bash
+python exp.py prepare --source path/to/source.json.gz --out replay.json.gz
+python exp.py prepare --source path/to/source.json.gz --out base.json.gz --variants base --dedupe
+```
+
+By default, preparation uses the source's recorded catalogue snapshot, preserves
+observed names, and projects against the committed vocabulary. If a name is
+missing, the selected catalogue can resolve it by ID. To reprocess with a newer
+cached snapshot, pass its full ID to `--catalogue`. Use `--names catalogue` to
+prefer names from that snapshot for known IDs. Use `--catalogue none` for an
+explicit names-only replay. A missing referenced snapshot is an error.
+
+The default `--variants legacy` matches collection by mapping positive
+evolution levels to `Evo` tokens and counting unfamiliar variant metadata.
+`--variants strict` also excludes rows with unfamiliar variants, and
+`--variants base` applies that validation while emitting base card names.
+Each saved row needs eight distinct base cards and exactly one usable tower
+troop. Repeated compositions count by default, including repeats by the same
+player. `--dedupe` keeps the first row for each unordered card-token set and
+tower pair. The source gzip is preserved, and a prepared output requires
+`--replace` to overwrite an existing file.
+
+`--vocab` accepts a saved ordered mapping from `data/raw/catalogue/vocabularies/`
+or a separate file with the same fields as `cards.json`. Use the default pinned
+vocabulary for current training and retrieval. The gzip header embeds the
+ordered mapping, its role lists and hash, the selected catalogue and variant
+policy, a source row digest, and counts for conversion, exclusions and
+deduplication. On collection with `--extend`, the source path and digest refer to
+the new observations for that run, and the deck count covers the combined gzip.
+
 Run experiments — this is the main interface:
 
 ```bash

@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 3
+Next: Phase 4
 
 ## Global context
 
@@ -57,6 +57,7 @@ Next: Phase 3
 - [Phase 1] Both collection entry points share exit codes and explicit output modes. Preserve atomic publication and the distinction between newly accepted rows and saved rows.
 - [Phase 2] Collection targets count source observations before projection. Each run publishes its own gzip first, and `--extend` skips IDs already in the training gzip. Cross-run source uniqueness belongs to resumable extension.
 - [Phase 2] Keep the pinned `cards.json` vocabulary independent from content-addressed API snapshots. The source schema preserves exact evolution levels even when the pinned projection merges positive levels.
+- [Phase 3] `data/observations.py` projects source rows for both collection and preparation. Preserve its separate exclusion and item-coverage counts when adding population selection. Exported mappings record ordered tokens and roles. Current consumers still use the pinned vocabulary.
 
 ## Phases
 
@@ -76,16 +77,9 @@ Verified both CLI paths against offline battle logs in tests/test_collection.py.
 
 `data/catalogue.py` caches API snapshots, and `data/observations.py` defines the source schema and pinned projection. `tests/test_collection.py` replays both CLI paths across catalogue changes, offline fallback, and training output failure. All 50 tests passed.
 
-### 3. Research datasets can be rebuilt from observations
+### 3. Research datasets can be rebuilt from observations [done]
 
-**Outcome:** One collection supports multiple reproducible training datasets. The researcher can account for every row missing from a derived dataset.
-
-**Steps:**
-1. Provide an offline preparation command that selects a source and pins catalogue, variant interpretation and output vocabulary. Produce the established gzip JSONL format with provenance, conversion counts and a reproducible mapping. Reuse this conversion for the collection CLI's compatible output.
-2. Validate card and tower roles separately, eight distinct base cards and usable tower information for the existing task. Make unsupported variants and unresolved entries visible. Allow reprocessing against a newer catalogue without fetching battles again.
-3. Preserve frequency by default. Retain the existing optional composition key of unordered card tokens plus tower in `data/dataset.py` and the training flag in `experiments/training.py`. Apply collection-time `--dedupe` only to the derived output. Preserve original observations for later extension.
-
-**Verify:** Prepare the same source twice with identical choices and compare rows and mapping hashes. Add support for a previously unknown token and recover its row without network access. Test repeated players, identical builds across players, reordered cards, different towers and invalid role combinations. Load the output through training and retrieval on small fixtures.
+`exp.py prepare` uses the collection projector and records the source digest, catalogue snapshot, mapping and row counts. Tests replay collection output, recover an unresolved card offline, and load prepared rows through training and retrieval. All 52 tests passed. Model binding for alternate vocabularies is deferred.
 
 ### 4. Population filters mean the same thing during collection and preparation
 

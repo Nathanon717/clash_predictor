@@ -1,10 +1,9 @@
-"""Source observations and their projection into the pinned training vocabulary."""
+"""Source observations and their projection into training rows."""
 
 from collections import Counter
 
 from clash_predictor.data.catalogue import valid_id
-from clash_predictor.data.dataset import is_valid_deck
-from clash_predictor.vocab import all_tower_troops, playable_tokens
+from clash_predictor.vocab import PINNED_MAPPING, strip_evo
 
 
 SOURCE_SCHEMA = "clash-royale-observation-v1"
@@ -102,40 +101,78 @@ def legacy_deck(identity, arena, mode, cards, support):
             "tower_troop": support[0].get("name") if support else None}
 
 
-def project_observations(observations, snapshot):
-    """Return compatible rows, projection exclusions and item-level coverage counts."""
+def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, variant_policy="legacy",
+                         names="observed"):
+    """Return projected rows, one exclusion per omitted row, and item-level counts."""
     decks, excluded, coverage = [], Counter(), Counter()
     entries = snapshot["entries"] if snapshot else {}
+    legal = {"cards": set(mapping["playable_tokens"]), "towers": set(mapping["tower_troops"])}
     for observation in observations:
-        for role, items in (("cards", observation["cards"]),
-                            ("towers", observation["support_cards"] or [])):
+        try:
+            cards = _items(observation["cards"], "malformed_cards")
+            support = observation["support_cards"]
+            towers = [] if support is None else _items(support, "malformed_support")
+            identity = observation["id"]
+            arena = observation["arena"]["name"]
+            mode = observation["game_mode"]["name"]
+            if (not isinstance(identity, str) or not identity
+                    or any(name is not None and not isinstance(name, str) for name in (arena, mode))):
+                raise ValueError("invalid observation metadata")
+        except (KeyError, TypeError, ValueError):
+            excluded["malformed_observation"] += 1
+            continue
+
+        tokens = {"cards": [], "towers": []}
+        invalid_role = unsupported_variant = False
+        for role, other, items in (("cards", "towers", cards), ("towers", "cards", towers)):
             for item in items:
-                identity = item["id"]
-                entry = entries.get(role, {}).get(str(identity))
-                if identity is None:
+                card_id = item["id"]
+                entry = entries.get(role, {}).get(str(card_id))
+                if card_id is None:
                     coverage["missing_ids"] += 1
                 elif not snapshot:
                     coverage["unchecked_ids"] += 1
                 elif entry is None:
                     coverage[f"unknown_{role}"] += 1
-                if _unfamiliar_variant(item, entry):
+                name = item["name"]
+                if entry and (names == "catalogue" or name is None):
+                    name = entry["name"]
+                if name is None:
+                    coverage[f"unresolved_{role}"] += 1
+                invalid_role |= (name in legal[other]
+                                 or (entry is None and str(card_id) in entries.get(other, {})))
+                level = item["evolutionLevel"]
+                evolved = type(level) is int and level > 0
+                unfamiliar = _unfamiliar_variant(item, entry) or (role == "towers" and evolved)
+                if unfamiliar:
                     coverage["unfamiliar_variants"] += 1
+                unsupported_variant |= (
+                    (level is not None and (type(level) is not int or level < 0))
+                    or (role == "towers" and evolved)
+                    or (variant_policy != "legacy" and unfamiliar)
+                )
+                if role == "cards" and evolved and name and variant_policy != "base":
+                    name = f"Evo {name}"
+                tokens[role].append(name)
 
-        support = observation["support_cards"]
-        if not support:
+        if not towers:
             excluded["missing_support"] += 1
-            continue
-        try:
-            deck = legacy_deck(observation["id"], observation["arena"]["name"],
-                               observation["game_mode"]["name"], observation["cards"], support)
-        except ValueError:
+        elif len(towers) != 1:
+            excluded["invalid_support"] += 1
+        elif invalid_role:
+            excluded["invalid_role"] += 1
+        elif unsupported_variant:
             excluded["unsupported_variant"] += 1
-            continue
-        if (deck["tower_troop"] not in all_tower_troops
-                or any(card not in playable_tokens for card in deck["cards"])):
+        elif any(token is None for group in tokens.values() for token in group):
+            excluded["unresolved_entry"] += 1
+        elif any(not set(group) <= legal[role] for role, group in tokens.items()):
             excluded["unsupported_tokens"] += 1
-        elif not is_valid_deck(deck):
-            excluded["invalid_deck"] += 1
         else:
-            decks.append(deck)
+            card_ids = [card["id"] for card in cards if card["id"] is not None]
+            if (len(cards) != 8 or len({strip_evo(token) for token in tokens["cards"]}) != 8
+                    or len(set(card_ids)) != len(card_ids)):
+                excluded["invalid_deck"] += 1
+            else:
+                decks.append({"id": identity, "arena": arena, "mode": mode,
+                              "cards": tokens["cards"], "tower_troop": tokens["towers"][0]})
     return decks, dict(excluded), dict(coverage)

@@ -24,7 +24,7 @@ from clash_predictor.data.dataset import (
 from clash_predictor.data.observations import (
     SOURCE_SCHEMA, build_observation, legacy_deck, project_observations,
 )
-from clash_predictor.vocab import vocab_hash
+from clash_predictor.data.preparation import projection_metadata
 
 VALID_TYPES = {"PvP", "pathOfLegend", "riverRacePvP", "casual1v1"}
 PLAYER_TAG = re.compile(r"#?[A-Z0-9]+")
@@ -429,8 +429,9 @@ def run(args):
     if status == "target_reached" or (decks and status in {"exhausted", "timeout"}):
         stats["saved"] = len(all_decks)
         meta = {
-            **run_meta, "deck_count": len(all_decks), "crawl_stats": stats,
-            "source_path": stats.get("source_path"), "vocab_hash": vocab_hash,
+            **run_meta, **projection_metadata(observations, snapshot, deduplicated=args.dedupe),
+            "deck_count": len(all_decks), "crawl_stats": stats,
+            "source_path": stats.get("source_path"),
         }
         try:
             save_dataset(all_decks, path, meta=meta, replace=existed)

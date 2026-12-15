@@ -27,7 +27,7 @@ def iter_decks(name):
             yield entry
 
 
-def _entries(name):
+def _entries(name, *, strict=False):
     path = dataset_path(name)
     if not path.exists():
         raise FileNotFoundError(path)
@@ -38,16 +38,22 @@ def _entries(name):
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as error:
+                if strict:
+                    raise ValueError(f"invalid JSON in {path}") from error
                 continue
             if isinstance(entry, dict):
                 yield entry
+            elif strict:
+                raise ValueError(f"expected a JSON object in {path}")
 
 
-def load_dataset(name, with_meta=False):
+def load_dataset(name, with_meta=False, *, strict=False):
     decks, meta = [], None
-    for entry in _entries(name):
+    for entry in _entries(name, strict=strict):
         if entry.get("_meta"):
+            if strict and (meta is not None or decks):
+                raise ValueError("expected a single leading metadata record")
             meta = entry
         else:
             decks.append(entry)

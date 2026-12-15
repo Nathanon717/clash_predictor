@@ -13,9 +13,7 @@ from threading import Thread
 import requests
 
 from clash_predictor.config import API_BASE, DATA_DIR
-from clash_predictor.vocab import (
-    all_tower_troops, full_vocab, playable_tokens, vocab_hash,
-)
+from clash_predictor.vocab import PINNED_MAPPING, vocab_hash
 
 
 CATALOGUE_DIR = Path(DATA_DIR) / "raw" / "catalogue"
@@ -39,6 +37,19 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_snapshot(snapshot_id):
+    """Read and verify a previously saved snapshot without network access."""
+    if len(snapshot_id) != 64 or any(c not in "0123456789abcdef" for c in snapshot_id):
+        raise ValueError("expected a full catalogue snapshot ID")
+    snapshot = _read(CATALOGUE_DIR / "snapshots" / f"{snapshot_id}.json")
+    content = {field: snapshot[field] for field in ("schema_version", "entries")}
+    if (content["schema_version"] != SCHEMA_VERSION
+            or snapshot["snapshot_id"] != snapshot_id
+            or hashlib.sha256(_encoded(content)).hexdigest() != snapshot_id):
+        raise ValueError("catalogue snapshot does not match its ID")
+    return snapshot
+
+
 def _write(path, value, *, replace=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
@@ -58,10 +69,7 @@ def _pin_vocabulary(directory):
     if not path.exists():
         try:
             _write(path, {
-                "vocab_hash": vocab_hash,
-                "tokens": full_vocab,
-                "playable_tokens": sorted(playable_tokens),
-                "tower_troops": sorted(all_tower_troops),
+                **PINNED_MAPPING,
                 "variant_policy": "positive evolutionLevel maps to Evo",
             }, replace=False)
         except FileExistsError:
