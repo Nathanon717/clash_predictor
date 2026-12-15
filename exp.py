@@ -321,6 +321,15 @@ def main():
     ap = argparse.ArgumentParser(description="Autonomous experiment runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    from retrieval import cmd_predict
+    sp = sub.add_parser("predict", help="Retrieve matches or score a partial deck")
+    sp.add_argument("--seen", nargs="+", required=True)
+    sp.add_argument("--tower", required=True)
+    sp.add_argument("--dataset", help="Optional deck file for exact retrieval")
+    sp.add_argument("--model", default="historical", help="Fallback checkpoint or historical")
+    sp.add_argument("--top", type=int, default=8)
+    sp.set_defaults(func=cmd_predict)
+
     sp = sub.add_parser("run"); _add_common(sp); sp.set_defaults(func=cmd_run)
     sp = sub.add_parser("sweep"); _add_common(sp); sp.set_defaults(func=cmd_sweep)
 

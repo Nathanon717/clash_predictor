@@ -18,11 +18,17 @@ def dataset_path(name):
     return p if p.is_absolute() or p.exists() else Path(DATASET_DIR) / name
 
 
-def load_dataset(name, with_meta=False):
+def iter_decks(name):
+    """Stream valid records without retaining a large dataset in memory."""
+    for entry in _entries(name):
+        if not entry.get("_meta") and is_valid_deck(entry):
+            yield entry
+
+
+def _entries(name):
     path = dataset_path(name)
     if not path.exists():
         raise FileNotFoundError(path)
-    decks, meta = [], None
     with gzip.open(path, "rt", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -32,9 +38,16 @@ def load_dataset(name, with_meta=False):
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if entry.get("_meta"):
-                meta = entry
-                continue
+            if isinstance(entry, dict):
+                yield entry
+
+
+def load_dataset(name, with_meta=False):
+    decks, meta = [], None
+    for entry in _entries(name):
+        if entry.get("_meta"):
+            meta = entry
+        else:
             decks.append(entry)
     return (decks, meta) if with_meta else decks
 

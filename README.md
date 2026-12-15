@@ -11,6 +11,39 @@ This is an agent-first repo — there's no UI. Everything runs from the shell, a
 every training run appends a record to `experiments/results.jsonl` so results
 accumulate and stay comparable.
 
+## Predict from a partial deck
+
+Run from the repository root. Quote names containing spaces.
+
+```sh
+python exp.py predict --seen Knight Zap --tower "Tower Princess" --dataset 50k_decks.json.gz --top 5
+python exp.py predict --seen Knight Zap --tower "Tower Princess"
+```
+
+With a dataset, prediction streams decks containing every revealed card. Each
+score is the fraction of matching decks containing that candidate. Repeated
+observations count toward frequency. Tower troop only affects model inference.
+For evaluation, keep held-out decks out of the retrieval pool.
+
+Without a match or a dataset, the default local router uses the original
+multi-label model for 1?6 revealed cards and the single-label model for 7.
+It requires the two historical checkpoints and their original 164-token
+vocabulary. For newer cards or a fresh checkout, pass `--model PATH` to use
+a trusted current checkpoint. Scores exclude revealed cards and their variants.
+
+## Local research files
+
+- `data/datasets/` holds nine deck datasets. Four exports without the required
+  record format or tower information live in `data/raw/` with collection metadata.
+- `models/historical/{cli,web}/` holds the original checkpoints and sidecars.
+  Only the two router checkpoints have been validated for current inference.
+- [Research notebook](docs/research.md) records the original experiments.
+  Historical scores used different splits and vocabularies. Keep them separate
+  from new runs in `experiments/results.jsonl`.
+- `experiments/historical/` contains CLI logs, CSVs, web experiment records,
+  evaluation notes and offline W&B runs. Data, models, logs and credentials
+  stay local and are excluded from Git.
+
 ## Results
 
 Three backends on a 73k-deck ranked dataset (deck-level train/test split,

@@ -89,22 +89,22 @@ def _torch():
     return torch
 
 
-def _build_net(embed_dim, hidden, dropout):
+def _build_net(embed_dim, hidden, dropout, *, size=vocab_size):
     import torch.nn as nn
 
     class _Net(nn.Module):
         def __init__(self):
             super().__init__()
-            self.embed = nn.Embedding(vocab_size + 1, embed_dim, padding_idx=vocab_size)
+            self.embed = nn.Embedding(size + 1, embed_dim, padding_idx=size)
             layers, d = [], embed_dim
             for h in hidden:
                 layers += [nn.Linear(d, h), nn.ReLU(), nn.Dropout(dropout)]
                 d = h
-            layers.append(nn.Linear(d, vocab_size))
+            layers.append(nn.Linear(d, size))
             self.mlp = nn.Sequential(*layers)
 
-        def forward(self, x):                     # x: (B, L) padded with vocab_size
-            mask = (x != vocab_size).unsqueeze(-1)
+        def forward(self, x):                     # x: (B, L) padded with size
+            mask = (x != size).unsqueeze(-1)
             emb = self.embed(x) * mask
             return self.mlp(emb.sum(1))
 
