@@ -8,11 +8,50 @@ import gzip
 import json
 import os
 import random
+import re
 import tempfile
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 from clash_predictor.config import DATASET_DIR
-from clash_predictor.vocab import PINNED_VOCAB
+from clash_predictor.vocab import PINNED_VOCAB, strip_evo
+
+
+DECK_SCHEMA = "clash-royale-deck-v1"
+_PLAYER_BATTLE_ID = re.compile(r"(#[A-Z0-9]+)_(\d{8}T\d{6}\.\d{3}Z)")
+
+
+def player_time(row):
+    """Only collector IDs with a real UTC instant imply an owner and time."""
+    identity = row.get("id")
+    match = isinstance(identity, str) and _PLAYER_BATTLE_ID.fullmatch(identity)
+    if match:
+        try:
+            stamp = datetime.strptime(match[2], "%Y%m%dT%H%M%S.%fZ")
+            return match[1], stamp.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None, None
+
+
+def check_deck_header(meta):
+    if "source_schema" in meta and "mapping" not in meta:
+        raise ValueError("use prepare to convert raw observations before training")
+    if "deck_schema" in meta and (meta["deck_schema"] != DECK_SCHEMA
+                                  or not {"deck_count", "deck_rows_sha256"} <= meta.keys()):
+        raise ValueError("unknown or incomplete deck schema")
+    if "mapping" in meta:
+        from clash_predictor.vocab import vocabulary_from_metadata
+        vocabulary_from_metadata(meta)
+
+
+def check_deck_rows(meta, count, digest):
+    if type(meta.get("deck_count", count)) is not int or meta.get("deck_count", count) != count:
+        raise ValueError("deck_count disagrees with dataset rows")
+    if meta.get("deck_rows_sha256", digest) != digest:
+        raise ValueError("deck_rows_sha256 disagrees with dataset rows")
 
 
 def dataset_path(name):
@@ -32,7 +71,7 @@ def iter_entries(name, *, strict=False):
     if not path.exists():
         raise FileNotFoundError(path)
     with gzip.open(path, "rt", encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
@@ -40,12 +79,29 @@ def iter_entries(name, *, strict=False):
                 entry = json.loads(line)
             except json.JSONDecodeError as error:
                 if strict:
-                    raise ValueError(f"invalid JSON in {path}") from error
+                    raise ValueError(f"invalid JSON in {path} line {number}") from error
                 continue
             if isinstance(entry, dict):
                 yield entry
             elif strict:
-                raise ValueError(f"expected a JSON object in {path}")
+                raise ValueError(f"expected a JSON object in {path} line {number}")
+
+
+@contextmanager
+def open_dataset(name):
+    """Strict, single-pass header and record reader for research workflows."""
+    def records(entries):
+        for row in entries:
+            if row.get("_meta"):
+                raise ValueError("expected a single leading metadata record")
+            yield row
+
+    with closing(iter_entries(name, strict=True)) as entries:
+        first = next(entries, None)
+        if first and first.get("_meta"):
+            yield first, records(entries)
+        else:
+            yield {}, records(entries if first is None else chain([first], entries))
 
 
 def load_dataset(name, with_meta=False, *, strict=False):
@@ -91,8 +147,9 @@ def is_deck_record(d):
     except (KeyError, TypeError):
         return False
     return (isinstance(cards, (list, tuple)) and len(cards) == 8
-            and all(isinstance(card, str) for card in cards) and len(set(cards)) == 8
-            and isinstance(tower, str))
+            and all(isinstance(card, str) and card.strip() for card in cards)
+            and len({strip_evo(card) for card in cards}) == 8
+            and isinstance(tower, str) and bool(tower.strip()))
 
 
 def is_valid_deck(d, vocabulary=PINNED_VOCAB):
@@ -118,8 +175,7 @@ def dedupe(decks):
 
 
 def deck_split(decks, test_frac=0.2, seed=42):
-    """Deck-level train/test split. All leave-one-out rows of a deck stay on the
-    same side, so the encoder never leaks a deck across the boundary."""
+    """Legacy random row split. Use data.splitting for research partitions."""
     rng = random.Random(seed)
     shuffled = decks[:]
     rng.shuffle(shuffled)

@@ -23,12 +23,12 @@ from clash_predictor.data import population, seeds
 from clash_predictor.data.catalogue import load_snapshot, refresh_catalogue, utc_now
 from clash_predictor.data.collection_state import Work, output_lock
 from clash_predictor.data.dataset import (
-    iter_entries, dataset_path, save_dataset,
+    check_deck_header, check_deck_rows, iter_entries, dataset_path, save_dataset,
 )
 from clash_predictor.data.observations import (
-    SOURCE_SCHEMA, build_observation, legacy_deck, project_observations,
+    SOURCE_SCHEMA, build_observation, canonical_source_line, legacy_deck, project_observations,
 )
-from clash_predictor.data.preparation import projection_metadata
+from clash_predictor.data.preparation import TrainingStage, projection_metadata
 from clash_predictor.vocab import vocab_hash
 
 BATTLE_TIME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{3}Z")
@@ -922,9 +922,19 @@ def _import_baseline(work, path, selection, previous, digest):
     history, warnings = [], []
     count = 0
     known_filters = False
+    baseline = {}
+    rows_hash = hashlib.sha256()
     entries = iter_entries(path, strict=True) if digest else ()
     for entry in entries:
         if entry.get("_meta"):
+            if baseline or count:
+                raise ValueError("expected a single leading metadata record")
+            baseline = entry
+            check_deck_header(entry)
+            mapping = entry.get("mapping", {})
+            if (mapping.get("variant_policy", "legacy") != "legacy"
+                    or mapping.get("names", "observed") != "observed"):
+                raise ValueError("existing dataset uses a different projection policy")
             filters = entry.get("population_filters")
             if filters:
                 compatible = _population_policy(filters) == _population_policy(selection.settings)
@@ -935,16 +945,20 @@ def _import_baseline(work, path, selection, previous, digest):
                 raise ValueError("existing dataset uses a different training vocabulary")
             history = entry.get("collection_history") or []
             warnings = entry.get("extension_warnings", [])
+            if entry.get("deduplicated"):
+                warnings = [*warnings, "previously collapsed builds cannot recover observation frequencies"]
             if not history and entry.get("source_path"):
                 history = [{"source_path": entry["source_path"],
                             "population_filters": filters,
                             "catalogue_snapshot_id": entry.get("catalogue_snapshot_id")}]
                 warnings = [*warnings, "older dataset metadata lists only the latest source export"]
             continue
+        rows_hash.update(canonical_source_line(entry))
         work.add_baseline(entry)
         if isinstance(entry.get("id"), str):
             work.remember_id(entry["id"])
         count += 1
+    check_deck_rows(baseline, count, rows_hash.hexdigest())
     if previous and previous.get("unpublished_history") and previous["baseline_digest"] == digest:
         if _population_policy(previous["selection"]) != _population_policy(selection.settings):
             raise ValueError("previous collection uses a different population selection")
@@ -986,37 +1000,20 @@ def _start_run(work, path, args, selection, previous):
 
 
 def _stage_projection(work, snapshot, deduplicate):
-    # The temporary tables are disk-backed. Keep only a projection chunk in Python.
-    db = work.db
-    db.execute("PRAGMA temp_store = FILE")
-    db.execute("CREATE TEMP TABLE training (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
-    db.execute("CREATE TEMP TABLE compositions (key TEXT PRIMARY KEY)")
+    stage = TrainingStage(work.db, deduplicate)
+    digest = hashlib.sha256()
     excluded, coverage = Counter(), Counter()
-    projected = saved = 0
-
-    def stage(rows):
-        nonlocal saved
-        for row in rows:
-            if deduplicate:
-                try:
-                    cards = set(row["cards"])
-                    key = json.dumps([sorted(cards, key=repr), row["tower_troop"]], sort_keys=True)
-                except (KeyError, TypeError):
-                    continue
-                inserted = db.execute("INSERT OR IGNORE INTO compositions VALUES (?)", (key,))
-                if not inserted.rowcount:
-                    continue
-            db.execute("INSERT INTO training (payload) VALUES (?)", (json.dumps(row),))
-            saved += 1
-
-    stage(work.baseline())
+    projected = 0
+    stage.add(work.baseline())
     for batch in work.observation_batches():
+        for observation in batch:
+            digest.update(canonical_source_line(observation))
         rows, omitted, counts = project_observations(batch, snapshot)
         projected += len(rows)
         excluded.update(omitted)
         coverage.update(counts)
-        stage(rows)
-    return saved, projected, dict(excluded), dict(coverage)
+        stage.add(rows)
+    return stage, digest.hexdigest(), projected, dict(excluded), dict(coverage)
 
 
 def _history_entry(config, stats):
@@ -1055,21 +1052,21 @@ def _publish(work, path, config, stats, snapshot):
                 return
         stats["source_path"] = str(source)
 
-    saved, projected, excluded, coverage = _stage_projection(work, snapshot, config["dedupe"])
+    stage, digest, projected, excluded, coverage = _stage_projection(work, snapshot, config["dedupe"])
+    saved = stage.count
     stats.update(projected=projected, projection_exclusions=excluded, catalogue_coverage=coverage,
                  collapsed=config["existing"] + projected - saved)
     status = stats["status"]
     if status == "target_reached" or (projected and status in {"exhausted", "timeout"}):
         stats["saved"] = saved
         meta = {
-            **run_meta, **projection_metadata(work.observations(), snapshot, deduplicated=config["dedupe"]),
-            "deck_count": saved, "crawl_stats": stats, "source_path": stats.get("source_path"),
+            **run_meta, **projection_metadata(digest, snapshot, deduplicated=config["dedupe"]),
+            **stage.metadata(), "crawl_stats": stats, "source_path": stats.get("source_path"),
             "collection_history": [*config["history"], _history_entry(config, stats)],
             "extension_warnings": config["warnings"],
         }
-        decks = (json.loads(row) for row, in work.db.execute("SELECT payload FROM training ORDER BY seq"))
         try:
-            save_dataset(decks, path, meta=meta, replace=_check_destination(path, config))
+            save_dataset(stage.rows(), path, meta=meta, replace=_check_destination(path, config))
         except OSError:
             stats.update(status="output_error", error="could not publish dataset", saved=0)
 

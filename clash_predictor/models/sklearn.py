@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 import time
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from clash_predictor.vocab import PINNED_VOCAB, resolve_model_vocabulary
-from clash_predictor.data.encoding import encode_sparse
+from clash_predictor.data.encoding import encode_sparse, training_inputs
 
 
 # ---------------------------------------------------------------------------
@@ -63,25 +64,40 @@ class SklearnModel:
 
 def train_sklearn(train_decks, *, hidden=(512, 128), evo_mode="default", alpha=1e-4,
                   lr=1e-3, batch=512, max_iter=120, patience=10, seed=42, dataset=None,
-                  vocabulary=PINNED_VOCAB):
+                  vocabulary=PINNED_VOCAB, validation_decks=None, val_frac=0.1):
     from sklearn.neural_network import MLPClassifier
 
-    X, y = encode_sparse(train_decks, evo_mode, vocabulary)
-    if X.shape[0] == 0:
-        raise ValueError("no usable samples (need 8-card decks with tower troops)")
+    if batch < 1 or max_iter < 1:
+        raise ValueError("batch and max_iter must be positive")
+    train, val, counts = training_inputs(train_decks, validation_decks, evo_mode, vocabulary,
+                                         val_frac, seed)
+    classes = np.unique(train.rows[:, :8])
     clf = MLPClassifier(
         hidden_layer_sizes=tuple(hidden), activation="relu", solver="adam",
-        alpha=alpha, batch_size=batch, learning_rate_init=lr, max_iter=max_iter,
-        early_stopping=True, n_iter_no_change=patience, random_state=seed, verbose=False,
+        alpha=alpha, batch_size=batch, learning_rate_init=lr,
+        early_stopping=False, shuffle=False, random_state=seed, verbose=False,
     )
+    # sklearn's internal early stopping would split sibling examples across folds.
     t0 = time.time()
-    clf.fit(X, y)
+    rng = np.random.default_rng(seed)
+    best, high, stale = None, -1, 0
+    reason = "max_iter"
+    for epoch in range(1, max_iter + 1):
+        for x, y in train.sparse_batches(batch, rng):
+            clf.batch_size = len(y)
+            clf.partial_fit(x, y, classes=classes)
+        correct = sum(int((clf.predict(x) == y).sum()) for x, y in val.sparse_batches(8192))
+        if correct > high:
+            best, high, stale = deepcopy(clf), correct, 0
+        else:
+            stale += 1
+            if stale >= patience:
+                reason = "early_stopping"
+                break
     meta = {
         "kind": "sklearn", **vocabulary.metadata(), "dataset": dataset,
         "hidden": list(hidden), "evo_mode": evo_mode, "alpha": alpha, "lr": lr,
-        "batch": batch, "seed": seed, "n_iter": int(clf.n_iter_),
-        "n_train_decks": len(train_decks), "n_train_scored_decks": len(y) // 8,
-        "train_time_s": round(time.time() - t0, 1),
-        "stop_reason": "converged" if clf.n_iter_ < max_iter else "max_iter",
+        "batch": batch, "seed": seed, "n_iter": epoch, **counts,
+        "train_time_s": round(time.time() - t0, 1), "stop_reason": reason,
     }
-    return SklearnModel(clf, meta)
+    return SklearnModel(best, meta)

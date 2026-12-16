@@ -1,5 +1,5 @@
 from clash_predictor.vocab import PINNED_VOCAB, vocab_size
-from clash_predictor.data.encoding import encode_sequences
+from clash_predictor.data.encoding import training_inputs
 from .base import _TorchBase, _fit_torch
 
 
@@ -59,21 +59,23 @@ class TransformerModel(_TorchBase):
 def train_transformer(train_decks, *, d_model=128, nhead=4, num_layers=3, dim_ff=None,
                       dropout=0.1, evo_mode="default", lr=3e-4, batch=1024,
                       max_epochs=50, patience=6, val_frac=0.1, seed=42,
-                      dataset=None, log=print, vocabulary=PINNED_VOCAB):
-    samples = encode_sequences(train_decks, evo_mode, vocabulary)
-    if not samples:
-        raise ValueError("no usable samples")
+                      dataset=None, log=print, vocabulary=PINNED_VOCAB, validation_decks=None):
+    import torch
+
+    train, val, counts = training_inputs(train_decks, validation_decks, evo_mode, vocabulary,
+                                         val_frac, seed)
+    torch.manual_seed(seed)
     if d_model % nhead:
         raise ValueError(f"d_model {d_model} not divisible by nhead {nhead}")
     dim_ff = dim_ff or 4 * d_model
     net = _build_transformer(d_model, nhead, num_layers, dim_ff, dropout, size=vocabulary.size)
-    net, fit = _fit_torch(net, samples, lr=lr, size=vocabulary.size, batch=batch, max_epochs=max_epochs,
-                          patience=patience, val_frac=val_frac, seed=seed, log=log)
+    net, fit = _fit_torch(net, train, val, lr=lr, batch=batch, max_epochs=max_epochs,
+                          patience=patience, seed=seed, log=log)
     meta = {
         "kind": "transformer", **vocabulary.metadata(), "dataset": dataset,
         "d_model": d_model, "nhead": nhead, "num_layers": num_layers,
         "dim_ff": dim_ff, "dropout": dropout, "evo_mode": evo_mode,
         "lr": lr, "batch": batch, "seed": seed,
-        "n_train_decks": len(train_decks), "n_train_scored_decks": len(samples) // 8, **fit,
+        **counts, **fit,
     }
     return TransformerModel(net, meta)

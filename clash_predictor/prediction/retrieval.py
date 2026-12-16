@@ -1,7 +1,8 @@
 """Frequency-weighted exact retrieval and optional model fallback."""
+import hashlib
+import sqlite3
 from collections import Counter
-from contextlib import closing
-from itertools import chain
+from contextlib import closing, nullcontext
 
 from clash_predictor.vocab import PINNED_VOCAB, resolve_model_vocabulary, strip_evo
 
@@ -51,19 +52,42 @@ def predict(cards, tower, decks=(), model=None, top=8, *, vocabulary=PINNED_VOCA
     return source, sorted(ranked, key=lambda pair: (-pair[1], pair[0]))[:top]
 
 
-def cmd_predict(args):
-    from clash_predictor.data.dataset import is_valid_deck, iter_entries
+def _matching_decks(rows, meta, vocabulary, seen):
+    """Count each matching observation ID once, without an unbounded Python set."""
+    from clash_predictor.data.dataset import check_deck_rows, is_valid_deck
+    from clash_predictor.data.observations import canonical_source_line
 
-    with closing(iter_entries(args.dataset) if args.dataset else (row for row in ())) as entries:
-        first = next(entries, {})
+    digest = hashlib.sha256()
+    count = 0
+    with closing(sqlite3.connect("")) as db:
+        db.execute("CREATE TABLE matches (id TEXT PRIMARY KEY, build BLOB)")
+        for row in rows:
+            count += 1
+            if "deck_rows_sha256" in meta:
+                digest.update(canonical_source_line(row))
+            if not is_valid_deck(row, vocabulary) or not seen.issubset(row["cards"]):
+                continue
+            identity = row.get("id")
+            if isinstance(identity, str) and identity.strip():
+                build = canonical_source_line([sorted(row["cards"]), row["tower_troop"]])
+                if not db.execute("INSERT OR IGNORE INTO matches VALUES (?, ?)", (identity, build)).rowcount:
+                    if db.execute("SELECT build FROM matches WHERE id=?", (identity,)).fetchone()[0] != build:
+                        raise ValueError("conflicting compositions for the same matching observation ID")
+                    continue
+            yield row
+    check_deck_rows(meta, count, digest.hexdigest())
+
+
+def cmd_predict(args):
+    from clash_predictor.data.dataset import check_deck_header, open_dataset
+
+    reader = open_dataset(args.dataset) if args.dataset else nullcontext(({}, ()))
+    with reader as (meta, rows):
+        check_deck_header(meta)
         vocabulary = PINNED_VOCAB
-        if first.get("_meta"):
-            if "mapping" in first or first.get("vocab_hash"):
-                vocabulary = resolve_model_vocabulary(first)
-            rows = entries
-        else:
-            rows = chain((first,), entries)
-        decks = (row for row in rows if is_valid_deck(row, vocabulary))
+        if "mapping" in meta or meta.get("vocab_hash"):
+            vocabulary = resolve_model_vocabulary(meta)
+        decks = _matching_decks(rows, meta, vocabulary, set(args.seen)) if args.dataset else ()
         source, results = predict(args.seen, args.tower, decks, args.model, args.top,
                                   vocabulary=vocabulary, snapshot=args.vocab)
     print(source)

@@ -14,6 +14,7 @@
 import argparse
 import itertools
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -44,15 +45,19 @@ def base_params(a):
         "layers": int(str(a.layers).split(",")[0]),
         "dropout": float(str(a.dropout).split(",")[0]),
         "max_iter": a.max_iter, "patience": a.patience,
-        "test_frac": a.test_frac, "seed": int(str(a.seed).split(",")[0]),
+        "test_frac": a.test_frac, "val_frac": a.val_frac, "split": a.split,
+        "battle_type": a.battle_type, "val_from": a.val_from, "test_from": a.test_from,
+        "split_seed": a.split_seed, "weighting": a.weighting, "evaluate": a.evaluate,
+        "seed": int(str(a.seed).split(",")[0]),
         "sample": a.sample, "dedupe": a.dedupe, "robustness": a.robustness,
         "save": a.save, "tag": a.tag,
     }
 
 
 def _load(dataset, vocabulary_option):
-    from clash_predictor.data.dataset import load_dataset
-    decks, meta = load_dataset(dataset, with_meta=True)
+    from clash_predictor.data.splitting import Corpus
+    decks = Corpus.read(dataset)
+    meta = decks.meta
     if vocabulary_option == "dataset":
         if not meta or "mapping" not in meta:
             raise ValueError("dataset has no embedded vocabulary; supply --vocab PATH or pinned")
@@ -61,7 +66,7 @@ def _load(dataset, vocabulary_option):
         vocabulary = PINNED_VOCAB
     else:
         vocabulary = Vocabulary.read(vocabulary_option)
-    print(f"Loaded {len(decks):,} decks from {dataset}")
+    print(f"Loaded {len(decks.data):,} decks from {dataset}")
     return decks, vocabulary
 
 
@@ -106,11 +111,13 @@ def cmd_sweep(a):
     if recs:
         print("\nRanked by top1:")
         _table(sorted(recs, key=lambda r: _metric_sort_key(r, "top1")))
+    if len(recs) != len(combos):
+        return 1
 
 
 def cmd_list(a):
     rows = read_results()
-    for f in ("dataset", "backend", "tag"):
+    for f in ("dataset", "backend", "tag", "evaluated"):
         v = getattr(a, f)
         if v:
             rows = [r for r in rows if r.get(f) == v]
@@ -133,23 +140,83 @@ def cmd_show(a):
 
 def cmd_eval(a):
     from clash_predictor.data.dataset import load_dataset, deck_split
+    from clash_predictor.data.splitting import Corpus, VERSION
     from clash_predictor.experiments.evaluation import full_report
     from clash_predictor.models import load_model
     model = load_model(a.model, snapshot=a.vocab)
     evo = a.evo if a.evo != "auto" else model.meta.get("evo_mode", "default")
-    decks = load_dataset(a.dataset)
-    _, test = deck_split(decks, a.test_frac, a.seed)
+    saved = model.meta.get("partition")
+    if a.reference and not a.external:
+        raise ValueError("--reference requires --external")
+    if a.external:
+        if a.seed is not None or a.test_frac is not None or a.partition:
+            raise ValueError("--external scores all rows and cannot take split overrides")
+        from clash_predictor.data.splitting import DeckView
+        import numpy as np
+        corpus = Corpus.read(a.dataset)
+        label = "external, overlap unverified"
+        if saved or a.reference:
+            reference = Corpus.read(a.reference or model.meta["dataset"])
+            if saved and reference.sha256 != saved["rows_sha256"]:
+                raise ValueError("use --reference to locate the original training dataset")
+            if corpus.counts["missing_id"] or reference.counts["missing_id"]:
+                raise ValueError("cannot verify external overlap without observation IDs")
+            overlap = corpus.overlap(reference)
+            if overlap["shared_ids"]:
+                raise ValueError(f'external file shares {overlap["shared_ids"]} observation IDs with reference')
+            print(f"  shared players: {overlap['shared_players']}")
+            label = "external, disjoint IDs" if saved else "external, disjoint from supplied reference"
+        test = DeckView(corpus, np.arange(len(corpus.data)))
+        print(f"  external counts: {dict(corpus.counts)}, rows_sha256={corpus.sha256}")
+    elif saved:
+        if a.seed is not None or a.test_frac is not None:
+            raise ValueError("split overrides are only for legacy checkpoints")
+        corpus = Corpus.read(a.dataset)
+        if saved["version"] != VERSION or corpus.sha256 != saved["rows_sha256"]:
+            raise ValueError("dataset or split version differs from checkpoint")
+        parts, actual = corpus.partition(**saved["settings"])
+        if (saved["source"] != actual["source"] or
+                any(saved[key]["ordinal_sha256"] != actual[key]["ordinal_sha256"]
+                    for key in ("train", "validation", "test"))):
+            raise ValueError("partition or source metadata differs from checkpoint")
+        label = a.partition or "test"
+        test = parts[label]
+    else:
+        if a.partition:
+            raise ValueError("legacy checkpoint has no recorded partitions")
+        decks = load_dataset(a.dataset, strict=True)
+        _, test = deck_split(decks, 0.2 if a.test_frac is None else a.test_frac,
+                             42 if a.seed is None else a.seed)
+        label = "legacy random subset, overlap unverified"
     rep = full_report(model, test, evo, robustness=True)
-    print(f"{a.model}  on {a.dataset}  ({len(test):,} held-out decks, evo={evo})")
+    print(f"{a.model}  on {a.dataset}  ({len(test):,} decks, {label}, evo={evo})")
     print(f"  model vocabulary {model.vocabulary.hash}")
     for k, v in rep.items():
         value = f"{v:.4f}" if isinstance(v, float) else v
         print(f"  {k:12} {'n/a' if v is None else value}")
 
 
+def cmd_split(a):
+    from clash_predictor.data.splitting import Corpus, export_training
+
+    corpus = Corpus.read(a.dataset)
+    parts, report = corpus.partition(strategy=a.split, split_seed=a.split_seed,
+                                     val_frac=a.val_frac, test_frac=a.test_frac,
+                                     battle_type=a.battle_type, val_from=a.val_from, test_from=a.test_from,
+                                     sample=a.sample, evo_mode=a.evo,
+                                     weighting="unique" if a.dedupe else a.weighting)
+    if a.compare:
+        report["overlap"] = corpus.overlap(Corpus.read(a.compare))
+    if a.train_out:
+        export_training(a.dataset, parts["train"], report, a.train_out)
+    print(json.dumps(report, indent=2))
+
+
 def cmd_datasets(a):
-    for p in sorted(Path(DATASET_DIR).glob("*.json.gz")):
-        print(f"  {p.name:40} {p.stat().st_size / 1e6:8.1f} MB")
+    for p in sorted(Path(DATASET_DIR).rglob("*.json.gz")):
+        if "observations" in p.parts:
+            continue
+        print(f"  {str(p.relative_to(DATASET_DIR)):40} {p.stat().st_size / 1e6:8.1f} MB")
 
 
 def cmd_models(a):
@@ -167,7 +234,7 @@ def cmd_models(a):
 
 def _metric_sort_key(record, metric):
     value = record["metrics"].get(metric)
-    return float("inf") if value is None else -value
+    return float("inf") if value is None else value if metric == "ece" else -value
 
 
 def _metric_text(metrics, name):
@@ -176,8 +243,8 @@ def _metric_text(metrics, name):
 
 
 def _table(records):
-    hdr = ["id", "backend", "dataset", "hidden", "evo", "top1", "top3", "top5", "ece", "when"]
-    w = [9, 8, 24, 14, 8, 7, 7, 7, 6, 16]
+    hdr = ["id", "backend", "dataset", "hidden", "evo", "scored", "top1", "top3", "top5", "ece", "when"]
+    w = [9, 8, 24, 14, 8, 10, 7, 7, 7, 6, 16]
     fmt = "  ".join(f"{{:<{x}}}" for x in w)
     print(fmt.format(*hdr))
     print("-" * (sum(w) + 2 * len(w)))
@@ -189,10 +256,28 @@ def _table(records):
             arch = str(pr.get("hidden", ""))
         print(fmt.format(
             r["id"], r["backend"], r["dataset"][:24],
-            arch[:14], str(pr.get("evo_mode", ""))[:8],
+            arch[:14], str(pr.get("evo_mode", ""))[:8], r.get("evaluated", "legacy"),
             _metric_text(m, "top1"), _metric_text(m, "top3"),
             _metric_text(m, "top5"), _metric_text(m, "ece"), r.get("ts", "")[:16],
         ))
+
+
+def _add_partition(sp):
+    from clash_predictor.data.splitting import SPLITS, WEIGHTINGS
+
+    sp.add_argument("--split", choices=SPLITS, default="auto",
+                    help="auto uses battle time when available, random for entirely undated data")
+    sp.add_argument("--battle-type", help="require the exact row type, e.g. pathOfLegend or PvP")
+    sp.add_argument("--val-from", help="inclusive UTC validation start, paired with --test-from")
+    sp.add_argument("--test-from", help="inclusive UTC test start, paired with --val-from")
+    sp.add_argument("--split-seed", type=int, default=42, help="independent of model initialization")
+    sp.add_argument("--test-frac", type=float, default=0.2)
+    sp.add_argument("--val-frac", type=float, default=0.1)
+    sp.add_argument("--sample", type=int, help="cap training rows after weighting")
+    group = sp.add_mutually_exclusive_group()
+    group.add_argument("--weighting", choices=WEIGHTINGS, default="frequency",
+                       help="training only, one row per observation, build, owner/build or owner")
+    group.add_argument("--dedupe", action="store_true", help="alias for --weighting unique")
 
 
 def _add_common(sp):
@@ -210,10 +295,8 @@ def _add_common(sp):
     sp.add_argument("--dropout", default="0.2")
     sp.add_argument("--max-iter", dest="max_iter", type=int, default=60)
     sp.add_argument("--patience", type=int, default=6)
-    sp.add_argument("--test-frac", dest="test_frac", type=float, default=0.2)
+    _add_partition(sp)
     sp.add_argument("--seed", default="42")
-    sp.add_argument("--sample", type=int, default=None)
-    sp.add_argument("--dedupe", action="store_true")
     sp.add_argument("--robustness", action="store_true")
     sp.add_argument("--save", default=None, help="persist model under models/<name>")
     sp.add_argument("--tag", default=None)
@@ -234,10 +317,20 @@ def main():
     sp.set_defaults(func=cmd_predict)
 
     sp = sub.add_parser("run"); _add_common(sp); sp.set_defaults(func=cmd_run)
-    sp = sub.add_parser("sweep"); _add_common(sp); sp.set_defaults(func=cmd_sweep)
+    sp.add_argument("--evaluate", choices=("validation", "test"), default="test")
+    sp = sub.add_parser("sweep"); _add_common(sp); sp.set_defaults(func=cmd_sweep, evaluate="validation")
+
+    sp = sub.add_parser("split", help="Audit research partitions without fitting a model")
+    sp.add_argument("--dataset", required=True)
+    sp.add_argument("--evo", choices=("default", "ignore", "both"), default="default")
+    sp.add_argument("--compare", help="check for shared observation IDs and players with another gzip")
+    sp.add_argument("--train-out", help="write the training rows for retrieval to a new gzip")
+    _add_partition(sp)
+    sp.set_defaults(func=cmd_split)
 
     sp = sub.add_parser("list")
     sp.add_argument("--dataset"); sp.add_argument("--backend"); sp.add_argument("--tag")
+    sp.add_argument("--evaluated", choices=("validation", "test"))
     sp.add_argument("--sort", default="top1", choices=["top1", "top3", "top5", "ece"])
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--stale-ok", dest="stale_ok", action="store_true",
@@ -251,8 +344,11 @@ def main():
     sp.add_argument("--vocab", help="Matching vocabulary snapshot for a legacy checkpoint")
     sp.add_argument("--dataset", required=True)
     sp.add_argument("--evo", default="auto", choices=("auto", "default", "ignore", "both"))
-    sp.add_argument("--test-frac", dest="test_frac", type=float, default=0.2)
-    sp.add_argument("--seed", type=int, default=42)
+    sp.add_argument("--test-frac", type=float, help="legacy checkpoints only")
+    sp.add_argument("--seed", type=int, help="legacy checkpoints only")
+    sp.add_argument("--partition", choices=("validation", "test"))
+    sp.add_argument("--reference", help="original corpus to check for overlapping IDs with --external")
+    sp.add_argument("--external", action="store_true", help="score a separate file in full")
     sp.set_defaults(func=cmd_eval)
 
     from clash_predictor.data import collection, inspection, preparation
@@ -277,7 +373,7 @@ def main():
     args = ap.parse_args()
     try:
         return args.func(args)
-    except (OSError, ValueError) as error:
+    except (OSError, EOFError, ValueError, sqlite3.Error) as error:
         print(f"{args.cmd} failed: {error}", file=sys.stderr)
         return 1
 

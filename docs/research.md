@@ -1,5 +1,11 @@
 # Lab Notebook — Clash Predictor
 
+> **Historical notebook.** The [December dataset audit](dataset_engineering.md)
+> found shared observation IDs across archives, mixed modes in `topladder`
+> files and identical row content in the paired January exports. The older
+> runner also split masked siblings during early stopping. Re-establish
+> baselines on versioned partitions before comparing with the results below.
+
 ## Current Best
 
 **Single-label CE (k=1):**

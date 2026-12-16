@@ -1,5 +1,5 @@
 from clash_predictor.vocab import PINNED_VOCAB, vocab_size
-from clash_predictor.data.encoding import encode_sequences
+from clash_predictor.data.encoding import training_inputs
 from .base import _TorchBase, _fit_torch
 
 
@@ -37,17 +37,19 @@ class TorchModel(_TorchBase):
 
 def train_torch(train_decks, *, embed_dim=64, hidden=(256, 128), dropout=0.2,
                 evo_mode="default", lr=1e-3, batch=1024, max_epochs=50, patience=5,
-                val_frac=0.1, seed=42, dataset=None, log=print, vocabulary=PINNED_VOCAB):
-    samples = encode_sequences(train_decks, evo_mode, vocabulary)
-    if not samples:
-        raise ValueError("no usable samples")
+                val_frac=0.1, seed=42, dataset=None, log=print, vocabulary=PINNED_VOCAB, validation_decks=None):
+    import torch
+
+    train, val, counts = training_inputs(train_decks, validation_decks, evo_mode, vocabulary,
+                                         val_frac, seed)
+    torch.manual_seed(seed)
     net = _build_net(embed_dim, tuple(hidden), dropout, size=vocabulary.size)
-    net, fit = _fit_torch(net, samples, lr=lr, size=vocabulary.size, batch=batch, max_epochs=max_epochs,
-                          patience=patience, val_frac=val_frac, seed=seed, log=log)
+    net, fit = _fit_torch(net, train, val, lr=lr, batch=batch, max_epochs=max_epochs,
+                          patience=patience, seed=seed, log=log)
     meta = {
         "kind": "torch", **vocabulary.metadata(), "dataset": dataset,
         "embed_dim": embed_dim, "hidden": list(hidden), "dropout": dropout,
         "evo_mode": evo_mode, "lr": lr, "batch": batch, "seed": seed,
-        "n_train_decks": len(train_decks), "n_train_scored_decks": len(samples) // 8, **fit,
+        **counts, **fit,
     }
     return TorchModel(net, meta)

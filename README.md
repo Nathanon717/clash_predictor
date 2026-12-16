@@ -22,11 +22,12 @@ python exp.py predict --seen Knight Zap --tower "Tower Princess"
 
 With a dataset, prediction streams decks containing every revealed card. Each
 score is the fraction of matching decks containing that candidate. Repeated
-observations count toward frequency. Tower troop only affects model inference.
-For evaluation, keep held-out decks out of the retrieval pool.
+battles count toward frequency. The CLI counts replayed matching IDs once.
+Tower troop only affects model inference. For evaluation build the retrieval
+pool with `exp.py split --train-out` using the run's partition settings.
 
 Without a match or a dataset, the default local router uses the original
-multi-label model for 1?6 revealed cards and the single-label model for 7.
+multi-label model for 1 to 6 revealed cards and the single-label model for 7.
 It requires the two historical checkpoints and their original 164-token
 vocabulary. For newer cards or a fresh checkout, pass `--model PATH` to use
 a trusted checkpoint. Retrieval uses the dataset's vocabulary when it has a
@@ -35,12 +36,15 @@ unsupported card or tower names. Scores exclude revealed cards and their variant
 
 ## Local research files
 
-- `data/datasets/` holds current datasets. The nine March 2026 datasets live in
-  `data/datasets/historical/`. Pass a path such as `historical/1million.json.gz`
+- `data/datasets/` holds current datasets. The nine January and March 2026
+  datasets live in `data/datasets/historical/`. Pass a path such as `historical/1million.json.gz`
   to use one. Four exports without the required
   record format or tower information live in `data/raw/` with collection metadata.
 - `models/historical/{cli,web}/` holds the original checkpoints and sidecars.
   Only the two router checkpoints have been validated for current inference.
+- [Dataset engineering audit and workflow](docs/dataset_engineering.md) covers
+  measured archive overlap, sample bias, label coverage and reproducible splits.
+  [Research ideas](docs/dataset_engineering_ideas.md) are separate.
 - [Research notebook](docs/research.md) records the original experiments.
   Historical scores used different splits and vocabularies. Keep them separate
   from new runs in `experiments/results.jsonl`.
@@ -48,7 +52,10 @@ unsupported card or tower names. Scores exclude revealed cards and their variant
   evaluation notes and offline W&B runs. Data, models, logs and credentials
   stay local and are excluded from Git.
 
-## Results
+## Historical results
+
+These scores predate separate deck-level validation and versioned holdouts.
+Use a fresh baseline for new comparisons.
 
 Three backends on a 73k-deck ranked dataset (deck-level train/test split,
 117,488 leave-one-out samples):
@@ -59,10 +66,9 @@ Three backends on a 73k-deck ranked dataset (deck-level train/test split,
 | `torch`       | 0.256     | 0.441     | 0.534     | **0.011** |
 | `sklearn`     | 0.240     | 0.420     | 0.515     | 0.078     |
 
-Random guessing over the ~120-token vocabulary would be under 1%, so the top-5
-number means the true 8th card is in a five-card shortlist about half the time.
-No single metric is fixed as "the" target yet — every run reports the full set,
-including `robust@k` (top-5 accuracy from only `k` revealed cards).
+Here the true eighth card was in the five-card shortlist about half the time.
+Pass `--robustness` to include `robust@k` (top-5 accuracy from only `k` revealed
+cards).
 
 ## Setup
 
@@ -273,7 +279,9 @@ The raw scan checks recorded filters against saved observations and checks
 catalogue IDs against the cached snapshot when available. `coverage` reports
 projection or row-validation exclusions and, with `--model`, the count of
 rows usable by that checkpoint's vocabulary. On raw files the checkpoint
-coverage uses the normal legacy variant projection. Crawl rejection reasons
+coverage uses the saved projection policy when available and legacy otherwise.
+The observed frequency report includes singleton counts and the number of rows
+covered by the 100 most common builds and owners. Crawl rejection reasons
 come from the recorded crawl stats because rejected battles were omitted
 from the source export.
 
@@ -312,6 +320,9 @@ The default `--variants legacy` matches collection by mapping positive
 evolution levels to `Evo` tokens and counting unfamiliar variant metadata.
 `--variants strict` also excludes rows with unfamiliar variants, and
 `--variants base` applies that validation while emitting base card names.
+For new research, `--vocab catalogue --names catalogue --variants levels`
+builds a mapping from the selected snapshot and preserves numeric variant
+levels. Use `--vocab dataset` when training on this output.
 Each saved row needs eight distinct base cards and exactly one usable tower
 troop. Repeated compositions count by default, including repeats by the same
 player. `--dedupe` keeps the first row for each unordered card-token set and
@@ -326,16 +337,32 @@ policy, a digest of all input source rows, and counts for selection, conversion,
 exclusions and deduplication. On collection with `--extend`, the source path and digest refer to
 the new observations for that run, and the deck count covers the combined gzip.
 
-Run experiments — this is the main interface:
+### Research splits and experiments
+
+`split`, `run` and `sweep` partition whole observations before encoding.
+The default uses battle time when available, with 10% validation and 20%
+test. Use fixed UTC cutoffs for comparable time windows. Fully undated files
+fall back to random. `--split player` holds out owners and `--split deck` holds
+out base sets. `--split-seed` controls partitioning independently of `--seed`.
+
+**Changed behavior.** Experiment `--sample` and `--dedupe` now affect training
+only. `--weighting` accepts `frequency`, `unique`, `player-deck` or `player`.
+Sweeps rank validation. Single runs still score test unless you specify
+`--evaluate validation`. New checkpoints replay the original partition in
+`eval`. Use `--external` for a separate, ID-disjoint file. See the
+[workflow](docs/dataset_engineering.md) for definitions and safeguards.
 
 ```bash
+python exp.py split --dataset ranked_100k.json.gz --train-out ranked_index.json.gz
+python exp.py split --dataset historical/200k_evo.json.gz --battle-type pathOfLegend --split player
 python exp.py run   --dataset ranked_100k.json.gz --backend torch --embed 128 --hidden 512,256 --save m1.pt
 python exp.py run   --dataset ranked_100k.json.gz --backend transformer --embed 128 --heads 4 --layers 3 --save t1.pt
 python exp.py sweep --dataset ranked_100k.json.gz --evo default,ignore,both --hidden "512,128|1024,256"
 python exp.py list  --sort top1
 python exp.py show  <run_id>
 python exp.py eval  --model models/m1.pt --dataset ranked_100k.json.gz
-python exp.py datasets | models
+python exp.py datasets
+python exp.py models
 ```
 
 Training defaults to the pinned vocabulary. Pass `--vocab dataset` to `run` or
@@ -383,4 +410,5 @@ Both `python collect.py` and `python exp.py collect` accept the same options.
 ## Conventions
 
 Card names are the exact API strings (`"P.E.K.K.A"`, `"Mini P.E.K.K.A"`,
-`"The Log"`); the evolution prefix is `"Evo "` with a trailing space.
+`"The Log"`); the evolution prefix is `"Evo "` with a trailing space. Numeric level projections
+use names such as `"Evo[2] Knight"` for higher API levels.

@@ -30,44 +30,58 @@ def read_results():
 
 
 def do_run(decks, p, quiet=False):
-    from clash_predictor.data.dataset import deck_split, dedupe, is_deck_record
+    from clash_predictor.data.splitting import Corpus
     from clash_predictor.experiments.evaluation import full_report
     from clash_predictor import models
 
     vocabulary = p.get("vocabulary", PINNED_VOCAB)
-    decks = [deck for deck in decks if is_deck_record(deck)]
-    if p.get("dedupe"):
-        decks = dedupe(decks)
-    if p.get("sample") and p["sample"] < len(decks):
-        import random
-        decks = random.Random(p["seed"]).sample(decks, p["sample"])
-
-    train, test = deck_split(decks, p["test_frac"], p["seed"])
+    corpus = decks if isinstance(decks, Corpus) else Corpus(decks)
+    parts, manifest = corpus.partition(
+        strategy=p.get("split", "auto"), split_seed=p.get("split_seed", 42),
+        test_frac=p["test_frac"], val_frac=p.get("val_frac", 0.1),
+        battle_type=p.get("battle_type"), val_from=p.get("val_from"), test_from=p.get("test_from"),
+        weighting="unique" if p.get("dedupe") else p.get("weighting", "frequency"),
+        sample=p.get("sample"), evo_mode=p["evo_mode"],
+    )
+    evaluate = p.get("evaluate", "test")
+    train, validation, held = parts["train"], parts["validation"], parts[evaluate]
+    if not quiet:
+        print(f"  {manifest['settings']['strategy']} split: train={len(train):,} "
+              f"validation={len(validation):,} test={len(parts['test']):,} scoring={evaluate}")
+        print(f"  input counts: {manifest['counts']}  selected={manifest['selected']:,}")
+        if corpus.meta.get("deduplicated") or corpus.meta.get("extension_warnings"):
+            print("  Warning: inspect source deduplication and extension history before interpreting frequencies.")
+        if corpus.meta.get("vocab_hash", vocabulary.hash) != vocabulary.hash:
+            print("  Warning: training vocabulary differs from dataset. Check coverage or use --vocab dataset.")
 
     t0 = time.time()
     if p["backend"] == "torch":
         model = models.train_torch(
-            train, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
+            train, validation_decks=validation, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
             evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
             dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
         )
     elif p["backend"] == "transformer":
         model = models.train_transformer(
-            train, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
+            train, validation_decks=validation, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
             dropout=p["dropout"], evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
             dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
         )
     else:
         model = models.train_sklearn(
-            train, hidden=p["hidden"], evo_mode=p["evo_mode"], alpha=p["alpha"],
+            train, validation_decks=validation, hidden=p["hidden"], evo_mode=p["evo_mode"], alpha=p["alpha"],
             lr=p["lr"], batch=p["batch"], max_iter=p["max_iter"],
             patience=p["patience"], seed=p["seed"], dataset=p["dataset"], vocabulary=vocabulary,
         )
     train_time = time.time() - t0
 
-    metrics = full_report(model, test, p["evo_mode"], robustness=p["robustness"])
+    if not quiet:
+        print(f"  usable train={model.meta['n_train_scored_decks']:,}/{len(train):,} "
+              f"validation={model.meta['n_validation_scored_decks']:,}/{len(validation):,}")
+    model.meta["partition"] = manifest
+    metrics = full_report(model, held, p["evo_mode"], robustness=p["robustness"])
 
     model_file = None
     if p.get("save"):
@@ -82,10 +96,12 @@ def do_run(decks, p, quiet=False):
         "dataset": p["dataset"],
         **model.vocabulary.metadata(),
         "evo_mode": model.meta["evo_mode"],
-        "n_decks": len(decks),
+        "n_decks": len(corpus.data), "partition": manifest, "evaluated": evaluate,
         "n_train": len(train),
         "n_train_scored": model.meta["n_train_scored_decks"],
-        "n_test": len(test),
+        "n_validation": len(validation),
+        "n_validation_scored": model.meta["n_validation_scored_decks"],
+        "n_test": len(parts["test"]),
         "params": {k: p[k] for k in ("hidden", "evo_mode", "lr", "batch", "alpha",
                                      "embed", "heads", "layers", "dropout", "max_iter",
                                      "patience", "seed", "sample", "dedupe")},
@@ -101,6 +117,6 @@ def do_run(decks, p, quiet=False):
         m = rec["metrics"]
         scores = " ".join(f"{key}={m[key]:.3f}" if m[key] is not None else f"{key}=n/a"
                           for key in ("top1", "top3", "top5", "ece"))
-        print(f"  [{rec['id']}] {scores}  ({m['n_scored_decks']}/{len(test)} held-out decks, "
+        print(f"  [{rec['id']}] {scores}  ({m['n_scored_decks']}/{len(held)} {evaluate} decks, "
               f"{train_time:.0f}s, {rec['stop_reason']})")
     return rec

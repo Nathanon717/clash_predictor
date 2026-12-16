@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 _CARDS = json.loads((Path(__file__).resolve().parents[1] / "cards.json").read_text(encoding="utf-8-sig"))
@@ -35,8 +36,19 @@ PINNED_MAPPING = {
 }
 
 
+def variant_token(name, level):
+    """Preserve the API's numeric evolutionLevel without guessing a game label."""
+    if not level:
+        return name
+    return f"Evo {name}" if level == 1 else f"Evo[{level}] {name}"
+
+
 def strip_evo(card):
-    return card[4:] if card.startswith("Evo ") else card
+    if card.startswith("Evo "):
+        return card[4:]
+    if card.startswith("Evo["):
+        return re.sub(r"^Evo\[[0-9]+\] ", "", card)
+    return card
 
 
 def _unique_names(data, key):

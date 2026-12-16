@@ -84,33 +84,14 @@ class _TorchBase:
 
 # --- shared training loop -------------------------------------------------- #
 
-def _encode_matrix(samples, size):
-    L = max(len(s) for s, _ in samples)
-    X = np.full((len(samples), L), size, dtype=np.int64)
-    y = np.empty(len(samples), dtype=np.int64)
-    for r, (s, t) in enumerate(samples):
-        X[r, : len(s)] = s
-        y[r] = t
-    return X, y
-
-
-def _fit_torch(net, samples, *, size, lr, batch, max_epochs, patience, val_frac, seed, log):
+def _fit_torch(net, train, val, *, lr, batch, max_epochs, patience, seed, log):
     import torch
     import torch.nn as nn
-    from torch.utils.data import DataLoader, TensorDataset
 
-    torch.manual_seed(seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    X, y = _encode_matrix(samples, size)
     rng = np.random.default_rng(seed)
-    perm = rng.permutation(len(samples))
-    n_val = int(len(samples) * val_frac)
-    val_idx, tr_idx = perm[:n_val], perm[n_val:]
-
-    Xt, yt = torch.from_numpy(X), torch.from_numpy(y)
-    tr_dl = DataLoader(TensorDataset(Xt[tr_idx], yt[tr_idx]), batch_size=batch, shuffle=True)
-    va_dl = DataLoader(TensorDataset(Xt[val_idx], yt[val_idx]), batch_size=8192)
+    if batch < 1 or max_epochs < 1:
+        raise ValueError("batch and max_epochs must be positive")
 
     net = net.to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=lr)
@@ -122,8 +103,8 @@ def _fit_torch(net, samples, *, size, lr, batch, max_epochs, patience, val_frac,
     epoch = 0
     for epoch in range(1, max_epochs + 1):
         net.train()
-        for xb, yb in tr_dl:
-            xb, yb = xb.to(dev), yb.to(dev)
+        for xb, yb in train.batches(batch, rng):
+            xb, yb = torch.from_numpy(xb).to(dev), torch.from_numpy(yb).to(dev)
             opt.zero_grad()
             loss = crit(net(xb), yb)
             loss.backward()
@@ -131,8 +112,8 @@ def _fit_torch(net, samples, *, size, lr, batch, max_epochs, patience, val_frac,
         net.eval()
         vl, correct, n = 0.0, 0, 0
         with torch.no_grad():
-            for xb, yb in va_dl:
-                xb, yb = xb.to(dev), yb.to(dev)
+            for xb, yb in val.batches(8192):
+                xb, yb = torch.from_numpy(xb).to(dev), torch.from_numpy(yb).to(dev)
                 out = net(xb)
                 vl += crit(out, yb).item() * len(yb)
                 correct += (out.argmax(1) == yb).sum().item()

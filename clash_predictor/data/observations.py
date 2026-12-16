@@ -4,7 +4,7 @@ import json
 from collections import Counter
 
 from clash_predictor.data.catalogue import valid_id
-from clash_predictor.vocab import PINNED_MAPPING, strip_evo
+from clash_predictor.vocab import PINNED_MAPPING, strip_evo, variant_token
 
 
 SOURCE_SCHEMA = "clash-royale-observation-v1"
@@ -107,7 +107,7 @@ def legacy_deck(identity, arena, mode, cards, support):
 
 
 def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, variant_policy="legacy",
-                         names="observed"):
+                         names="observed", unsupported=None, ignore_levels=False):
     """Return projected rows, one exclusion per omitted row, and item-level counts."""
     decks, excluded, coverage = [], Counter(), Counter()
     entries = snapshot["entries"] if snapshot else {}
@@ -120,7 +120,7 @@ def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, vari
             identity = observation["id"]
             arena = observation["arena"]["name"]
             mode = observation["game_mode"]["name"]
-            if (not isinstance(identity, str) or not identity
+            if (not isinstance(identity, str) or not identity.strip()
                     or any(name is not None and not isinstance(name, str) for name in (arena, mode))):
                 raise ValueError("invalid observation metadata")
         except (KeyError, TypeError, ValueError):
@@ -156,8 +156,8 @@ def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, vari
                     or (role == "towers" and evolved)
                     or (variant_policy != "legacy" and unfamiliar)
                 )
-                if role == "cards" and evolved and name and variant_policy != "base":
-                    name = f"Evo {name}"
+                if role == "cards" and evolved and name and variant_policy != "base" and not ignore_levels:
+                    name = variant_token(name, level if variant_policy == "levels" else 1)
                 tokens[role].append(name)
 
         if not towers:
@@ -172,6 +172,9 @@ def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, vari
             excluded["unresolved_entry"] += 1
         elif any(not set(group) <= legal[role] for role, group in tokens.items()):
             excluded["unsupported_tokens"] += 1
+            if unsupported is not None:
+                for role, group in tokens.items():
+                    unsupported.update(set(group) - legal[role])
         else:
             card_ids = [card["id"] for card in cards if card["id"] is not None]
             if (len(cards) != 8 or len({strip_evo(token) for token in tokens["cards"]}) != 8
@@ -179,5 +182,6 @@ def project_observations(observations, snapshot, mapping=PINNED_MAPPING, *, vari
                 excluded["invalid_deck"] += 1
             else:
                 decks.append({"id": identity, "arena": arena, "mode": mode,
+                              "type": observation.get("battle_type"),
                               "cards": tokens["cards"], "tower_troop": tokens["towers"][0]})
     return decks, dict(excluded), dict(coverage)
