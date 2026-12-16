@@ -255,7 +255,7 @@ def main():
     sp.add_argument("--seed", type=int, default=42)
     sp.set_defaults(func=cmd_eval)
 
-    from clash_predictor.data import collection, preparation
+    from clash_predictor.data import collection, inspection, preparation
     sp = sub.add_parser("collect")
     collection.add_arguments(sp)
     sp.set_defaults(func=collection.run)
@@ -266,6 +266,10 @@ def main():
     sp = sub.add_parser("prepare", help="Build a training dataset from saved observations")
     preparation.add_arguments(sp)
     sp.set_defaults(func=preparation.run)
+
+    sp = sub.add_parser("inspect", help="Audit saved observations or training decks offline")
+    inspection.add_arguments(sp)
+    sp.set_defaults(func=inspection.run)
 
     sub.add_parser("datasets").set_defaults(func=cmd_datasets)
     sub.add_parser("models").set_defaults(func=cmd_models)

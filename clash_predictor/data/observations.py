@@ -1,5 +1,6 @@
 """Source observations and their projection into training rows."""
 
+import json
 from collections import Counter
 
 from clash_predictor.data.catalogue import valid_id
@@ -7,6 +8,10 @@ from clash_predictor.vocab import PINNED_MAPPING, strip_evo
 
 
 SOURCE_SCHEMA = "clash-royale-observation-v1"
+
+
+def canonical_source_line(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True).encode("ascii") + b"\n"
 
 
 def _items(payload, reason):

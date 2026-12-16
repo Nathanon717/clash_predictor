@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 8
+Plan complete
 
 ## Global context
 
@@ -108,13 +108,8 @@ Peak Python allocations during the synthetic crawl and export were 3.38 MiB at 1
 Checkpoint mappings are embedded for all three backends. Legacy hashes resolve from verified snapshots, including a bundled copy of the pre-change pinned mapping. The two original CLI router checkpoints retain their separate format and vocabulary.
 All 102 tests passed. Fresh processes reproduced original token IDs, decoded labels and probabilities after a card insertion and rename. Tests covered same-size reorderings, unresolved hashes, unsupported inputs, evaluation coverage and alternate-vocabulary training.
 
-### 8. Researchers can audit and repeat a collection
+### 8. Researchers can audit and repeat a collection [done]
 
-**Outcome:** A single documented workflow goes from a cold start to inspected, reusable data. A researcher can tell which population was sampled, how fresh it is and how much is usable by a given model.
-
-**Steps:**
-1. Provide offline inspection for raw, prepared and legacy files. Reconcile recorded and observed counts, duplicate IDs, distinct players and builds, catalogue coverage, rejection reasons, mode, arena, trophy, league and battle-time distributions. Mark unavailable facts in legacy data. Flag inconsistent metadata without rewriting inputs.
-2. Document diagnostic, targeted and broad collection, manual seeding, interruption recovery, incremental refresh, inspection and offline preparation examples. Explain seed bias, the limits of historical data and how to construct comparable subsets without recollecting. Keep balancing and model experiments optional and outside collection.
-3. Exercise both entry points end to end using a deterministic offline replay. With credentials and API access, run a separate bounded 10k smoke test using automatic seeds and a small strict-arena test. Use fresh output names. Record actual yield, elapsed time, API errors, catalogue changes, exclusions and independent read-back counts. Distinguish any unavailable live checks from passed tests.
-
-**Verify:** From empty local state, replay through collection, interruption, resume, inspection, preparation and prediction. Independently check exact raw targets, unique player-battle IDs, filter compliance, provenance and reconciliation of prepared counts. Verify legacy inspection against deliberately inaccurate metadata. Run the full suite and check the documented commands against CLI help.
+`exp.py inspect` audits source and training gzips offline. The README covers collection through preparation, and the research notebook records live outcomes and historical data limits.
+All 105 tests passed, including the cold-start interruption replay through prediction for both entry points and legacy metadata discrepancies. Documented workflow commands were checked against CLI help.
+Independent live read-back confirmed 10,000 unique broad observations with 8,163 training rows and 100 unique Ultimate Clash Pit Ladder observations with 92 training rows. An initial strict Legendary Arena crawl exhausted at zero.

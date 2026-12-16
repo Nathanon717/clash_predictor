@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import json
 import runpy
 import subprocess
@@ -978,6 +980,134 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
                   "rejection_reasons", "population_filters", "population_coverage",
                   "catalogue_coverage", "projection_exclusions"):
         assert resumed[field] == expected[field]
+
+
+def test_cold_audit_workflow(cli, api, experiment, monkeypatch, tmp_path):
+    from clash_predictor.data.inspection import inspect_dataset
+    from clash_predictor.vocab import Vocabulary
+
+    fixed = "2026-12-15T12:00:00.000Z"
+    monkeypatch.setattr(catalogue, "utc_now", lambda: fixed)
+    monkeypatch.setattr(collection, "utc_now", lambda: fixed)
+    monkeypatch.setattr(population, "utc_now", lambda: fixed)
+    new_card = "Unmapped Audit Card"
+    items = [{"name": name, "id": index} for index, name in enumerate(CARDS + [new_card], 1)]
+    support = {"name": TOWER, "id": 100}
+    monkeypatch.setattr(catalogue.requests, "get", lambda *args, **kwargs: Response(payload={
+        "items": items, "supportItems": [support],
+    }))
+
+    def fight(tag, *, stamp=STAMP, arena="Selected", unknown=False):
+        row = battle(tag, stamp, arena)
+        row["gameMode"] = {"name": "Ladder"}
+        owner = row["opponent"][0]
+        owner.update(cards=items[:7] + [items[-1 if unknown else 7]],
+                     supportCards=[support], startingTrophies=6500)
+        return row
+
+    install, calls = api
+    bootstrap = seeds.DEFAULT_SEED_TAG
+    assert not seeds.POOL_PATH.exists()
+    install({
+        bootstrap: Response(payload=[]),
+        LADDER_BOARD: rankings("#ONE"),
+        "#ONE": Response(payload=[fight("#TWO"), fight("#OTHER", arena="Other")]),
+        "#TWO": Response(payload=[fight("#THREE"), fight("#FOUR", unknown=True)]),
+        "#THREE": Response(payload=[fight("#FIVE", stamp="20261215T010000.000Z")]),
+    })
+    consume = collection.CrawlProgress.consume
+
+    def interrupt(self, owner, outcome, battles, **kwargs):
+        result = consume(self, owner, outcome, battles, **kwargs)
+        if owner == "#TWO":
+            raise KeyboardInterrupt
+        return result
+
+    output = tmp_path / "collected.gz"
+    with monkeypatch.context() as cut:
+        cut.setattr(collection.CrawlProgress, "consume", interrupt)
+        code, stopped = cli(output, "--target", "4", "--mode", "ladder", "--arena", "Selected",
+                            "--trophies", "6500:6500", "--max-battle-age", "1",
+                            "--workers", "1", automatic=True)
+    assert code == 130 and stopped["status"] == "interrupted" and not output.exists()
+    assert [tag for tag, _, _ in calls] == [bootstrap, LADDER_BOARD, "#ONE", "#TWO"]
+    calls.clear()
+    monkeypatch.setattr(population, "utc_now", lambda: "2026-12-20T12:00:00Z")
+    code, resumed = cli(output, "--resume", automatic=True)
+    assert code == 0 and resumed["saved"] == 3 and resumed["accepted"] == 4
+    assert [tag for tag, _, _ in calls] == ["#TWO", "#THREE"]
+    assert resumed["selection_rejections"] == {"arena": 1}
+    assert resumed["projection_exclusions"] == {"unsupported_tokens": 1}
+
+    with gzip.open(resumed["source_path"], "rt", encoding="utf-8") as file:
+        source_meta, *source = map(json.loads, file)
+    assert len(source) == 4
+    assert {row["id"] for row in source} == {
+        f"#TWO_{STAMP}", f"#THREE_{STAMP}", f"#FOUR_{STAMP}", "#FIVE_20261215T010000.000Z",
+    }
+    assert {(row["arena"]["name"], row["battle_type"], row["player"]["startingTrophies"])
+            for row in source} == {("Selected", "PvP", 6500)}
+    assert source_meta["population_filters"]["resolved_battle_to"] == "2026-12-15T12:00:00Z"
+    encoded = "".join(json.dumps(row, sort_keys=True, ensure_ascii=True) + "\n" for row in source)
+    digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+    code, out = experiment("inspect", "--dataset", resumed["source_path"])
+    raw = json.loads(out.out)
+    assert code == 0 and raw["kind"] == "raw" and raw["issues"] == []
+    assert raw["observed"]["distinct_ids"] == raw["observed"]["distinct_players"] == 4
+    assert raw["observed"]["distinct_builds"] == 2 and raw["observed"]["duplicate_ids"] == 0
+    assert raw["observed"]["filter_violations"] == {}
+    assert raw["observed"]["source_rows_sha256"] == digest
+    assert raw["observed"]["population"]["battle_dates_utc"] == {"2026-12-15": 4}
+    assert raw["coverage"]["catalogue_coverage"] == {}
+
+    wider = Vocabulary({"cards": [*CARDS, new_card], "evolutions": [], "tower_troops": [TOWER]})
+    model_report = inspect_dataset(resumed["source_path"], model_vocab=wider)["coverage"]
+    assert model_report["usable"] == 3 and model_report["model_coverage"]["usable"] == 4
+
+    prepared = tmp_path / "prepared.gz"
+    code, out = experiment("prepare", "--source", resumed["source_path"], "--out", prepared,
+                           "--mode", "ladder", "--arena", "Selected", "--battle-to",
+                           "2026-12-15T00:00:00Z", "--dedupe")
+    assert code == 0, out.err
+    with gzip.open(prepared, "rt", encoding="utf-8") as file:
+        prepared_meta, *decks = map(json.loads, file)
+    assert len(decks) == 1 and decks[0]["id"] == f"#TWO_{STAMP}"
+    assert prepared_meta["source_rows_sha256"] == digest
+    assert prepared_meta["catalogue_snapshot_id"] == source_meta["catalogue_snapshot_id"]
+    assert prepared_meta["source_count"] == 4 and prepared_meta["selected"] == 3
+    assert prepared_meta["selection_rejections"] == {"battle_time": 1}
+    assert prepared_meta["projected"] == 2 and prepared_meta["collapsed"] == 1
+    code, out = experiment("inspect", "--dataset", prepared)
+    report = json.loads(out.out)
+    assert code == 0 and report["kind"] == "prepared" and report["issues"] == []
+    assert report["observed"]["rows"] == report["coverage"]["usable"] == 1
+    code, out = experiment("predict", "--dataset", prepared, "--seen", *CARDS[:7], "--tower", TOWER)
+    assert code in (None, 0) and out.out.splitlines()[0] == "retrieval" and CARDS[-1] in out.out
+
+
+def test_inspect_legacy_reports_bad_metadata_without_writing(experiment, tmp_path):
+    path = tmp_path / "legacy.gz"
+    row = {"id": f"#AAA_{STAMP}", "arena": "Selected", "type": "pathOfLegend",
+           "cards": CARDS, "tower_troop": TOWER}
+    dataset.save_dataset([row, {**row, "cards": CARDS[::-1]}, {"id": "opaque"}], path,
+                         meta={"arena": "Incorrect", "deck_count": 8, "unique_count": 2})
+    original = path.read_bytes()
+    code, out = experiment("inspect", "--dataset", path)
+    report = json.loads(out.out)
+    assert code == 0 and path.read_bytes() == original and report["kind"] == "legacy"
+    seen = report["observed"]
+    assert seen["rows"] == 3 and seen["distinct_builds"] == seen["distinct_players"] == 1
+    assert seen["distinct_ids"] == 2 and seen["duplicate_ids"] == seen["duplicate_id_rows"] == 1
+    assert seen["population"]["modes"] == {"ranked": 2}
+    assert seen["population"]["battle_dates_utc"] == {"2026-12-15": 2}
+    assert seen["population"]["missing_fields"]["battle_time"] == 1
+    assert {"ranked_league", "trophies"} <= set(seen["unavailable_fields"])
+    assert report["coverage"]["catalogue_coverage"] is None
+    assert len(report["issues"]) == 4
+    assert {issue.split()[0] for issue in report["issues"]} == {
+        "deck_count", "unique_count", "recorded", "duplicate",
+    }
 
 
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])

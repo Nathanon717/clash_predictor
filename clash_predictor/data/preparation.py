@@ -9,12 +9,8 @@ from pathlib import Path
 from clash_predictor.data import population
 from clash_predictor.data.catalogue import load_snapshot
 from clash_predictor.data.dataset import dataset_path, dedupe, load_dataset, save_dataset
-from clash_predictor.data.observations import SOURCE_SCHEMA, project_observations
+from clash_predictor.data.observations import SOURCE_SCHEMA, canonical_source_line, project_observations
 from clash_predictor.vocab import PINNED_MAPPING, Vocabulary, mapping_digest
-
-
-def _encoded(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=True).encode("ascii")
 
 
 def load_mapping(path):
@@ -26,7 +22,7 @@ def projection_metadata(observations, snapshot, mapping=PINNED_MAPPING, *,
                         variant_policy="legacy", names="observed", deduplicated=False):
     source_hash = hashlib.sha256()
     for row in observations:
-        source_hash.update(_encoded(row) + b"\n")
+        source_hash.update(canonical_source_line(row))
     interpretation = {**mapping, "variant_policy": variant_policy, "names": names}
     return {
         "source_schema": SOURCE_SCHEMA,

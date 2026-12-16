@@ -545,3 +545,34 @@ Spread: 0.31pp, std: ~0.13pp — **clean.**
 - **Min-freq filtering:** Hurts on real distribution — singletons contain useful signal.
 - **Multi-hot linear probe:** 0.2226 vs CE-200k 0.2961. A full 164x164 co-occurrence matrix is barely above random. CE embeddings encode something richer than raw co-occurrence — the forced competition in softmax/LOO is what matters.
 - **More MLP data with frozen embeddings (Run #18, 500k):** No improvement when embeddings are the bottleneck. More data only helps when the training signal can improve the representations.
+
+## Live collection smoke checks
+
+On December 16, 2026 UTC, two bounded runs used automatic seeds and new
+output names. The local reports and gzips are under
+`data/datasets/audit-20261216-000334/`.
+
+| Population | Raw rows / unique IDs | Training rows / unique IDs | Elapsed | API requests | Crawl rejections | Projection exclusions |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Broad (180 s cap) | 10,000 / 10,000 | 8,163 / 8,163 | 46.067 s | 497 | 3,637 battle format | 1,282 unsupported tokens, 555 missing support |
+| Ladder, exact Ultimate Clash Pit (60 s cap) | 100 / 100 | 92 / 92 | 2.965 s | 11 | 1 battle format | 8 unsupported tokens |
+| Ladder, exact Legendary Arena (60 s cap) | 0 / 0 | 0 / 0 | 17.467 s | 101 | 637 battle format, 399 arena, 1,867 mode | None |
+
+All three runs had zero API errors after network access was enabled. The broad
+run recorded the initial catalogue of 124 playing-card and four tower entries.
+Both arena runs returned the same snapshot with zero changes. Independent
+gzip read-back matched the published counts and source digests, and every row
+in the Ultimate Clash Pit test matched both requested filters. The Legendary
+Arena frontier exhausted without producing an export. The alternate arena
+came from the broad export, where it accounted for 2,606 of 4,716 Ladder rows.
+The broad export also contained 4,729 Ranked and 555 Clan War observations
+and covered battles from November 2 through December 16 UTC.
+
+An older 10k run included only 143 Ranked observations and spanned November 1
+through December 15, 2026. A separate local capture had match-level league
+numbers on 142 Ranked battles. Owner trophies and league numbers were absent
+on those Ranked participants. Use recorded battle populations and comparable
+subsets when interpreting historical experiment labels.
+
+Peak Python allocations for a synthetic crawl and export were 3.38 MiB at
+1,000 observations, 4.08 MiB at 10,000, and 3.99 MiB at 30,000.

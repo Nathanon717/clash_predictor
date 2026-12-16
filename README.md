@@ -84,25 +84,33 @@ python refresh_cards.py    # check and cache the live API card catalogue
 python -m pytest           # run the offline suite
 ```
 
-Collect a dataset (BFS crawl of the API):
+### Collect and resume a crawl
 
 ```bash
-python collect.py --out ranked_100k.json.gz --target 100000
-python collect.py --out ranked_100k.json.gz --target 100000 --extend   # collect 100k more
+python collect.py diagnose --mode ladder --arena "Ultimate Clash Pit" --max-time 30
+python collect.py --out arena.json.gz --target 500 --mode ladder --arena "Ultimate Clash Pit" --max-time 120
+python exp.py collect --out broad.json.gz --target 10000 --max-time 300
 ```
+
+Start with a diagnostic to see whether available logs contain the population
+you want. The first collection uses an exact battle arena and Ladder mode.
+Use the arena name reported by recent battle logs for your population.
+The broad example omits population filters and accepts eligible single-player
+collection-deck battles across the supported modes.
 
 Collection chooses starting players automatically when you omit `--seed`.
 It uses the bundled starter tag, recent evidence in `data/raw/seed_pool.json`,
 and the optional historical arena candidates in `data/raw/arena_seeds.json`.
 When applicable, it also tries global Ladder or Ranked leaderboards. A
 candidate's arena label or leaderboard position guides discovery. Only the
-battle log determines whether a deck qualifies. Sparse populations and
-historical date ranges can exhaust the available logs.
+battle log determines whether a deck qualifies. The seed sources, reachable
+opponents and available recent logs all shape the sample. Frequencies describe
+the crawl, so a change of seeds or collection date can change them. Sparse
+populations and historical date ranges can exhaust the available logs.
 
 ```bash
-python collect.py diagnose --mode ladder --arena "Legendary Arena" --max-time 30
 python exp.py diagnose --mode ranked --max-time 30
-python collect.py --out controlled.json.gz --seed "#TAG1" --seed "#TAG2" --workers 1
+python collect.py --out controlled.json.gz --target 500 --seed "#TAG1" --seed "#TAG2" --workers 1
 ```
 
 Repeat `--seed` to supply all starting tags explicitly and disable automatic
@@ -146,8 +154,8 @@ new rows. API failures leave existing training data untouched. When a run
 exports accepted rows, it publishes the source gzip before the training gzip.
 
 ```bash
-python collect.py --out ranked_100k.json.gz --resume --max-time 300
-python exp.py collect --out ranked_100k.json.gz --resume
+python exp.py collect --out broad.json.gz --resume --max-time 300
+python collect.py --out broad.json.gz --extend --target 10000 --max-time 300
 ```
 
 Both commands resume the run saved for that output. The SQLite state in
@@ -161,6 +169,10 @@ frontier ends the run. Use `--extend` for another crawl after completion.
 Keep `.collection/` if the exhausted run produced only a source gzip. Its
 checkpoint links those raw IDs to the next extension. Each output permits
 one collection writer at a time.
+
+Use the first command after an interruption or a timeout. After the run is
+finished, the extension example requests 10,000 additional observations.
+For a filtered dataset, repeat the original population filters on extension.
 
 The collector checkpoints each processed log. Resume refetches dispatched
 logs whose checkpoint did not commit, and those logs may have rotated
@@ -202,7 +214,7 @@ the crawl starts, and players discovered in excluded battles can still lead to
 eligible observations.
 
 ```bash
-python collect.py --out ladder.json.gz --mode ladder --arena "Legendary Arena" --trophies 6000:7000
+python collect.py --out ladder.json.gz --mode ladder --arena "Ultimate Clash Pit" --trophies 6000:7000
 python exp.py prepare --source path/to/source.json.gz --out december.json.gz --mode ladder --mode ranked --battle-from 2026-12-01 --battle-to 2026-12-15
 ```
 
@@ -235,6 +247,42 @@ coverage describes the current crawl and earlier training rows stay in the
 combined gzip. Use a fresh output or `--replace` for a filtered training file
 when the previous output used a different population.
 
+### Inspect saved data offline
+
+Use the collection's reported `source_path` for the first command and its
+training gzip for the second. Older training gzips work with the same command.
+
+```bash
+python exp.py inspect --dataset path/to/source.json.gz
+python exp.py inspect --dataset broad.json.gz
+python exp.py inspect --dataset broad.json.gz --model models/checkpoint.pt
+```
+
+The JSON report includes the saved header under `recorded`, counts and
+distributions from the file's rows under `observed`, and discrepancies under
+`issues`. Read `battle_from`, `battle_to` and `battle_dates_utc` to see when
+the battles occurred. For raw observations, compare `source_rows_sha256` with
+the corresponding prepared file's recorded digest. Raw build counts use card
+and support IDs where present, falling back to names, and retain observed
+variants. Training build counts use the projected names. Both ignore card
+order. Duplicate ID rows count repeats beyond the first occurrence of each ID.
+
+The raw scan checks recorded filters against saved observations and checks
+catalogue IDs against the cached snapshot when available. `coverage` reports
+projection or row-validation exclusions and, with `--model`, the count of
+rows usable by that checkpoint's vocabulary. On raw files the checkpoint
+coverage uses the normal legacy variant projection. Crawl rejection reasons
+come from the recorded crawl stats because rejected battles were omitted
+from the source export.
+
+Training rows preserve the game mode and arena when recorded. Inspection
+recovers player and UTC battle time from IDs that follow the collector's
+`#TAG_YYYYMMDDTHHMMSS.sssZ` format. Many older files omit the battle type,
+owner trophies, league, or catalogue provenance. Use the missing field counts
+and unavailable fields to identify those gaps. Historical header labels and
+counts can disagree with the rows. The inspection command reads the files
+without changing them, and keeps header coverage scoped to the source crawl.
+
 ### Offline preparation
 
 Rebuild a training gzip offline using the `source_path` reported by collection.
@@ -243,6 +291,13 @@ Rebuild a training gzip offline using the `source_path` reported by collection.
 python exp.py prepare --source path/to/source.json.gz --out replay.json.gz
 python exp.py prepare --source path/to/source.json.gz --out base.json.gz --variants base --dedupe
 ```
+
+For comparable subsets, inspect the source files for a shared UTC battle
+window and populated filter fields. Prepare each source with the same fixed
+date bounds, population filters, vocabulary, catalogue and variant policy.
+Keep the reports to compare exclusions and usable row counts. Differences
+in the sampled player network can remain even when those settings match.
+Balancing and model experiments are optional steps after preparation.
 
 By default, preparation uses the source's recorded catalogue snapshot, preserves
 observed names, and projects against the committed vocabulary. If a name is
