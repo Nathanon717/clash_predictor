@@ -250,7 +250,7 @@ def test_sweep_validation_and_checkpoint_replay(command, tmp_path):
     assert first["evaluated"] == second["evaluated"] == "validation"
     assert first["partition"] == second["partition"]
     assert first["metrics"]["n_scored_decks"] == 4
-    command("run", *options, "--save", model.name)
+    command("run", *options, "--save", model.name, "--evaluate", "test")
     record = training.read_results()[-1]
     meta = load_model(model).meta
     assert meta["partition"] == record["partition"]

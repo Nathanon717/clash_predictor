@@ -73,6 +73,21 @@ architecture settings, the optional frozen-embedding training path,
 checkpoint compatibility and local performance measurements.
 [Model research ideas](docs/model_implementations_ideas.md) are separate.
 
+See the [training audit and runbook](docs/training_infrastructure.md) for
+measured update budgets, optimizer settings, GPU memory, reproducibility
+and interruption recovery. [Training research ideas](docs/training_infrastructure_ideas.md)
+are separate. A multilabel epoch defaults to one context per deck. Use
+`--masks-per-deck 8` to match LOO's example count and compare actual updates.
+
+```sh
+python exp.py run --dataset replay.json.gz --vocab dataset --task multilabel --masks-per-deck 8 --monitor mean_recall --state partial.train --save partial.pt
+```
+
+After an interruption, repeat the command with `--resume partial.train` in
+place of `--state partial.train`. The two files serve different purposes.
+Use the selected `.pt` for inference and the latest complete epoch in the
+`.train` file for recovery.
+
 ## Benchmark a change
 
 **Mean Recall@H** is the primary deck-completion metric. At each reveal count,
@@ -414,8 +429,8 @@ only. `--weighting` accepts `frequency`, `unique`, `player-deck` or `player`.
 Sweeps rank validation by mean recall for both tasks, or top-1 with
 `--last-only`. The results list defaults to mean recall. Use `--sort top1`
 to browse older last-card runs.
-Single runs still score test unless you specify
-`--evaluate validation`. New checkpoints replay the original partition in
+Single runs now score validation by default. Use `run --evaluate test` to
+request the previous behavior. New checkpoints replay the original partition in
 `eval`. Use `--external` for a separate, ID-disjoint file. See the
 [workflow](docs/dataset_engineering.md) for definitions and safeguards.
 

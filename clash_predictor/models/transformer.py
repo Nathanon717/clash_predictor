@@ -83,10 +83,12 @@ def train_transformer(train_decks, *, d_model=128, nhead=4, num_layers=3, dim_ff
                       dropout=0.1, evo_mode="default", lr=3e-4, batch=1024,
                       max_epochs=50, patience=6, val_frac=0.1, seed=42,
                       dataset=None, log=print, vocabulary=PINNED_VOCAB, validation_decks=None,
-                      task="loo", mask_seed=None, hidden_weights=None, device=None):
+                      task="loo", mask_seed=None, hidden_weights=None, device=None,
+                      training=None, state_path=None, resume=False):
     architecture = dict(d_model=d_model, nhead=nhead, num_layers=num_layers,
                         dim_ff=4 * d_model if dim_ff is None else dim_ff, dropout=dropout)
     return fit_model(TransformerModel, architecture, train_decks, validation_decks, vocabulary,
                      evo_mode=evo_mode, val_frac=val_frac, task=task, mask_seed=mask_seed,
                      hidden_weights=hidden_weights, lr=lr, batch=batch, max_epochs=max_epochs,
-                     patience=patience, seed=seed, dataset=dataset, log=log, device=device)
+                     patience=patience, seed=seed, dataset=dataset, log=log, device=device,
+                     training=training, state_path=state_path, resume=resume)

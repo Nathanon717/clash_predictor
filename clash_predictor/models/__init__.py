@@ -1,6 +1,7 @@
 """Set-based predictors for last-card and partial deck completion."""
 
 from .base import DeckModel
+from .optimization import TrainingOptions
 from .mlp import TorchModel, train_torch
 from .transformer import TransformerModel, train_transformer
 

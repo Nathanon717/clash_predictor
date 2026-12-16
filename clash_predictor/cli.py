@@ -31,6 +31,8 @@ def _parse_layers(value):
 
 
 def _axes(a):
+    if a.monitor == "mean_recall" and not a.robustness:
+        raise ValueError("--monitor mean_recall requires full validation, omit --last-only")
     if a.task == "multilabel" and not a.robustness:
         raise ValueError("--last-only is limited to the loo task")
     if a.pretrain_epochs is not None and (a.task != "multilabel" or a.backend != "torch"):
@@ -49,7 +51,9 @@ def _axes(a):
         axes["heads"] = list(map(int, (a.heads or "4").split(",")))
         axes["layers"] = list(map(int, (a.layers or "3").split(",")))
         axes["dim_ff"] = [None] if a.dim_ff is None else list(map(int, a.dim_ff.split(",")))
-    for key, cast in (("lr", float), ("batch", int), ("embed", int), ("dropout", float), ("seed", int)):
+    for key, cast in (("lr", float), ("batch", int), ("embed", int), ("dropout", float), ("seed", int),
+                      ("optimizer", str), ("weight_decay", float), ("schedule", str),
+                      ("warmup_steps", int), ("masks_per_deck", int)):
         axes[key] = list(map(cast, getattr(a, key).split(",")))
     return axes
 
@@ -60,6 +64,9 @@ def base_params(a):
         "task": a.task, "mask_seed": a.mask_seed, "pretrain_epochs": a.pretrain_epochs,
         "hidden_weights": None if a.hidden_weights is None else list(map(float, a.hidden_weights.split(","))),
         "max_iter": a.max_iter, "patience": a.patience,
+        "val_batch": a.val_batch, "micro_batch": a.micro_batch, "clip_grad": a.clip_grad,
+        "min_delta": a.min_delta, "monitor": a.monitor, "precision": a.precision,
+        "deterministic": a.deterministic,
         "test_frac": a.test_frac, "val_frac": a.val_frac, "split": a.split,
         "battle_type": a.battle_type, "val_from": a.val_from, "test_from": a.test_from,
         "split_seed": a.split_seed, "weighting": a.weighting, "evaluate": a.evaluate,
@@ -97,7 +104,8 @@ def cmd_run(a):
         raise ValueError("use sweep for multiple parameter values")
     params = {name: values[0] for name, values in axes.items()}
     decks, vocabulary = _load(a.dataset, a.vocab)
-    do_run(decks, {**base_params(a), **params, "vocabulary": vocabulary})
+    do_run(decks, {**base_params(a), **params, "vocabulary": vocabulary,
+                   "state": a.state or a.resume, "resume": a.resume is not None})
 
 
 def cmd_sweep(a):
@@ -358,15 +366,29 @@ def _add_common(sp):
                     help="fit LOO on the same split, then freeze its embeddings for the multilabel MLP")
     sp.add_argument("--device", choices=("cpu", "cuda"), help="training device (default CUDA if available)")
     sp.add_argument("--evo", default="default", help="default|ignore|both (sweep: comma list)")
-    sp.add_argument("--lr", default="0.001")
-    sp.add_argument("--batch", default="1024")
+    sp.add_argument("--lr", default="0.001", help="peak learning rate (default 0.001)")
+    sp.add_argument("--optimizer", default="adam", help="adam or adamw (decoupled decay)")
+    sp.add_argument("--weight-decay", default="0", help="matrix weights only, including embeddings")
+    sp.add_argument("--schedule", default="constant", help="constant or cosine to 1%% of peak")
+    sp.add_argument("--warmup-steps", default="0", help="linear warmup in optimizer updates per stage")
+    sp.add_argument("--clip-grad", type=float, help="maximum global gradient norm per update")
+    sp.add_argument("--batch", default="1024", help="examples per optimizer update")
+    sp.add_argument("--micro-batch", type=int, help="split optimizer batches to limit activation memory")
+    sp.add_argument("--val-batch", type=int, default=4096, help="maximum validation contexts per forward")
+    sp.add_argument("--masks-per-deck", default="1", help="independent multilabel passes per epoch")
+    sp.add_argument("--precision", choices=("fp32", "bf16"), default="fp32",
+                    help="bf16 uses CUDA autocast for training only")
+    sp.add_argument("--deterministic", action="store_true", help="require deterministic Torch algorithms")
     sp.add_argument("--embed", default="64", help="MLP embed dim / transformer d_model")
     sp.add_argument("--heads", help="transformer attention heads (default 4)")
     sp.add_argument("--layers", help="transformer encoder layers (default 3)")
     sp.add_argument("--dim-ff", help="transformer feedforward width (default 4 x embed)")
-    sp.add_argument("--dropout", default="0.2")
+    sp.add_argument("--dropout", default="0.2", help="dropout probability (default 0.2)")
     sp.add_argument("--max-iter", dest="max_iter", type=int, default=60)
     sp.add_argument("--patience", type=int, default=6)
+    sp.add_argument("--monitor", choices=("val_loss", "mean_recall"), default="val_loss",
+                    help="select weights by validation loss or full sampled mean recall")
+    sp.add_argument("--min-delta", type=float, default=1e-5, help="absolute patience threshold")
     _add_partition(sp)
     sp.add_argument("--seed", default="42")
     scoring = sp.add_mutually_exclusive_group()
@@ -393,7 +415,10 @@ def main():
     sp.set_defaults(func=cmd_predict)
 
     sp = sub.add_parser("run"); _add_common(sp); sp.set_defaults(func=cmd_run)
-    sp.add_argument("--evaluate", choices=("validation", "test"), default="test")
+    sp.add_argument("--evaluate", choices=("validation", "test"), default="validation")
+    recovery = sp.add_mutually_exclusive_group()
+    recovery.add_argument("--state", help="write atomic epoch state under models/ (new .train file)")
+    recovery.add_argument("--resume", help="continue a .train file with the same run settings")
     sp = sub.add_parser("sweep"); _add_common(sp); sp.set_defaults(func=cmd_sweep, evaluate="validation")
 
     sp = sub.add_parser("split", help="Audit research partitions without fitting a model")
@@ -464,6 +489,15 @@ def main():
     args = ap.parse_args()
     try:
         return args.func(args)
+    except KeyboardInterrupt:
+        if args.cmd != "run":
+            raise
+        path = args.state or args.resume
+        if path and model_path(path).is_file():
+            print(f"Interrupted. Resume the last complete epoch with --resume {path}", file=sys.stderr)
+        else:
+            print("Interrupted before saving training state.", file=sys.stderr)
+        return 130
     except (OSError, EOFError, ValueError, sqlite3.Error) as error:
         print(f"{args.cmd} failed: {error}", file=sys.stderr)
         return 1

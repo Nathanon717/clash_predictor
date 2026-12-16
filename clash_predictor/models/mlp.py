@@ -56,7 +56,7 @@ def train_torch(train_decks, *, embed_dim=64, hidden=(256, 128), dropout=0.2,
                 evo_mode="default", lr=1e-3, batch=1024, max_epochs=50, patience=5,
                 val_frac=0.1, seed=42, dataset=None, log=print, vocabulary=PINNED_VOCAB,
                 validation_decks=None, task="loo", mask_seed=None, hidden_weights=None,
-                device=None, pretrain_epochs=None):
+                device=None, pretrain_epochs=None, training=None, state_path=None, resume=False):
     if not isinstance(hidden, (list, tuple)):
         raise ValueError("hidden must be a sequence of positive widths")
     architecture = dict(embed_dim=embed_dim, hidden=list(hidden), dropout=dropout)
@@ -68,4 +68,5 @@ def train_torch(train_decks, *, embed_dim=64, hidden=(256, 128), dropout=0.2,
     return fit_model(TorchModel, architecture, train_decks, validation_decks, vocabulary,
                      evo_mode=evo_mode, val_frac=val_frac, task=task, mask_seed=mask_seed,
                      hidden_weights=hidden_weights, lr=lr, batch=batch, max_epochs=max_epochs,
-                     patience=patience, seed=seed, dataset=dataset, log=log, device=device)
+                     patience=patience, seed=seed, dataset=dataset, log=log, device=device,
+                     training=training, state_path=state_path, resume=resume)

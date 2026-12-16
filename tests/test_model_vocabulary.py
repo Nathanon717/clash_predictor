@@ -162,7 +162,8 @@ def test_cli_uses_prepared_mapping_for_retrieval_and_opt_in_training(tmp_path, m
     assert cli.main() is None
     assert len(records) == 1
     assert records[0]["mapping"] == vocabulary.export()
-    assert records[0]["metrics"]["n_scored_decks"] == 5
+    assert records[0]["evaluated"] == "validation"
+    assert records[0]["metrics"]["n_scored_decks"] == records[0]["n_validation"] == 2
 
 
 def test_vocabulary_digest_detects_changed_roles():

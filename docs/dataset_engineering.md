@@ -204,12 +204,11 @@ catalogue-style exports. For research retain the original observations.
   variation distance (half the sum of absolute differences in normalized
   counts, from zero to one). Differences include sampling noise. `--compare`
   checks retained IDs and owners across both complete files before subsetting.
-- `sweep` scores validation. `run` keeps its historical default of test scoring.
-  Use `--evaluate validation` until the configuration is frozen, then evaluate
+- `sweep` and `run` score validation by default. Freeze the configuration, then evaluate
   test once. Match the partition, vocabulary, targets, coverage and reveal
   protocol before ranking results. Use `list --evaluated validation --stale-ok`
-  for validation runs across vocabulary versions. Early stopping uses
-  validation loss for both PyTorch architectures.
+  for validation runs across vocabulary versions. Early stopping defaults to
+  validation loss. Both architectures also support [mean recall](training_infrastructure.md).
 - Each new runner checkpoint and result embeds the partition version, ordered
   canonical row digest, available provenance, selection settings and per-fold
   SHA-256 of sorted zero-based original row numbers as little-endian int64.

@@ -21,8 +21,8 @@ new holdouts.
 ## Running the existing models
 
 Use the same prepared corpus, vocabulary and partition flags across commands.
-These examples score validation. The default `run` fold remains test for
-compatibility. Use `sweep` for multiple values and unique checkpoint names.
+These examples score validation, now the default for `run`.
+Use `sweep` for multiple values and unique checkpoint names.
 
 ```sh
 python exp.py run --dataset replay.json.gz --vocab dataset --evaluate validation --backend torch --task loo --embed 64 --hidden 256,128 --save last.pt
@@ -107,8 +107,10 @@ Softmax scores sum to one. For fewer than seven reveals they serve only as
 ranking weights. Sigmoid scores estimate individual inclusion, with no
 constraint that the sum equals the number hidden.
 
-**Stopping and accounting.** Each stage restores the lowest finite validation
-loss. The 0.00001 improvement threshold controls patience only. Previously a
+**Stopping and accounting.** By default each stage restores the lowest finite validation
+loss. See [training](training_infrastructure.md) for optional recall selection,
+additional masks, diagnostics and resumable state.
+The default 0.00001 improvement threshold controls patience only. Previously a
 smaller improvement could be discarded. Loss and precision aggregate by
 context across uneven batches on the training device. The checkpoint and
 result include `best_epoch`, `best_val_loss`, epochs actually run, examples

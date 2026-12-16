@@ -1,5 +1,6 @@
 """Deck-level storage and batch expansion for unordered card completion."""
 
+import hashlib
 from functools import cached_property
 
 import numpy as np
@@ -214,6 +215,20 @@ class PackedDecks:
         y = np.where(np.arange(width) < hidden[:, None], cards[:, ::-1][:, :width], self.size)
         return self.labels.add_extras(x), y
 
+    def sampled_batches(self, batch, rng, reveals, draws):
+        """Fixed evaluation stream, consuming draws even for unsupported decks."""
+        for start in range(0, self.n_input, batch):
+            end = min(start + batch, self.n_input)
+            ranks = rng.random((end - start, draws, 8))
+            if self.positions is None:
+                rows = self.rows[start:end]
+            else:
+                lo, hi = self.positions.searchsorted([start, end])
+                rows = self.rows[lo:hi]
+                ranks = ranks[self.positions[lo:hi] - start]
+            if len(rows):
+                yield self.masked(np.repeat(rows, draws, axis=0), ranks.reshape(-1, 8), 8 - reveals)
+
 
 def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
     if validation is None:
@@ -255,4 +270,9 @@ def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
     if train.labels.extra is not None:
         inputs[train.labels.extra[train.target_ids]] = True
     counts["train_input_ids"] = np.flatnonzero(inputs[:-1]).tolist()
+    # Bind recovery to observation identity and order even for identical compositions.
+    for name, view in (("train", decks), ("validation", validation)):
+        digest = hashlib.sha256(view.corpus.sha256.encode("ascii"))
+        digest.update(np.ascontiguousarray(view.indices, dtype="<i8"))
+        counts[f"{name}_sha256"] = digest.hexdigest()
     return train, val, counts

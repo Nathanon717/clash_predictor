@@ -41,6 +41,8 @@ def model_path(name):
 
 
 def do_run(decks, p, quiet=False):
+    from dataclasses import fields
+    import torch
     from clash_predictor.data.splitting import Corpus
     from clash_predictor.experiments.evaluation import full_report
     from clash_predictor.data.task import task_settings
@@ -61,7 +63,9 @@ def do_run(decks, p, quiet=False):
         weighting="unique" if p.get("dedupe") else p.get("weighting", "frequency"),
         sample=p.get("sample"), evo_mode=p["evo_mode"],
     )
-    evaluate = p.get("evaluate", "test")
+    evaluate = p.get("evaluate", "validation")
+    if evaluate not in ("validation", "test"):
+        raise ValueError("evaluate must be validation or test")
     train, validation, held = parts["train"], parts["validation"], parts[evaluate]
     if not quiet:
         print(f"  {manifest['settings']['strategy']} split: train={len(train):,} "
@@ -72,10 +76,17 @@ def do_run(decks, p, quiet=False):
         if corpus.meta.get("vocab_hash", vocabulary.hash) != vocabulary.hash:
             print("  Warning: training vocabulary differs from dataset. Check coverage or use --vocab dataset.")
 
+    policy = models.TrainingOptions(**{f.name: p[f.name] for f in fields(models.TrainingOptions)
+                                      if f.name in p})
+    state = model_path(p["state"]) if p.get("state") else None
+    dev = torch.device(p.get("device") or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(dev)
     t0 = time.perf_counter()
     common = dict(validation_decks=validation, dropout=p["dropout"], evo_mode=p["evo_mode"],
                   lr=p["lr"], batch=p["batch"], max_epochs=p["max_iter"], patience=p["patience"],
                   seed=p["seed"], device=p.get("device"), dataset=p["dataset"], vocabulary=vocabulary,
+                  training=policy, state_path=state, resume=p.get("resume", False),
                   **options, log=(lambda *_: None) if quiet else print)
     if p["backend"] == "torch":
         model = models.train_torch(train, embed_dim=p["embed"], hidden=p["hidden"],
@@ -88,6 +99,8 @@ def do_run(decks, p, quiet=False):
                                          num_layers=p["layers"], dim_ff=p.get("dim_ff"), **common)
         architecture = {"heads": p["heads"], "layers": p["layers"], "dim_ff": model.meta["dim_ff"]}
     train_time = time.perf_counter() - t0
+    if dev.type == "cuda":
+        model.meta["peak_cuda_bytes"] = torch.cuda.max_memory_allocated(dev)
 
     if not quiet:
         print(f"  usable train={model.meta['n_train_scored_decks']:,}/{len(train):,} "
@@ -98,17 +111,20 @@ def do_run(decks, p, quiet=False):
                 print(f"  unsupported {split} tokens: {', '.join(missing)}")
     work = {k: model.meta[k] for k in ("epochs", "examples_per_epoch", "optimizer_steps", "device",
                                       "best_epoch", "best_val_loss", "n_params", "model_version",
-                                      "n_trainable_params", "torch_version")}
+                                      "n_trainable_params", "torch_version", "training_version",
+                                      "history", "training", "best_score", "selected_val_loss",
+                                      "numpy_version", "threads", "matmul_precision", "deterministic_mode",
+                                      "train_sha256", "validation_sha256", "gpu", "cuda_version",
+                                      "validation_seed", "validation_draws", "peak_cuda_bytes") if k in model.meta}
     if "pretraining" in model.meta:
         work["pretraining"] = model.meta["pretraining"]
     model.meta["partition"] = manifest
-    metrics = full_report(model, held, p["evo_mode"], robustness=multi or p["robustness"])
-
     model_file = None
     if p.get("save"):
         model_file = str(model_path(p["save"]))
-        Path(MODEL_DIR).mkdir(exist_ok=True)
+        Path(model_file).parent.mkdir(parents=True, exist_ok=True)
         model.save(model_file)
+    metrics = full_report(model, held, p["evo_mode"], robustness=multi or p["robustness"])
 
     rec = {
         "id": uuid.uuid4().hex[:8],
@@ -131,6 +147,7 @@ def do_run(decks, p, quiet=False):
                                                         "max_iter", "patience", "seed", "sample", "dedupe")}},
         "metrics": metrics,
         "train_time_s": round(train_time, 3),
+        "resumed": p.get("resume", False),
         "stop_reason": model.meta.get("stop_reason"),
         "model_file": model_file,
         "tag": p.get("tag"),

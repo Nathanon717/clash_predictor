@@ -96,9 +96,11 @@ historical frozen embeddings. To pretrain on the same partitions, see
 [the model guide](model_implementations.md). Zeros omit individual counts from training.
 `--mask-seed` defaults to 0 and controls separate epoch shuffle and mask
 streams. `--seed` controls network initialization and `--split-seed` controls
-the corpus split. Early stopping uses one fixed validation mask per deck per
+the corpus split. Default multilabel stopping uses one fixed validation mask per deck per
 hidden count, equally weighted across counts regardless of training weights.
-A LOO epoch has eight times as many examples as a multilabel epoch. Compare
+A LOO epoch has eight times as many examples as a default multilabel epoch.
+[Training options](training_infrastructure.md) include more masks per deck
+and checkpoint selection by the full sampled recall curve. Compare
 the logged `examples_per_epoch`, `optimizer_steps` and training time alongside
 epoch counts. Sweeps rank base and exact targets separately.
 

@@ -48,7 +48,8 @@ def replay(path, corpus):
 def _configuration(meta):
     keys = ("kind", "task", "evo_mode", "hidden", "embed_dim", "d_model", "nhead", "num_layers",
             "dim_ff", "dropout", "lr", "batch", "model_version", "mask_seed", "hidden_weights",
-            "max_iter", "patience", "pretrain_epochs")
+            "max_iter", "patience", "pretrain_epochs", "training_version", "training",
+            "matmul_precision", "deterministic_mode", "validation_draws", "validation_seed")
     return {k: meta[k] for k in keys if k in meta}
 
 
@@ -87,6 +88,7 @@ def _load_models(paths, partition, train, vocabulary):
                                 training={k: meta[k] for k in ("epochs", "examples_per_epoch",
                                           "optimizer_steps", "train_time_s", "stop_reason",
                                           "best_epoch", "best_val_loss", "n_params", "device",
+                                          "best_score", "selected_val_loss", "peak_cuda_bytes",
                                           "n_trainable_params", "pretraining", "torch_version") if k in meta}))
     return models, checkpoints
 

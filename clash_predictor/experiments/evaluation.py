@@ -6,13 +6,12 @@ import numpy as np
 
 from clash_predictor.data.encoding import PackedDecks
 from clash_predictor.data.splitting import DeckView
-from clash_predictor.data.task import EVAL_SEED, model_mode
+from clash_predictor.data.task import EVAL_DRAWS as DRAWS, EVAL_SEED, model_mode
 from clash_predictor.prediction.inference import score_encoded_contexts
 from clash_predictor.vocab import Vocabulary
 
 EVALUATION_VERSION = 1
 REVEALS = range(1, 8)
-DRAWS = 3
 
 
 def _rank(probs, k, vocabulary=None):
@@ -79,13 +78,9 @@ class Masks:
                 np.put_along_axis(ranks, choices, np.arange(r), axis=1)
                 draws = np.tile(ranks, (len(packed.rows), 1))
             else:
-                # Consume draws for excluded observations to preserve pairing.
-                draws = rng.random((packed.n_input, self.draws, 8))
-                if not len(packed.rows):
-                    continue
-                if packed.positions is not None:
-                    draws = draws[packed.positions]
-                draws = draws.reshape(-1, 8)
+                for x, y in packed.sampled_batches(max(1, packed.n_input), rng, r, self.draws):
+                    yield r, x, y
+                continue
             rows = np.repeat(packed.rows, len(draws) // len(packed.rows), axis=0)
             yield r, *packed.masked(rows, draws, 8 - r)
 

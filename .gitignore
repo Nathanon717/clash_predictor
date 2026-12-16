@@ -7,8 +7,9 @@ data/datasets/historical/
 data/datasets/observations/
 data/datasets/audit-*/
 models/*.pkl
-models/*.pt
-models/*.meta.json
+models/**/*.train
+models/**/*.pt
+models/**/*.meta.json
 .venv/
 
 # Claude Code local settings (personal, not shared)

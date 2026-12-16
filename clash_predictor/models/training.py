@@ -1,61 +1,82 @@
-"""Fit either set encoder with the same masks, loss and stopping rule."""
+"""Shared optimization, validation and recovery for both set encoders."""
 
 import math
 import time
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
 from clash_predictor.data.encoding import training_inputs
-from clash_predictor.data.task import EVAL_SEED, task_settings
+from clash_predictor.data.task import EVAL_DRAWS, EVAL_SEED, task_settings
 from .base import MODEL_VERSION, _target_support, positive_int
+from .batches import Validation, training_batches
+from .optimization import TrainingOptions, seed_stage, training_runtime
+from .recovery import Recovery
 
 
 def fit_model(model_type, architecture, decks, validation, vocabulary, *, evo_mode, val_frac,
               task, mask_seed, hidden_weights, lr, batch, max_epochs, patience, seed,
-              dataset, log, device):
+              dataset, log, device, training, state_path, resume):
     for name, value in (("batch", batch), ("max_epochs", max_epochs), ("patience", patience)):
         positive_int(name, value)
     if type(seed) is not int or not 0 <= seed < 2**64:
         raise ValueError("seed must be an unsigned 64-bit integer")
     if type(lr) not in (int, float) or not math.isfinite(lr) or lr <= 0:
         raise ValueError("lr must be finite and positive")
-    settings = task_settings(task, mask_seed, hidden_weights)
-    meta = {"kind": model_type.kind, "model_version": MODEL_VERSION, **architecture,
-            **vocabulary.metadata(), **settings, "evo_mode": evo_mode,
-            "dataset": str(dataset) if dataset is not None else None,
-            "lr": lr, "batch": batch, "seed": seed, "max_iter": max_epochs, "patience": patience}
-    torch.manual_seed(seed)
-    net = model_type._build_from_meta(meta, vocabulary.size)
-    train, val, counts = training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed)
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    if dev.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA requested but unavailable")
-    meta["torch_version"] = str(torch.__version__)
-    options = dict(lr=lr, batch=batch, patience=patience, log=log, dev=dev,
-                   tie_order=np.argsort(vocabulary.tokens))
-    if "pretrain_epochs" in meta:
-        # Reproduce the historical frozen CE embedding approach without
-        # importing a checkpoint whose training population might overlap.
-        source_seed = (seed + 1) % 2**64
-        cpu_rng = torch.random.get_rng_state()
-        torch.manual_seed(source_seed)
-        source_meta = {**meta, "task": "loo", "seed": source_seed}
-        for key in ("pretrain_epochs", "mask_seed", "hidden_weights"):
-            source_meta.pop(key, None)
-        source = model_type._build_from_meta(source_meta, vocabulary.size)
-        log("Pretraining embeddings on last-card prediction")
-        source, stage = _fit_torch(source, train, val, seed=source_seed, settings=task_settings("loo"),
-                                   max_epochs=meta["pretrain_epochs"], **options)
-        net.embed.load_state_dict(source.embed.state_dict())
-        del source
-        meta["pretraining"] = dict(stage, seed=source_seed, task="loo")
-        log("Training a fresh multilabel head with frozen embeddings")
-        torch.manual_seed(seed)
-        torch.random.set_rng_state(cpu_rng)
-    net, fit = _fit_torch(net, train, val, max_epochs=max_epochs, seed=seed, settings=settings, **options)
-    meta.update(counts, **fit, n_params=sum(p.numel() for p in net.parameters()),
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("CUDA requested but unavailable")
+        if dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+    elif dev.type != "cpu":
+        raise ValueError("training requires CPU or CUDA")
+    options = TrainingOptions() if training is None else training
+    options.validate(batch, task, dev)
+    meta = {"kind": model_type.kind, "model_version": MODEL_VERSION, **architecture,
+            **vocabulary.metadata(), **task_settings(task, mask_seed, hidden_weights),
+            "evo_mode": evo_mode, "dataset": str(dataset) if dataset is not None else None,
+            "lr": lr, "batch": batch, "seed": seed, "max_iter": max_epochs, "patience": patience,
+            "training_version": 1, "training": asdict(options), "torch_version": str(torch.__version__),
+            "device": str(dev), "numpy_version": np.__version__, "threads": torch.get_num_threads(),
+            "validation_seed": EVAL_SEED,
+            "validation_draws": EVAL_DRAWS if options.monitor == "mean_recall" else int(task == "multilabel"),
+            "matmul_precision": torch.get_float32_matmul_precision()}
+    if dev.type == "cuda":
+        meta.update(cuda_version=torch.version.cuda, gpu=torch.cuda.get_device_name(dev))
+    with training_runtime(dev, options.deterministic):
+        meta["deterministic_mode"] = torch.get_deterministic_debug_mode()
+        seed_stage(seed, dev)
+        net = model_type._build_from_meta(meta, vocabulary.size)
+        train, val, counts = training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed)
+        meta.update(counts)
+        recovery = Recovery(state_path, resume, meta, dev)
+        common = dict(train=train, val=val, batch=batch, lr=lr, patience=patience, dev=dev,
+                      log=log, recovery=recovery, tie_order=np.argsort(vocabulary.tokens))
+        if "pretrain_epochs" in meta:
+            if recovery.in_main:
+                meta["pretraining"] = recovery.saved["pretraining"]
+            else:
+                source_seed = (seed + 1) % 2**64
+                source_meta = {**meta, "task": "loo", "seed": source_seed}
+                for key in ("pretrain_epochs", "mask_seed", "hidden_weights"):
+                    source_meta.pop(key, None)
+                log("Pretraining embeddings on last-card prediction")
+                with training_runtime(dev, options.deterministic):
+                    seed_stage(source_seed, dev)
+                    source = model_type._build_from_meta(source_meta, vocabulary.size)
+                    stage = _fit_torch(source, source_meta, max_epochs=meta["pretrain_epochs"],
+                                       options=replace(options, masks_per_deck=1, monitor="val_loss"),
+                                       stage="pretraining", **common)
+                net.embed.load_state_dict(source.embed.state_dict())
+                del source
+                meta["pretraining"] = dict(stage, seed=source_seed, task="loo", monitor="val_loss")
+            log("Training a fresh multilabel head with frozen embeddings")
+        fit = _fit_torch(net, meta, max_epochs=max_epochs, options=options, stage="main", **common)
+    meta.update(fit, n_params=sum(p.numel() for p in net.parameters()),
                 n_trainable_params=sum(p.numel() for p in net.parameters() if p.requires_grad))
     return model_type(net, meta)
 
@@ -74,93 +95,94 @@ def _loss(logits, candidates, y):
     return (losses.sum(1) / candidates.sum(1)).mean()
 
 
-def _fit_torch(net, train, val, *, lr, batch, max_epochs, patience, seed, log, settings, dev, tie_order):
-    rng = np.random.default_rng(seed)
-    net = net.to(dev)
-    opt = torch.optim.Adam((p for p in net.parameters() if p.requires_grad), lr=lr)
+def _train_epoch(net, optimizer, batches, candidates, options, lr, step, steps, dev):
+    net.train()
+    params = [p for p in net.parameters() if p.requires_grad]
+    loss_sum = torch.zeros((), dtype=torch.float64, device=dev)
+    max_norm = torch.zeros((), device=dev)
+    n = 0
+    start = time.perf_counter()
+    first_lr = options.learning_rate(lr, step + 1, steps)
+    amp = torch.autocast(dev.type, dtype=torch.bfloat16) if options.precision == "bf16" else nullcontext()
+    for x, y in batches:
+        step += 1
+        rate = options.learning_rate(lr, step, steps)
+        for group in optimizer.param_groups:
+            group["lr"] = rate
+        optimizer.zero_grad(set_to_none=True)
+        micro = options.micro_batch or len(y)
+        chunks = [(x, y)] if micro >= len(y) else zip(x.split(micro), y.split(micro))
+        for inputs, labels in chunks:
+            with amp:
+                out = net(inputs)
+            loss = _loss(out.float(), candidates(inputs), labels)
+            loss_sum += loss.detach().double() * len(labels)
+            # Weight the short final slice by examples, including in a short last update.
+            if len(labels) != len(y):
+                loss = loss * (len(labels) / len(y))
+            loss.backward()
+            n += len(labels)
+        if options.clip_grad is not None:
+            norm = torch.nn.utils.clip_grad_norm_(params, options.clip_grad)
+        elif hasattr(torch.nn.utils, "get_total_norm"):
+            norm = torch.nn.utils.get_total_norm([p.grad for p in params])
+        else:  # PyTorch 2.5
+            norm = torch.stack([p.grad.norm() for p in params]).norm()
+        max_norm = torch.maximum(max_norm, norm)
+        optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    loss, norm = loss_sum.item() / n, max_norm.item()
+    elapsed = time.perf_counter() - start
+    return dict(train_loss=loss, max_grad_norm=norm, first_lr=first_lr, last_lr=rate,
+                optimizer_steps=step, train_s=elapsed, examples_per_s=n / elapsed)
+
+
+def _fit_torch(net, meta, *, train, val, batch, lr, patience, dev, log, recovery,
+               tie_order, max_epochs, options, stage):
+    multi = meta["task"] == "multilabel"
+    per_pass = len(train.rows) * (1 if multi else 8)
+    updates = options.masks_per_deck * math.ceil(per_pass / batch)
+    steps = max_epochs * updates
+    if options.warmup_steps > steps:
+        raise ValueError(f"warmup_steps exceeds the {steps} planned updates for {stage}")
+    log(f"{stage} on {dev}: {options.optimizer} {options.schedule} lr={lr:g}, "
+        f"{options.precision}, batch={batch}, examples/epoch={per_pass * options.masks_per_deck:,}, "
+        f"updates/epoch={updates:,}, maximum updates={steps:,}, selecting by {options.monitor}")
+    rng = np.random.default_rng(meta["seed"])
+    net.to(dev)
+    optimizer = options.build_optimizer(net, lr)
+    progress = recovery.restore(net, optimizer, rng, stage)
     candidates = train.labels.torch_candidates(dev)
     support = torch.as_tensor(_target_support(train.labels, train.target_ids), device=dev)
-    multi = settings["task"] == "multilabel"
     tie_order = torch.as_tensor(tie_order, device=dev)
+    validation = Validation(val, multi, options, dev)
+    if progress.history:
+        log(f"Resuming {stage} after epoch {len(progress.history)}")
+    while len(progress.history) < max_epochs and progress.stale < patience:
+        epoch = len(progress.history) + 1
+        batches = training_batches(train, meta, batch, rng, epoch, options.masks_per_deck, dev)
+        row = _train_epoch(net, optimizer, batches, candidates, options, lr,
+                           (epoch - 1) * updates, steps, dev)
+        if not all(math.isfinite(row[k]) for k in ("train_loss", "max_grad_norm")):
+            raise ValueError(f"nonfinite training loss or gradient at epoch {epoch}")
+        start = time.perf_counter()
+        row.update(validation.measure(net, candidates, support, tie_order, _loss))
+        row.update(epoch=epoch, validation_s=time.perf_counter() - start)
+        progress.observe(net, row, options)
+        recovery.save(net, optimizer, rng, progress, stage, meta.get("pretraining"))
+        recall = f" mean_recall={row['mean_recall']:.5f}" if validation.rank else ""
+        log(f"epoch {epoch:3d}  train_loss={row['train_loss']:.6f}  val_loss={row['val_loss']:.6f}"
+            f"  val_precision1={row['val_precision1']:.4f}{recall}  lr={row['last_lr']:.3g}"
+            f"  grad_max={row['max_grad_norm']:.3g}  {row['examples_per_s']:,.0f} examples/s"
+            f"  best={progress.best_epoch}")
 
-    def training_batches(epoch):
-        if not multi:
-            return train.batches(batch, rng)
-        # Separate from initialization, dropout and validation. Resample each epoch.
-        masks, shuffle = np.random.SeedSequence([settings["mask_seed"], epoch]).spawn(2)
-        return train.masked_batches(batch, np.random.default_rng(masks),
-                                    hidden_weights=settings["hidden_weights"],
-                                    shuffle=np.random.default_rng(shuffle))
-
-    def validation_batches():
-        if not multi:
-            yield from val.batches(8192)
-        else:
-            # One fixed context per deck at each hidden count, independent of training weights.
-            for h in range(1, 8):
-                weights = [int(i == h) for i in range(1, 8)]
-                yield from val.masked_batches(4096, np.random.default_rng([EVAL_SEED, h]),
-                                              hidden_weights=weights)
-
-    best_loss = patience_loss = float("inf")
-    best_epoch = no_improve = 0
-    best_state = None
-    stop_reason = "max_epochs"
-    t0 = time.perf_counter()
-    for epoch in range(1, max_epochs + 1):
-        net.train()
-        train_finite = torch.ones((), dtype=torch.bool, device=dev)
-        for array, labels in training_batches(epoch):
-            x = torch.from_numpy(array).to(dev, non_blocking=True)
-            y = torch.from_numpy(labels).to(dev, non_blocking=True)
-            opt.zero_grad(set_to_none=True)
-            loss = _loss(net(x), candidates(x), y)
-            train_finite.logical_and_(torch.isfinite(loss.detach()))
-            loss.backward()
-            opt.step()
-        if not train_finite.item():
-            raise ValueError(f"nonfinite training loss at epoch {epoch}")
-
-        net.eval()
-        # Accumulate on device. Read totals only at epoch boundaries.
-        total = torch.zeros((), dtype=torch.float64, device=dev)
-        correct = torch.zeros((), dtype=torch.long, device=dev)
-        n = 0
-        with torch.inference_mode():
-            for array, labels in validation_batches():
-                x = torch.from_numpy(array).to(dev, non_blocking=True)
-                y = torch.from_numpy(labels).to(dev, non_blocking=True)
-                out = net(x)
-                allowed = candidates(x)
-                total += _loss(out, allowed, y).double() * len(y)
-                # Use prediction-time support and alphabetical ties for the diagnostic.
-                logits = out.masked_fill(~(allowed & support), -torch.inf)
-                scores = logits.sigmoid() if multi else logits.softmax(1)
-                best, index = scores[:, tie_order].max(1)
-                top = torch.where(best > 0, tie_order[index], -1)
-                correct += (top[:, None] == y.reshape(len(y), -1)).any(1).sum()
-                n += len(y)
-        vl = total.item() / n
-        if not math.isfinite(vl):
-            raise ValueError(f"nonfinite validation loss at epoch {epoch}")
-        log(f"epoch {epoch:3d}  val_loss={vl:.6f}  val_precision1={correct.item() / n:.4f}  "
-            f"({time.perf_counter() - t0:.0f}s)")
-        # The patience tolerance must never discard the actual lowest-loss weights.
-        if vl < best_loss:
-            best_loss, best_epoch = vl, epoch
-            best_state = {k: v.detach().to("cpu", copy=True) for k, v in net.state_dict().items()}
-        if vl < patience_loss - 1e-5:
-            patience_loss, no_improve = vl, 0
-        else:
-            no_improve += 1
-            if no_improve >= patience:
-                stop_reason = "early_stopping"
-                break
-
-    net.cpu().load_state_dict(best_state)
-    examples = len(train.rows) * (1 if multi else 8)
-    return net, {"examples_per_epoch": examples,
-                 "optimizer_steps": epoch * ((examples + batch - 1) // batch),
-                 "epochs": epoch, "stop_reason": stop_reason, "best_epoch": best_epoch,
-                 "best_val_loss": best_loss, "device": str(dev),
-                 "train_time_s": round(time.perf_counter() - t0, 3)}
+    net.cpu().load_state_dict(progress.best_state)
+    history = progress.history
+    selected = history[progress.best_epoch - 1]
+    return {"examples_per_epoch": per_pass * options.masks_per_deck, "history": history,
+            "optimizer_steps": history[-1]["optimizer_steps"], "epochs": len(history),
+            "stop_reason": "early_stopping" if progress.stale >= patience else "max_epochs",
+            "best_epoch": progress.best_epoch, "best_val_loss": min(row["val_loss"] for row in history),
+            "selected_val_loss": selected["val_loss"], "best_score": selected[options.monitor],
+            "device": str(dev), "train_time_s": round(sum(r["train_s"] + r["validation_s"]
+                                                         for r in history), 3)}

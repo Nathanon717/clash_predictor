@@ -8,6 +8,7 @@ TASK_VERSION = 2
 TASKS = ("loo", "multilabel")
 EVO_MODES = ("default", "ignore", "both")
 EVAL_SEED = 0
+EVAL_DRAWS = 3
 
 
 def check_mode(mode):

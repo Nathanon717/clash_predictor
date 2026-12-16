@@ -77,9 +77,8 @@ python exp.py sweep --dataset replay.json.gz --vocab dataset --split time --task
 python exp.py benchmark --dataset replay.json.gz --manifest fixed.json --model net models/partial-11.pt --model net models/partial-22.pt --model net models/partial-33.pt --compare hybrid/net net --out validation.json
 ```
 
-- `benchmark` and `sweep` default to validation. For compatibility `run` and
-  `eval` still default to test. Use `run --evaluate validation` and
-  `eval --partition validation` during development. Lock the candidate,
+- `benchmark`, `run` and `sweep` default to validation. Standalone `eval` still
+  defaults to test. Use `eval --partition validation` during development. Lock the candidate,
   reference, seeds and minimum worthwhile gain before the final
   `benchmark --partition test`. Record the code revision and environment.
   Manifests and output files use new paths. Without `--out`, stdout carries
