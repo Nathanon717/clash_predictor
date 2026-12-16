@@ -5,7 +5,7 @@ __pycache__/
 data/datasets/*.json.gz
 data/datasets/historical/
 data/datasets/observations/
-data/datasets/observations/
+data/datasets/audit-*/
 models/*.pkl
 models/*.pt
 models/*.meta.json
