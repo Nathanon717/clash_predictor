@@ -17,9 +17,11 @@ def unsupported_tokens(cards, tower, evo_mode, vocabulary):
     return vocabulary.unsupported(cards, tower)
 
 
-def validate_partial(cards, tower):
+def validate_partial(cards, tower, *, allow_missing_tower=False):
     if not distinct_cards(cards, 1, 7):
         raise ValueError("Provide 1 to 7 distinct playing cards")
+    if tower is None and allow_missing_tower:
+        return
     if not isinstance(tower, str) or not tower.strip():
         raise ValueError("Provide one tower troop")
 
@@ -101,6 +103,8 @@ class PackedDecks:
 
     def __init__(self, decks, evo_mode, vocabulary, *, allow_empty=False):
         _check_projection(decks, vocabulary, evo_mode)
+        self.vocabulary = vocabulary
+        self.evo_mode = evo_mode
         self.labels = LabelSpace(vocabulary, evo_mode)
         self.size = vocabulary.size
         self.n_input = self.invalid = 0

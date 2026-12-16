@@ -15,7 +15,7 @@ from clash_predictor.experiments.references import References
 from clash_predictor.prediction.inference import score_encoded_contexts
 from clash_predictor.vocab import mapping_digest, vocabulary_from_metadata
 
-BASELINES = ("popular", "tower", "retrieval")
+BASELINES = ("popular", "tower", "retrieval", "retrieval_tower")
 
 
 def _spec(partition, vocabulary, exhaustive):
@@ -57,7 +57,7 @@ def _load_models(paths, partition, train, vocabulary):
     models, configs, checkpoints = {}, {}, []
     for label, path in paths:
         if not label or label in BASELINES or label.startswith("hybrid/"):
-            raise ValueError("choose a unique method name outside popular, tower, retrieval and hybrid/")
+            raise ValueError("choose a unique method name outside popular, tower, retrieval, retrieval_tower and hybrid/")
         from clash_predictor.models import load_model
         model = load_model(path)
         meta = model.meta
@@ -135,8 +135,8 @@ class _Run:
         self.recalls = np.empty((n, 7))
         self.routes = {r: np.zeros((2, 2)) for r in REVEALS}
 
-    def add(self, r, rows, scores, y, vocab, matched, calibrate):
-        recall = self.metrics[r].add(scores, y, vocab, calibrate=calibrate)
+    def add(self, r, rows, scores, y, vocab, matched, calibrate, support=None):
+        recall = self.metrics[r].add(scores, y, vocab, calibrate=calibrate, support=support)
         self.recalls[rows, r - 1] = recall.reshape(rows.stop - rows.start, -1).mean(axis=1)
         for i, mask in enumerate((matched, ~matched)):
             self.routes[r][i] += (mask.sum(), recall[mask].sum())
@@ -172,11 +172,12 @@ def _score(view, mode, vocabulary, train, models, runs, exhaustive):
         offset = rows.stop
         for r, x, y in masks.contexts(packed):
             digests[r].update(np.ascontiguousarray(np.column_stack((x, y)), dtype="<u4"))
-            baselines = refs.score(x)
+            baselines, support = refs.score(x, with_support=True)
             retrieval = baselines["retrieval"]
-            matched = retrieval.any(axis=1)
+            matched = support["retrieval"] > 0
             for name, scores in baselines.items():
-                runs[name, None].add(r, rows, scores, y, vocabulary, matched, True)
+                route = support[name] > 0 if name in support else matched
+                runs[name, None].add(r, rows, scores, y, vocabulary, route, True, support.get(name))
             for (name, seed), model in models.items():
                 scores = score_encoded_contexts(model, model.labels.add_extras(x))
                 calibrate = r == 7 or model.meta["task"] == "multilabel"
@@ -192,12 +193,19 @@ def benchmark(corpus, manifest, *, fold="validation", paths=(), compare=None):
     spec, parts, vocab, exhaustive = replay(manifest, corpus)
     partition = spec["partition"]
     mode = "ignore" if partition["settings"]["evo_mode"] == "ignore" else "default"
+    # Corpus collapses replay IDs before splitting. Verify disjoint source rows
+    # without sorting or retaining another copy of the training observations.
+    in_train = np.zeros(len(corpus.data), dtype=bool)
+    in_train[parts["train"].indices] = True
+    if in_train[parts[fold].indices].any():
+        raise ValueError("retrieval training and held-out partitions share observations")
     train = PackedDecks(parts["train"], mode, vocab)
     held = PackedDecks(parts[fold], mode, vocab)
     models, checkpoints = _load_models(paths, partition, train, vocab)
-    keys = [(name, None) for name in BASELINES]
+    keys = [(name, None) for name in BASELINES if name != "retrieval_tower"]
     for name, seed in models:
         keys.extend([(name, seed), ("hybrid/" + name, seed)])
+    keys.append(("retrieval_tower", None))  # Preserve older result positions.
     if compare:
         if len(compare) != 2 or len(set(compare)) != 2 or not set(compare) <= {name for name, _ in keys}:
             raise ValueError("--compare requires two distinct benchmark method names")

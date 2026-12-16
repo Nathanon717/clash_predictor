@@ -56,7 +56,10 @@ def check_deck_rows(meta, count, digest):
 
 def dataset_path(name):
     p = Path(name)
-    return p if p.is_absolute() or p.exists() else Path(DATASET_DIR) / name
+    root = Path(DATASET_DIR)
+    if p.is_absolute() or p.is_relative_to(root) or p.exists():
+        return p
+    return root / p
 
 
 def iter_decks(name, vocabulary=PINNED_VOCAB):

@@ -248,3 +248,29 @@ class PopulationCoverage:
             "battle_from": _utc(self.start), "battle_to": _utc(self.end),
             "missing_fields": dict(self.missing),
         }
+
+
+def _trophy_summary(histogram):
+    counts = sorted((int(key), n) for key, n in histogram.items())
+    total = sum(n for _, n in counts)
+    if not total:
+        return {"count": 0}
+    summary, seen, marks = {"count": total, "min": counts[0][0]}, 0, iter((0.1, 0.5, 0.9))
+    mark = next(marks)
+    for value, n in counts:
+        seen += n
+        while mark is not None and seen >= mark * total:
+            summary[{0.1: "p10", 0.5: "median", 0.9: "p90"}[mark]] = value
+            mark = next(marks, None)
+    summary["max"] = counts[-1][0]
+    return summary
+
+
+def printable(report):
+    """Replace per-trophy histograms with quantiles; saved metadata keeps the full histograms."""
+    if isinstance(report, dict):
+        return {key: _trophy_summary(value) if key == "starting_trophies" and isinstance(value, dict)
+                else printable(value) for key, value in report.items()}
+    if isinstance(report, list):
+        return [printable(value) for value in report]
+    return report

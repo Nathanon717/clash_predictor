@@ -8,7 +8,8 @@ import os
 DATA_DIR = "data"
 DATASET_DIR = "data/datasets"
 MODEL_DIR = "models"
-RESULTS_LOG = "experiments/results.jsonl"
+LEGACY_RESULTS_LOG = "experiments/results.jsonl"
+RESULTS_LOG = "experiments/local.jsonl"
 
 # BFS crawl seed (any player tag, including the leading '#').
 DEFAULT_SEED_TAG = "#Q2J09JUCC"
@@ -18,14 +19,13 @@ DEFAULT_SEED_TAG = "#Q2J09JUCC"
 API_BASE = "https://proxy.royaleapi.dev/v1"
 
 
-def get_api_key():
+def get_api_key() -> str:
     key = os.environ.get("CR_API_KEY")
-    if key:
-        return key.strip()
-    try:
-        from secret import API_KEY
-        return API_KEY.strip()
-    except Exception:
-        raise RuntimeError(
-            "No API key. Set CR_API_KEY env var or create secret.py with API_KEY = '...'"
-        )
+    if key is None:
+        try:
+            from secret import API_KEY as key
+        except (ImportError, SyntaxError, OSError):
+            raise RuntimeError("Set CR_API_KEY or configure API_KEY in secret.py") from None
+    if not isinstance(key, str) or key.strip() in ("", "..."):
+        raise RuntimeError("Set a non-empty CR_API_KEY or configure API_KEY in secret.py")
+    return key.strip()

@@ -6,7 +6,7 @@ torch = pytest.importorskip("torch")
 from clash_predictor.data import dataset as datamod
 from clash_predictor.experiments import evaluation as evalmod
 from clash_predictor.vocab import vocab_size, vocab_hash
-from tests.test_pipeline import make_decks
+from tests.decks import make_decks
 
 
 def test_torch_train_eval_save_load(tmp_path):

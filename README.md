@@ -10,8 +10,41 @@ a subset approximates the information available during a game. The logs do
 not establish which cards the opponent played first.
 
 This is an agent-first repo — there's no UI. Everything runs from the shell, and
-every training run appends a record to `experiments/results.jsonl` so results
-accumulate and stay comparable.
+training attempts append start and terminal events to `experiments/local.jsonl`.
+See [experiment management](docs/experiment_management.md) for JSON configurations,
+sweep recovery, seed summaries, artifact checks and historical evidence.
+
+## First run from a fresh checkout
+
+Use Python 3.10+ from the repository root. Start with a virtual environment.
+
+```sh
+python -m venv .venv
+```
+
+Activate it with `.\.venv\Scripts\Activate.ps1` in PowerShell,
+or `source .venv/bin/activate` in Bash on Linux or macOS. Then run
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pip check
+python smoke.py
+python exp.py --help
+python -m pytest
+```
+
+The smoke check generates 40 synthetic decks, trains on CPU, verifies the
+checkpoint, compares validation scores and tries both prediction routes. It
+removes its temporary files. No API key, network, GPU or historical artifacts
+are needed after installation. The scores say nothing about model quality.
+
+For runtime only, install `requirements.txt`. To choose a particular CPU or
+CUDA build, install the matching PyTorch wheel first. Training uses CUDA
+when available unless you pass `--device cpu`.
+
+The examples below assume local research files. See the [developer guide](docs/developer_experience_and_integration.md)
+for file locations, troubleshooting and the first real experiment. To obtain
+data, [collect observations](#collect-and-resume-a-crawl) or use a saved export.
 
 ## Predict from a partial deck
 
@@ -23,10 +56,16 @@ python exp.py predict --seen Knight Zap --tower "Tower Princess"
 ```
 
 With a dataset, prediction streams decks containing every revealed card. Each
-score is the fraction of matching decks containing that candidate. Repeated
-battles count toward frequency. The CLI counts replayed matching IDs once.
-Tower troop only affects model inference. For evaluation build the retrieval
-pool with `exp.py split --train-out` using the run's partition settings.
+score is the fraction of matching observations containing that candidate.
+Different battles with the same build each vote. Replays of an ID count once.
+Towers pool by default. Add `--exact-tower` to require the observed tower,
+`--details` for match and candidate counts on stderr, and `--model none`
+to see abstentions without loading a checkpoint. A single match gives every
+hidden card 100% empirical frequency. Treat small samples with caution.
+
+For evaluation use `exp.py benchmark` or export only training observations
+with `exp.py split --train-out`. See the [retrieval guide](docs/retrieval.md)
+for reusable indexed queries, matching rules, validation results and limits.
 
 Without a match or a dataset, the default local router uses the original
 multi-label model for 1 to 6 revealed cards and the single-label model for 7.
@@ -38,6 +77,12 @@ unsupported card or tower names. Scores exclude revealed cards and their variant
 A plain card name means the base token in exact mode. Use a model trained with
 `--evo ignore` when you only know base identities. A retrieval pool exported
 by `split --evo ignore --train-out` also matches and returns base names.
+
+For repeated queries use the [prediction API](docs/inference_and_hybrid_prediction.md).
+Add `--last-card-model PATH` to specialize the seven-reveal fallback and
+`--json` for ranked scores, support, score meaning and warnings. Omit
+`--tower` only for pooled dataset retrieval. A miss then returns no guesses.
+Ranking-only weights print as decimals.
 
 ## Train and compare the two tasks
 
@@ -102,7 +147,7 @@ python exp.py benchmark --dataset replay.json.gz --manifest fixed.json --model l
 ```
 
 This scores the checkpoints above, both retrieval-first hybrids, exact
-retrieval and two popularity baselines on identical validation contexts.
+retrieval with pooled and exact towers, and two popularity baselines on identical validation contexts.
 Repeat `--model NAME PATH` under the same name for multiple training seeds.
 Omit models to run the baselines alone. For small datasets, add
 `--exhaustive` to `split` to use all 254 reveal subsets per deck.
@@ -112,6 +157,9 @@ test procedure. [Research ideas](docs/evaluation_and_benchmarking_ideas.md)
 are separate.
 
 ## Local research files
+
+These directories describe the original research machine. Git contains the
+code, pinned vocabulary, manifests and notebook. The archives are optional.
 
 - `data/datasets/` holds current datasets. The nine January and March 2026
   datasets live in `data/datasets/historical/`. Pass a path such as `historical/1million.json.gz`
@@ -124,7 +172,7 @@ are separate.
   [Research ideas](docs/dataset_engineering_ideas.md) are separate.
 - [Research notebook](docs/research.md) records the original experiments.
   Historical scores used different splits and vocabularies. Keep them separate
-  from new runs in `experiments/results.jsonl`.
+  from new runs in `experiments/local.jsonl`.
 - `experiments/historical/` contains CLI logs, CSVs, web experiment records,
   evaluation notes and offline W&B runs. Data, models, logs and credentials
   stay local and are excluded from Git.
@@ -147,19 +195,12 @@ Here the true eighth card was in the five-card shortlist about half the time.
 Current `robust@k` scores give the fraction of all hidden cards in the top
 five after `k` reveals, averaged over masks.
 
-## Setup
-
-Python 3.10 or later with PyTorch (tested on 3.10.5 with `torch 2.5.1+cu121`).
-Training uses CUDA when available. Choose `--device cpu` to force a CPU run.
-
-```bash
-pip install -r requirements.txt
-```
+## Credentials and local data
 
 Collection needs a Clash Royale API key — set `CR_API_KEY` in the environment,
 or copy `secret.example.py` to `secret.py` (git-ignored) and fill it in.
-Requests go through the `proxy.royaleapi.dev` proxy, whose IP is whitelisted
-on the developer key, so collection works from any machine.
+Requests go through `proxy.royaleapi.dev`. Your key must allow the proxy IP.
+Use `python exp.py diagnose` to check live access before collecting.
 Training and evaluation need no key.
 
 Datasets (`data/datasets/*.json.gz`) and trained models (`models/*`) are
@@ -434,7 +475,8 @@ out base sets. `--split-seed` controls partitioning independently of `--seed`.
 only. `--weighting` accepts `frequency`, `unique`, `player-deck` or `player`.
 Sweeps rank validation by mean recall for both tasks, or top-1 with
 `--last-only`. The results list defaults to mean recall. Use `--sort top1`
-to browse older last-card runs.
+to browse older last-card runs. The list groups compatible protocols and leaves
+historical results unranked. Use `history --json` for the local evidence index.
 Single runs now score validation by default. Use `run --evaluate test` to
 request the previous behavior. New checkpoints replay the original partition in
 `eval`. Use `--external` for a separate, ID-disjoint file. See the
@@ -447,8 +489,10 @@ python exp.py run   --dataset ranked_100k.json.gz --backend torch --embed 128 --
 python exp.py run   --dataset ranked_100k.json.gz --backend transformer --embed 128 --heads 4 --layers 3 --save t1.pt
 python exp.py sweep --dataset ranked_100k.json.gz --evo default,ignore,both --hidden "512,128|1024,256"
 python exp.py list  --sort top1
-python exp.py show  <run_id>
-python exp.py eval  --model models/m1.pt --dataset ranked_100k.json.gz
+python exp.py show  <run_id> --verify
+python exp.py list --sweep <sweep_id> --summary
+python exp.py replay <run_id>
+python exp.py eval  --model models/m1.pt --dataset ranked_100k.json.gz --partition validation --json
 python exp.py datasets
 python exp.py models
 ```

@@ -1,0 +1,14 @@
+{
+  "dataset": "broad_20261216_levels.json.gz",
+  "vocab": "dataset",
+  "task": "multilabel",
+  "hidden": "256,128",
+  "lr": "0.001,0.0003",
+  "masks-per-deck": 8,
+  "max-iter": 30,
+  "seed": "42,43,44",
+  "split-seed": 42,
+  "deterministic": true,
+  "tag": "mlp-rate-v1",
+  "save": "mlp-rate-v1/net-{index}.pt"
+}

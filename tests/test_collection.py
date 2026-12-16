@@ -787,7 +787,8 @@ def test_collect_and_prepare_select_the_same_battle_populations(
         assert replay_meta["selection_rejections"] == rejected
         _, source_meta = dataset.load_dataset(stats["source_path"], with_meta=True)
         for key in ("population_filters", "population_coverage"):
-            assert source_meta[key] == live_meta[key] == replay_meta[key] == stats[key]
+            assert source_meta[key] == live_meta[key] == replay_meta[key]
+            assert population.printable(live_meta[key]) == stats[key]
         assert len(clock) == 2 * (i + 1)
 
     code, output = experiment("prepare", "--source", broad_source, "--out", tmp_path / "date.gz",

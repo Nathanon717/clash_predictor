@@ -90,6 +90,9 @@ class Work:
         for batch in self.observation_batches():
             yield from batch
 
+    def baseline_count(self):
+        return self.db.execute("SELECT count(*) FROM baseline").fetchone()[0]
+
     def baseline(self):
         for payload, in self.db.execute("SELECT payload FROM baseline ORDER BY seq"):
             yield json.loads(payload)

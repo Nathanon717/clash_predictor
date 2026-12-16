@@ -290,7 +290,7 @@ def _partition(n, groups, strategy, seed, val_frac, test_frac):
     return np.split(order, [cuts[left], cuts[right]])
 
 
-def export_training(source, train, manifest, output):
+def export_training(source, train, manifest, output, *, vocabulary=None):
     """Preserve original metadata fields on each row and verify the second pass."""
     from contextlib import closing
     import sqlite3
@@ -315,6 +315,8 @@ def export_training(source, train, manifest, output):
 
     meta = {k: train.corpus.meta[k] for k in ("vocab_hash", "mapping", "mapping_sha256")
             if k in train.corpus.meta}
+    if vocabulary is not None:
+        meta.update(vocabulary.metadata())
     with closing(sqlite3.connect("")) as db:
         stage = TrainingStage(db, deduplicate=False)
         stage.add(selected())

@@ -14,8 +14,7 @@ from clash_predictor.experiments.benchmark import _configuration
 from clash_predictor.models import TrainingOptions, train_torch, train_transformer
 from clash_predictor.models import training
 from clash_predictor.models.mlp import _build_net
-from tests.test_encoding import DECK, VOCAB
-from tests.test_pipeline import make_decks
+from tests.decks import DECK, VOCAB, make_decks
 
 
 def test_schedule_endpoints_and_decay_groups():

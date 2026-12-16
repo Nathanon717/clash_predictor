@@ -12,18 +12,23 @@ from clash_predictor.vocab import mapping_digest, resolve_model_vocabulary
 from .base import MODEL_VERSION
 
 
-def _atomic_write(path, write):
+def _atomic_write(path, write, *, replace=True):
     file = NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(file.name)
     try:
         with file:
             write(file)
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            # Publish a complete file exclusively. A competing writer cannot
+            # replace an existing checkpoint between the check and publication.
+            os.link(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def save_checkpoint(model, path):
+def save_checkpoint(model, path, *, replace=True):
     path = Path(path)
     if path.suffix.lower() != ".pt":
         raise ValueError("use a .pt file for a model checkpoint")
@@ -33,8 +38,8 @@ def save_checkpoint(model, path):
     state = {k: v.cpu() for k, v in model.net.state_dict().items()}
     _check_weights(state)
     payload = {"state_dict": state, "meta": meta, "meta_sha256": mapping_digest(meta)}
-    _atomic_write(path, lambda f: torch.save(payload, f))
-    _atomic_write(path.with_suffix(".meta.json"), lambda f: f.write(raw.encode("utf-8")))
+    _atomic_write(path, lambda f: torch.save(payload, f), replace=replace)
+    _atomic_write(path.with_suffix(".meta.json"), lambda f: f.write(raw.encode("utf-8")), replace=replace)
     return path
 
 

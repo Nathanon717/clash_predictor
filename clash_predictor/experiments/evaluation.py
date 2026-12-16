@@ -7,26 +7,11 @@ import numpy as np
 from clash_predictor.data.encoding import PackedDecks
 from clash_predictor.data.splitting import DeckView
 from clash_predictor.data.task import EVAL_DRAWS as DRAWS, EVAL_SEED, model_mode
-from clash_predictor.prediction.inference import score_encoded_contexts
+from clash_predictor.prediction.inference import rank_scores as _rank, score_encoded_contexts
 from clash_predictor.vocab import Vocabulary
 
 EVALUATION_VERSION = 1
 REVEALS = range(1, 8)
-
-
-def _rank(probs, k, vocabulary=None):
-    """Match predict's descending score, alphabetical ties and positive scores only."""
-    width = min(k, probs.shape[1])
-    order = (np.argsort(vocabulary.tokens) if isinstance(vocabulary, Vocabulary)
-             else np.arange(probs.shape[1]))
-    scores = np.ascontiguousarray(probs[:, order])
-    rows = np.arange(len(scores))
-    ranked = np.empty((len(scores), width), dtype=np.int64)
-    for i in range(width):
-        best = scores.argmax(axis=1)
-        ranked[:, i] = np.where(scores[rows, best] > 0, order[best], -1)
-        scores[rows, best] = 0
-    return ranked
 
 
 def basic_metrics(model, test_decks, evo_mode=None):
@@ -92,6 +77,8 @@ class RevealMetrics:
         if type(bins) is not int or bins < 1:
             raise ValueError("bins must be positive")
         self.h = 8 - reveals
+        self.support = {}
+        self.reachable = 0
         self.n = self.matched = self.answered = 0
         self.hits = dict.fromkeys((1, 3, 5), 0)
         self.any_hit = self.hits.copy()
@@ -101,7 +88,7 @@ class RevealMetrics:
         self.success = np.zeros(bins)
         self.squared_error = self.inclusion_error = self.predicted_count = 0.
 
-    def add(self, probs, targets, vocabulary, *, calibrate):
+    def add(self, probs, targets, vocabulary, *, calibrate, support=None):
         """Return recall@H per context for paired comparisons and population slices."""
         if (probs.ndim != 2 or not probs.size or targets.shape != (len(probs), self.h)
                 or (isinstance(vocabulary, Vocabulary) and probs.shape[1] != vocabulary.size)
@@ -119,6 +106,17 @@ class RevealMetrics:
             self.any_hit[k] += int(correct[:, :k].any(axis=1).sum())
         answered = ranked[:, 0] >= 0
         self.answered += int(answered.sum())
+        if support is not None:
+            if support.shape != answered.shape or np.any((support > 0) != answered):
+                raise ValueError("retrieval support disagrees with answers")
+            self.reachable += int(np.count_nonzero(np.take_along_axis(probs, targets, axis=1)))
+            buckets = np.searchsorted([1, 2, 10, 100], support, side="right")
+            confidence = probs.max(axis=1)
+            for i, label in enumerate(("miss", "1", "2-9", "10-99", "100+")):
+                mask = buckets == i
+                totals = self.support.setdefault(label, np.zeros(4))
+                totals += (mask.sum(), matched[mask].sum(), correct[mask, 0].sum(),
+                           confidence[mask].sum())
         if calibrate:
             # Abstentions have no stated confidence. Ranking still counts them as misses.
             p = probs.max(axis=1)[answered].astype(float)
@@ -150,6 +148,14 @@ class RevealMetrics:
                  brier=self.squared_error / count if count else None,
                  inclusion_brier=self.inclusion_error / count if count else None,
                  predicted_count=self.predicted_count / count if count else None)
+        if self.support:
+            m["candidate_recall"] = self.reachable / (n * self.h)
+            m["by_support"] = {
+                label: dict(contexts=int(total), recall_at_hidden=float(hits / (total * self.h)),
+                            top1=float(success / total),
+                            confidence=float(score / total) if label != "miss" else None)
+                for label, (total, hits, success, score) in self.support.items() if total
+            }
         if reliability and count:
             m["reliability"] = [
                 dict(bin=i, count=int(c), accuracy=float(self.success[i] / c),

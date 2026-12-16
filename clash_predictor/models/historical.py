@@ -10,7 +10,7 @@ from clash_predictor.vocab import Vocabulary
 from .checkpoint import read_weights, restore_network
 from .mlp import TorchModel
 
-HISTORY = Path("models/historical/cli")
+HISTORY = Path(__file__).resolve().parents[2] / "models/historical/cli"
 CE = "data-volume_20260328_114520_r0_200k.pt"
 ML = "ml_ml-mask-dist_20260329_124342_r0_low-k.pt"
 TOWERS = frozenset({"Cannoneer", "Dagger Duchess", "Royal Chef", "Tower Princess"})
@@ -48,9 +48,15 @@ def _load(directory, name):
     return TorchModel(restore_network(TorchModel, meta, vocab.size, state), meta)
 
 
-def historical_scores(cards, tower):
+def historical_model(reveals):
     """The original router uses CE only with seven reveals."""
+    if type(reveals) is not int or not 1 <= reveals <= 7:
+        raise ValueError("expected 1 to 7 reveals")
+    return _load(HISTORY.resolve(), CE if reveals == 7 else ML)
+
+
+def historical_scores(cards, tower):
     validate_partial(cards, tower)
-    model = _load(HISTORY.resolve(), CE if len(cards) == 7 else ML)
+    model = historical_model(len(cards))
     scores = model.score_partial([{"cards": cards, "tower_troop": tower}])[0]
     return {t: float(p) for t, p in zip(model.vocabulary.tokens, scores) if t not in TOWERS}

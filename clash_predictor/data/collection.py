@@ -839,10 +839,10 @@ def add_seed_arguments(ap):
 
 def main():
     if sys.argv[1:2] == ["diagnose"]:
-        ap = argparse.ArgumentParser(description="Check credentials, catalogue and candidate logs")
+        ap = argparse.ArgumentParser(allow_abbrev=False, description="Check credentials, catalogue and candidate logs")
         add_seed_arguments(ap)
         return diagnose(ap.parse_args(sys.argv[2:]))
-    ap = argparse.ArgumentParser(description="BFS crawl the Clash Royale API for opponent decks")
+    ap = argparse.ArgumentParser(allow_abbrev=False, description="BFS crawl the Clash Royale API for opponent decks")
     ap.epilog = "Use %(prog)s diagnose to check credentials and seeds without creating a dataset."
     add_arguments(ap)
     return run(ap.parse_args())
@@ -865,7 +865,7 @@ def diagnose(args):
         code = 0
     else:
         code = EXIT_CODES[stats["status"]]
-    print(json.dumps(stats, indent=2))
+    print(json.dumps(population.printable(stats), indent=2))
     return code
 
 
@@ -1013,6 +1013,36 @@ def _start_run(work, path, args, selection, previous):
     return config
 
 
+class ExportProgress:
+    """Report a long export phase on stderr; stdout carries only the final JSON report."""
+
+    def __init__(self, label, total, every=100_000):
+        self.label, self.total, self.every = label, total, every
+        self.count, self.next = 0, every
+        self.started = time.monotonic()
+        print(f"{label}: 0/{total:,}", file=sys.stderr, flush=True)
+
+    def advance(self, n=1):
+        self.count += n
+        if self.count >= self.next:
+            elapsed = max(time.monotonic() - self.started, 0.001)
+            share = f" ({self.count / self.total:.0%})" if self.total else ""
+            print(f"{self.label}: {self.count:,}/{self.total:,}{share}, {self.count / elapsed:,.0f}/s",
+                  file=sys.stderr, flush=True)
+            self.next = (self.count // self.every + 1) * self.every
+
+    def wrap(self, rows, finish=True):
+        for row in rows:
+            self.advance()
+            yield row
+        if finish:
+            self.done()
+
+    def done(self):
+        print(f"{self.label}: {self.count:,} done in {time.monotonic() - self.started:,.0f}s",
+              file=sys.stderr, flush=True)
+
+
 def _projection(snapshot, baseline):
     """Choose the training projection: the current catalogue, grown over any catalogue baseline."""
     policy = baseline["policy"] if baseline else ("levels" if snapshot else "legacy")
@@ -1031,8 +1061,10 @@ def _stage_projection(work, snapshot, deduplicate, mapping, variant_policy, name
     digest = hashlib.sha256()
     excluded, coverage = Counter(), Counter()
     projected = 0
-    stage.add(work.baseline())
+    progress = ExportProgress("Projecting training rows", work.baseline_count() + work.accepted)
+    stage.add(progress.wrap(work.baseline(), finish=False))
     for batch in work.observation_batches():
+        progress.advance(len(batch))
         for observation in batch:
             digest.update(canonical_source_line(observation))
         rows, omitted, counts = project_observations(
@@ -1041,6 +1073,7 @@ def _stage_projection(work, snapshot, deduplicate, mapping, variant_policy, name
         excluded.update(omitted)
         coverage.update(counts)
         stage.add(rows)
+    progress.done()
     return stage, digest.hexdigest(), projected, dict(excluded), dict(coverage)
 
 
@@ -1073,7 +1106,8 @@ def _publish(work, path, config, stats, snapshot):
         )
         if not source.exists():
             try:
-                save_dataset(work.observations(), source,
+                rows = ExportProgress("Writing raw observations", work.accepted).wrap(work.observations())
+                save_dataset(rows, source,
                              meta={**run_meta, "crawl_stats": stats}, replace=False)
             except OSError:
                 stats.update(status="output_error", error="could not publish source observations")
@@ -1099,7 +1133,8 @@ def _publish(work, path, config, stats, snapshot):
             "extension_warnings": config["warnings"],
         }
         try:
-            save_dataset(stage.rows(), path, meta=meta, replace=_check_destination(path, config))
+            rows = ExportProgress("Writing training dataset", saved).wrap(stage.rows())
+            save_dataset(rows, path, meta=meta, replace=_check_destination(path, config))
         except OSError:
             stats.update(status="output_error", error="could not publish dataset", saved=0)
 
@@ -1137,7 +1172,7 @@ def run(args):
         stats = {"status": "interrupted", "saved": 0, "path": str(path)}
     except (OSError, EOFError, ValueError, sqlite3.Error) as error:
         stats = {"status": "output_error", "error": str(error), "saved": 0, "path": str(path)}
-    print(json.dumps(stats, indent=2))
+    print(json.dumps(population.printable(stats), indent=2))
     return EXIT_CODES[stats["status"]]
 
 

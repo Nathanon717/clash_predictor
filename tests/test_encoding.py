@@ -14,22 +14,11 @@ from clash_predictor.experiments import evaluation
 from clash_predictor.prediction.inference import score_partial
 from clash_predictor.prediction.retrieval import predict
 from clash_predictor.vocab import Vocabulary, strip_evo
-
-
-CARDS = ["Evo[2] A", "Evo B", "C", "D", "E", "F", "G", "H"]
-DECK = {"cards": CARDS, "tower_troop": "West"}
-TOKENS = list("ABCDEFGHI") + ["Evo A", "Evo[2] A", "Evo B", "Evo C"]
-VOCAB = Vocabulary({"tokens": ["East", *reversed(TOKENS), "West"],
-                    "tower_troops": ["West", "East"], "playable_tokens": TOKENS,
-                    "variant_policy": "levels"})
+from tests.decks import CARDS, DECK, TOKENS, VOCAB, partial
 
 
 def names(row, vocab=VOCAB):
     return [vocab.tokens[i] for i in row if i != vocab.size]
-
-
-def partial(cards):
-    return {"cards": cards, "tower_troop": "West"}
 
 
 @pytest.mark.parametrize("mode", ["default", "both", "ignore"])

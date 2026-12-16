@@ -72,6 +72,36 @@ def test_exhaustive_masks_are_the_254_distinct_proper_subsets():
         np.testing.assert_array_equal(y, alt_y)
 
 
+def test_candidate_ceiling_support_and_top_confidence():
+    metric = evaluation.RevealMetrics(6)
+    scores = np.array([[1., 1., 0., 0.], [1., .5, .5, 0.], [0., 0., 0., 0.]])
+    targets = np.array([[1, 2], [0, 2], [2, 3]])
+    for _ in range(2):
+        metric.add(scores, targets, None, calibrate=True, support=np.array([1, 2, 0]))
+    row = metric.report()
+    assert row["candidate_recall"] == .5
+    assert row["recall_at_hidden"] == 1/3
+    assert row["by_support"]["1"] == dict(contexts=2, recall_at_hidden=.5, top1=0., confidence=1.)
+    assert row["by_support"]["miss"]["confidence"] is None
+    assert row["by_support"]["2-9"]["top1"] == 1.
+
+
+def test_retrieval_routes_exclude_held_tower_and_replay(tmp_path):
+    rows = [dict(deck(tower="U" if 14 <= i < 16 else "T"),
+                 id=f"#P{i}_20260101T0000{i:02d}.000Z") for i in range(20)]
+    corpus = Corpus([*rows, rows[14]])
+    _, partition = corpus.partition()
+    path = tmp_path / "manifest.json"
+    freeze(path, partition, VOCAB, False)
+    report = benchmark(corpus, path, compare=("retrieval_tower", "retrieval"))
+    by_name = {r["method"]: r for r in report["results"]}
+    assert by_name["retrieval"]["mean_recall"] == 1
+    assert by_name["retrieval_tower"]["mean_recall"] == 0
+    for row in by_name["retrieval_tower"]["by_reveal"].values():
+        assert row["miss"]["contexts"] == row["contexts"]
+        assert row["candidate_recall"] == row["coverage"] == 0
+
+
 @pytest.mark.parametrize("mode", ["default", "ignore"])
 def test_index_matches_live_frequencies_across_variants_towers_and_misses(mode):
     # Cross multiple bitmap bytes with repeated training observations.
@@ -217,5 +247,6 @@ def test_cli_sweep_replay_hybrid_routes_and_incompatible_runs(tmp_path, monkeypa
     assert "identical" in cmd(*two, "--model", "other", tmp_path / "m1.pt",
                               "--compare", "net", "other", fail=True)
     for extra in (["--evo", "ignore"], ["--sample", 10], ["--split", "random"]):
-        cmd("run", *fit, *extra, "--save", "bad.pt", "--evaluate", "validation")
-        assert "differs" in cmd(*base, "--model", "bad", tmp_path / "bad.pt", fail=True)
+        bad = extra[0][2:] + "-bad.pt"
+        cmd("run", *fit, *extra, "--save", bad, "--evaluate", "validation")
+        assert "differs" in cmd(*base, "--model", "bad", tmp_path / bad, fail=True)

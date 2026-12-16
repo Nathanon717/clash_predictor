@@ -155,11 +155,11 @@ def test_cli_uses_prepared_mapping_for_retrieval_and_opt_in_training(tmp_path, m
     assert cli.main() is None
     assert capsys.readouterr().out.startswith("retrieval\n")
 
-    records = []
-    monkeypatch.setattr(training, "log_result", records.append)
+    monkeypatch.setattr(training, "RESULTS_LOG", tmp_path / "runs.jsonl")
     monkeypatch.setattr(sys, "argv", ["exp.py", "run", "--dataset", str(path), "--vocab", "dataset",
                                     "--backend", "torch", "--hidden", "8", "--max-iter", "1"])
     assert cli.main() is None
+    records = training.read_results()
     assert len(records) == 1
     assert records[0]["mapping"] == vocabulary.export()
     assert records[0]["evaluated"] == "validation"

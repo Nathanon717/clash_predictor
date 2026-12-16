@@ -118,12 +118,13 @@ as misses, including every slot on a retrieval abstention.
 | `popular` | Training fraction containing the token, suppressing revealed families |
 | `tower` | Same fraction within the observed tower, backing off to global popularity for an unseen tower |
 | `retrieval` | Fraction among training decks containing every revealed token, pooling towers as in live prediction. Abstain on a miss |
+| `retrieval_tower` | Require the same tower as well as every revealed token. Abstain on a miss |
 | `NAME` | The checkpoint's own legal scores on every context |
 | `hybrid/NAME` | Retrieval on any match, otherwise the checkpoint. No filling short retrieval lists |
 
 The retrieval index uses posting lists, packed membership bits and bounded
 caches. It preserves one vote per selected training observation. A batch
-shares one retrieval result and one inference pass per checkpoint across
+shares pooled retrieval and one inference pass per checkpoint across
 all routes. Probability buffers are batch-sized. For paired analysis, each
 method and seed retains seven recall values per scored observation.
 
@@ -137,7 +138,9 @@ describe where the primary gain comes from.
 | `recall1/3/5` | Hits in K guesses divided by H. With seven hidden, recall@5 cannot exceed 5/7 |
 | `precision1/3/5` | Hits divided by K, including empty slots |
 | `coverage`, `answered`, `contexts` | Fraction answered, number answered and full denominator |
-| `match`, `miss` | Context counts and recall@H on the two retrieval routes for every method |
+| `match`, `miss` | Context counts and recall@H by pooled match status. Only `retrieval_tower` uses its own exact tower status |
+| `candidate_recall` | Hidden fraction with positive retrieval score, before ranking. Includes abstentions |
+| `by_support` | [Retrieval](retrieval.md) context counts, recall@H, top hit rate and mean top score by number of matching training observations |
 | `ece`, `reliability` | Top suggestion's count-weighted absolute gap between confidence and accuracy in ten equal-width bins. Bin 0 starts at 0, bin 9 includes 1 |
 | `brier` | Mean squared error of the top suggestion's confidence against its hit indicator |
 | `inclusion_brier` | Mean per-context **sum** of squared inclusion errors over tokens, including zero scores on hidden positives |

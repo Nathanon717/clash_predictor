@@ -1,26 +1,10 @@
-import random
-
 import numpy as np
 
 from clash_predictor.vocab import full_vocab, vocab_size, token_to_idx, idx_to_token, vocab_hash, strip_evo
 from clash_predictor.data import encoding as encode
 from clash_predictor.data import dataset as datamod
 from clash_predictor.experiments import evaluation as evalmod
-
-
-CARDS = [c for c in full_vocab if c not in {"Cannoneer", "Dagger Duchess", "Royal Chef",
-                                            "Tower Princess"} and not c.startswith("Evo ")]
-TOWERS = ["Cannoneer", "Dagger Duchess", "Royal Chef", "Tower Princess"]
-
-
-def make_decks(n, seed=0):
-    rng = random.Random(seed)
-    out = []
-    for i in range(n):
-        cards = rng.sample(CARDS, 8)
-        out.append({"id": f"#T{i}_x", "arena": "Test", "cards": cards,
-                    "tower_troop": rng.choice(TOWERS)})
-    return out
+from tests.decks import BASE_CARDS as CARDS, make_decks
 
 
 # --- vocab -----------------------------------------------------------------

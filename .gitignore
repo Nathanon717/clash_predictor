@@ -2,7 +2,6 @@ secret.py
 __pycache__/
 *.pyc
 .pytest_cache/
-data/datasets/*.json.gz
 data/datasets/historical/
 data/datasets/observations/
 data/datasets/audit-*/
@@ -22,3 +21,16 @@ experiments/historical/
 
 .collection/
 .dataset-*.tmp
+
+# Local experiments and developer tools
+/experiments/local.jsonl
+/experiments/local/
+/data/datasets/**/*.json.gz
+/.test-tmp/
+/.worktrees/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.env.*
+!.env.example

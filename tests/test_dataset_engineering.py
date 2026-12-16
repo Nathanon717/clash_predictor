@@ -13,7 +13,7 @@ from clash_predictor.data.splitting import Corpus, export_training
 from clash_predictor.experiments import evaluation, training
 from clash_predictor.models import load_model
 from clash_predictor.vocab import PINNED_VOCAB, strip_evo, vocabulary_from_metadata
-from tests.test_pipeline import make_decks
+from tests.decks import make_decks
 
 CARDS = ["Knight", "Zap", "P.E.K.K.A", "Fireball", "Arrows", "Miner", "Poison", "Witch"]
 TOWER = "Tower Princess"
@@ -266,6 +266,9 @@ def test_sweep_validation_and_checkpoint_replay(command, tmp_path):
     assert "shares 4" in command("eval", "--dataset", other, "--model", model, "--external", expected=1)
     dataset.save_dataset([{**d, "id": d["id"].replace("2026", "2027")} for d in data], other)
     assert "40 decks, external" in command("eval", "--dataset", other, "--model", model, "--external")
+    report = json.loads(command("eval", "--dataset", other, "--model", model, "--external", "--json"))
+    assert report["shared_players"] == 5 and report["metrics"]["n_scored_decks"] == 40
+    assert report["partition"] == "external, disjoint IDs"
     dataset.save_dataset(data[::-1], path)
     assert "differs" in command(*args, expected=1)
 
@@ -357,3 +360,17 @@ def test_direct_train_api_refuses_shared_validation_observations(tmp_path):
     path = tmp_path / "conflict.gz"
     dataset.save_dataset([*data, {**data[0], "tower_troop": "Royal Chef"}], path)
     assert inspection.inspect_dataset(path)["observed"]["conflicting_ids"] == 1
+
+
+def test_printed_reports_summarize_trophy_histograms():
+    from clash_predictor.data.population import printable
+
+    report = {"population_coverage": {"starting_trophies": {"6000": 2, "6250": 1, "6300": 6, "7000": 1},
+                                      "modes": {"ladder": 10}},
+              "probes": [{"owner_coverage": {"starting_trophies": {}}}]}
+    assert printable(report) == {
+        "population_coverage": {"starting_trophies": {"count": 10, "min": 6000, "p10": 6000,
+                                                      "median": 6300, "p90": 6300, "max": 7000},
+                                "modes": {"ladder": 10}},
+        "probes": [{"owner_coverage": {"starting_trophies": {"count": 0}}}],
+    }

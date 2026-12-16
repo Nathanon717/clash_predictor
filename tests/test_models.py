@@ -12,8 +12,7 @@ from clash_predictor.models import historical, training
 from clash_predictor.models.mlp import _build_net
 from clash_predictor.models.transformer import _build_transformer
 from clash_predictor.vocab import PINNED_VOCAB, hash_tokens
-from tests.test_encoding import CARDS, DECK, VOCAB, partial
-from tests.test_pipeline import make_decks
+from tests.decks import CARDS, DECK, VOCAB, make_decks, partial
 
 
 def test_last_cls_query_matches_full_encoder_outputs_and_gradients():
@@ -243,8 +242,7 @@ def test_cli_model_specific_options_and_records(tmp_path, monkeypatch, capsys):
     from clash_predictor.experiments import training as runner
 
     path = save_dataset(make_decks(30), tmp_path / "data.gz")
-    records = []
-    monkeypatch.setattr(runner, "log_result", records.append)
+    monkeypatch.setattr(runner, "RESULTS_LOG", tmp_path / "runs.jsonl")
 
     def invoke(*args, expected=None):
         monkeypatch.setattr(sys, "argv", ["exp.py", "run", "--device", "cpu", "--dataset", str(path),
@@ -259,9 +257,10 @@ def test_cli_model_specific_options_and_records(tmp_path, monkeypatch, capsys):
     assert ".pt" in invoke("--save", "bad.pkl", expected=1)
     invoke("--backend", "transformer", "--embed", "8", "--layers", "1", "--dim-ff", "13")
     invoke("--task", "multilabel", "--hidden", "linear", "--pretrain-epochs", "1")
+    records = runner.read_results()
     tf, linear = records
     assert tf["params"]["dim_ff"] == 13 and "hidden" not in tf["params"]
-    assert linear["params"]["hidden"] == () and "heads" not in linear["params"]
+    assert linear["params"]["hidden"] == [] and "heads" not in linear["params"]
     assert linear["pretraining"]["examples_per_epoch"] == 8 * linear["examples_per_epoch"]
     assert linear["n_trainable_params"] < linear["n_params"]
     for rec in records:
