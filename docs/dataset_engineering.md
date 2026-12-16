@@ -5,7 +5,8 @@
 Use one observation of an opponent's deck in a qualifying battle as the unit
 of analysis. For a live prediction, the relevant prior is the frequency with
 which an opponent brings a build to that population. An unordered set of eight
-cards and a tower produces eight correlated leave-one-out targets. The API
+cards and a tower produces eight correlated leave-one-out targets or a
+[partial-deck example](task_formulation_and_encoding.md) with all hidden labels. The API
 capture has no play order. A uniformly hidden eighth card and the random
 partial contexts used by `robust@k` are proxies for actual reveals. The data
 cannot establish accuracy at a particular point in a live match.

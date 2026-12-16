@@ -11,6 +11,7 @@ def historical_scores(cards, tower):
     """Run the original CLI router with its own token order and padding."""
     import torch
     from .mlp import _build_net
+    from clash_predictor.vocab import strip_evo
 
     multi = len(cards) < 7
     path = HISTORY / (ML if multi else CE)
@@ -31,5 +32,8 @@ def historical_scores(cards, tower):
     net.eval()
     with torch.inference_mode():
         logits = net(torch.tensor([[indices[c] for c in cards + [tower]]]))[0]
+        seen = {strip_evo(c) for c in cards}
+        blocked = [i for i, t in enumerate(tokens) if t in TOWERS or strip_evo(t) in seen]
+        logits[blocked] = -torch.inf
         scores = logits.sigmoid() if multi else logits.softmax(0)
     return {token: score for token, score in zip(tokens, scores.tolist()) if token not in TOWERS}

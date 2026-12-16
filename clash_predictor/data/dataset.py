@@ -140,16 +140,19 @@ def save_dataset(decks, name, meta=None, *, replace=True):
     return path
 
 
+def distinct_cards(cards, minimum, maximum):
+    return (isinstance(cards, (list, tuple)) and minimum <= len(cards) <= maximum
+            and all(isinstance(card, str) and card.strip() for card in cards)
+            and len({strip_evo(card) for card in cards}) == len(cards))
+
+
 def is_deck_record(d):
     """Check the structure of a complete deck independently of its vocabulary."""
     try:
         cards, tower = d["cards"], d["tower_troop"]
     except (KeyError, TypeError):
         return False
-    return (isinstance(cards, (list, tuple)) and len(cards) == 8
-            and all(isinstance(card, str) and card.strip() for card in cards)
-            and len({strip_evo(card) for card in cards}) == 8
-            and isinstance(tower, str) and bool(tower.strip()))
+    return distinct_cards(cards, 8, 8) and isinstance(tower, str) and bool(tower.strip())
 
 
 def is_valid_deck(d, vocabulary=PINNED_VOCAB):

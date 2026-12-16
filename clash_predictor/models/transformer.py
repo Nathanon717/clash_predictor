@@ -1,12 +1,13 @@
 from clash_predictor.vocab import PINNED_VOCAB, vocab_size
 from clash_predictor.data.encoding import training_inputs
+from clash_predictor.data.task import task_settings
 from .base import _TorchBase, _fit_torch
 
 
 def _build_transformer(d_model, nhead, num_layers, dim_ff, dropout, *, size=vocab_size):
     """Set encoder: a CLS token is prepended, its output feeds the vocab head.
 
-    The context (7 cards + tower, or more in evo 'both' mode) is an unordered
+    The context (1-7 cards, tower and optional base features) is an unordered
     set, so there is no positional encoding — only a learned type embedding that
     marks the CLS slot apart from the token slots. Padding is masked out.
     """
@@ -55,13 +56,14 @@ class TransformerModel(_TorchBase):
                                   m["dim_ff"], m["dropout"], size=size)
 
 
-
 def train_transformer(train_decks, *, d_model=128, nhead=4, num_layers=3, dim_ff=None,
                       dropout=0.1, evo_mode="default", lr=3e-4, batch=1024,
                       max_epochs=50, patience=6, val_frac=0.1, seed=42,
-                      dataset=None, log=print, vocabulary=PINNED_VOCAB, validation_decks=None):
+                      dataset=None, log=print, vocabulary=PINNED_VOCAB, validation_decks=None,
+                      task="loo", mask_seed=None, hidden_weights=None):
     import torch
 
+    settings = task_settings(task, mask_seed, hidden_weights)
     train, val, counts = training_inputs(train_decks, validation_decks, evo_mode, vocabulary,
                                          val_frac, seed)
     torch.manual_seed(seed)
@@ -70,12 +72,12 @@ def train_transformer(train_decks, *, d_model=128, nhead=4, num_layers=3, dim_ff
     dim_ff = dim_ff or 4 * d_model
     net = _build_transformer(d_model, nhead, num_layers, dim_ff, dropout, size=vocabulary.size)
     net, fit = _fit_torch(net, train, val, lr=lr, batch=batch, max_epochs=max_epochs,
-                          patience=patience, seed=seed, log=log)
+                          patience=patience, seed=seed, log=log, settings=settings)
     meta = {
         "kind": "transformer", **vocabulary.metadata(), "dataset": dataset,
         "d_model": d_model, "nhead": nhead, "num_layers": num_layers,
         "dim_ff": dim_ff, "dropout": dropout, "evo_mode": evo_mode,
         "lr": lr, "batch": batch, "seed": seed,
-        **counts, **fit,
+        **settings, **counts, **fit,
     }
     return TransformerModel(net, meta)

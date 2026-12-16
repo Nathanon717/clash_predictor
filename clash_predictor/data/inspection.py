@@ -9,6 +9,7 @@ from itertools import chain, islice
 
 from clash_predictor.data.catalogue import load_snapshot, valid_id
 from clash_predictor.data.dataset import DECK_SCHEMA, dataset_path, is_deck_record, iter_entries, player_time
+from clash_predictor.data.encoding import unsupported_tokens
 from clash_predictor.data.observations import SOURCE_SCHEMA, canonical_source_line, project_observations
 from clash_predictor.data.population import BattleFields, Population, PopulationCoverage
 from clash_predictor.vocab import PINNED_VOCAB, resolve_model_vocabulary, strip_evo
@@ -274,9 +275,7 @@ def _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo):
                 continue
             for deck in decks:
                 cards, tower = deck["cards"], deck["tower_troop"]
-                if model_evo == "ignore":
-                    cards = [strip_evo(c) for c in cards]
-                names = model_vocab.unsupported(cards, tower)
+                names = unsupported_tokens(cards, tower, model_evo, model_vocab)
                 unsupported.update(names)
                 model_usable += not names
                 model_exclusions["unsupported_tokens"] += bool(names)

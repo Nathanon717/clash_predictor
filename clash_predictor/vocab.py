@@ -45,10 +45,14 @@ def variant_token(name, level):
 
 def strip_evo(card):
     if card.startswith("Evo "):
-        return card[4:]
-    if card.startswith("Evo["):
-        return re.sub(r"^Evo\[[0-9]+\] ", "", card)
-    return card
+        base = card[4:]
+    elif card.startswith("Evo["):
+        # Level one has its own spelling. Never silently accept malformed
+        # variants as known base cards in ignore mode.
+        base = re.sub(r"^Evo\[(?:[2-9]|[1-9][0-9]+)\] ", "", card)
+    else:
+        return card
+    return card if base.startswith(("Evo ", "Evo[")) else base
 
 
 def _unique_names(data, key):
@@ -83,7 +87,9 @@ class Vocabulary:
         if (not playable or not towers or self.playable & self.towers
                 or set(tokens) != self.playable | self.towers
                 or len(tokens) != len(self.playable) + len(self.towers)
-                or any(strip_evo(token) not in self.playable for token in playable)):
+                or any(strip_evo(token) not in self.playable
+                       or strip_evo(token).startswith(("Evo ", "Evo["))
+                       for token in playable)):
             raise ValueError("invalid vocabulary roles or missing base tokens")
         self.hash = hash_tokens(tokens)
         if data.get("vocab_hash", self.hash) != self.hash:
@@ -92,6 +98,13 @@ class Vocabulary:
         self.indices = {token: i for i, token in enumerate(tokens)}
         self.size = len(tokens)
         self.interpretation = {k: data[k] for k in ("variant_policy", "names") if k in data}
+        # A base projection can reuse a wider mapping to preserve column IDs.
+        policy = self.interpretation.get("variant_policy")
+        self.card_tokens = self.playable
+        if policy == "base":
+            self.card_tokens = frozenset(c for c in playable if strip_evo(c) == c)
+        elif policy in ("legacy", "strict"):
+            self.card_tokens = frozenset(c for c in playable if not c.startswith("Evo["))
 
     @classmethod
     def read(cls, path):
@@ -107,7 +120,7 @@ class Vocabulary:
         return {"vocab_hash": self.hash, "mapping": mapping, "mapping_sha256": mapping_digest(mapping)}
 
     def unsupported(self, cards, tower):
-        unknown = set(cards) - self.playable
+        unknown = set(cards) - self.card_tokens
         if tower not in self.towers:
             unknown.add(tower)
         return unknown

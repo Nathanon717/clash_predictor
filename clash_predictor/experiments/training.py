@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from clash_predictor.config import MODEL_DIR, RESULTS_LOG
-from clash_predictor.vocab import PINNED_VOCAB
+from clash_predictor.vocab import PINNED_VOCAB, Vocabulary
 
 
 def log_result(rec):
@@ -32,10 +32,23 @@ def read_results():
 def do_run(decks, p, quiet=False):
     from clash_predictor.data.splitting import Corpus
     from clash_predictor.experiments.evaluation import full_report
+    from clash_predictor.data.task import task_settings
     from clash_predictor import models
 
+    options = dict(task=p.get("task", "loo"), mask_seed=p.get("mask_seed"),
+                   hidden_weights=p.get("hidden_weights"))
+    settings = task_settings(**options)
+    multi = options["task"] == "multilabel"
+    if multi and p["backend"] == "sklearn":
+        raise ValueError("--task multilabel requires the torch or transformer backend")
     vocabulary = p.get("vocabulary", PINNED_VOCAB)
     corpus = decks if isinstance(decks, Corpus) else Corpus(decks)
+    # The source projection determines the meaning of labels even when a
+    # different column order or subset was selected for the network.
+    mapping = corpus.meta.get("mapping", {})
+    interpretation = {k: mapping[k] for k in ("variant_policy", "names") if k in mapping}
+    if interpretation:
+        vocabulary = Vocabulary({**vocabulary.export(), **interpretation})
     parts, manifest = corpus.partition(
         strategy=p.get("split", "auto"), split_seed=p.get("split_seed", 42),
         test_frac=p["test_frac"], val_frac=p.get("val_frac", 0.1),
@@ -60,14 +73,14 @@ def do_run(decks, p, quiet=False):
             train, validation_decks=validation, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
             evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
+            dataset=p["dataset"], vocabulary=vocabulary, **options, log=(lambda *_: None) if quiet else print,
         )
     elif p["backend"] == "transformer":
         model = models.train_transformer(
             train, validation_decks=validation, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
             dropout=p["dropout"], evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
             max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], vocabulary=vocabulary, log=(lambda *_: None) if quiet else print,
+            dataset=p["dataset"], vocabulary=vocabulary, **options, log=(lambda *_: None) if quiet else print,
         )
     else:
         model = models.train_sklearn(
@@ -80,8 +93,16 @@ def do_run(decks, p, quiet=False):
     if not quiet:
         print(f"  usable train={model.meta['n_train_scored_decks']:,}/{len(train):,} "
               f"validation={model.meta['n_validation_scored_decks']:,}/{len(validation):,}")
-    model.meta["partition"] = manifest
-    metrics = full_report(model, held, p["evo_mode"], robustness=p["robustness"])
+        for split in ("train", "validation"):
+            missing = model.meta[f"{split}_unsupported_tokens"]
+            if missing:
+                print(f"  unsupported {split} tokens: {', '.join(missing)}")
+    examples = model.meta["n_train_scored_decks"] * (1 if multi else 8)
+    epochs = model.meta.get("epochs", model.meta.get("n_iter"))
+    work = {"epochs": epochs, "examples_per_epoch": examples,
+            "optimizer_steps": epochs * ((examples + p["batch"] - 1) // p["batch"])}
+    model.meta.update(work, partition=manifest)
+    metrics = full_report(model, held, p["evo_mode"], robustness=multi or p["robustness"])
 
     model_file = None
     if p.get("save"):
@@ -92,7 +113,11 @@ def do_run(decks, p, quiet=False):
     rec = {
         "id": uuid.uuid4().hex[:8],
         "ts": datetime.now().isoformat(timespec="seconds"),
-        "backend": p["backend"],
+        "backend": p["backend"], **settings, **work,
+        "train_unsupported_tokens": model.meta["train_unsupported_tokens"],
+        "validation_unsupported_tokens": model.meta["validation_unsupported_tokens"],
+        "train_target_ids": model.meta["train_target_ids"],
+        "train_input_ids": model.meta["train_input_ids"],
         "dataset": p["dataset"],
         **model.vocabulary.metadata(),
         "evo_mode": model.meta["evo_mode"],
@@ -116,7 +141,7 @@ def do_run(decks, p, quiet=False):
     if not quiet:
         m = rec["metrics"]
         scores = " ".join(f"{key}={m[key]:.3f}" if m[key] is not None else f"{key}=n/a"
-                          for key in ("top1", "top3", "top5", "ece"))
+                          for key in ("top1", "top3", "top5", "ece", "mean_recall") if key in m)
         print(f"  [{rec['id']}] {scores}  ({m['n_scored_decks']}/{len(held)} {evaluate} decks, "
               f"{train_time:.0f}s, {rec['stop_reason']})")
     return rec

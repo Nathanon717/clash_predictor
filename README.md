@@ -3,9 +3,11 @@
 Predicts a Clash Royale opponent's hidden deck cards from what they've already
 played plus their tower troop.
 
-The training task is **leave-one-card-out**: given 7 cards and a tower troop,
-predict the 8th. Training data is crawled breadth-first through public battle
-logs from the official Clash Royale API.
+Choose **multilabel** to rank all remaining cards from one to seven reveals,
+or the default **loo** for the last card given the other seven. Both use a
+known tower troop. Battle logs supply the deck composition. Randomly revealing
+a subset approximates the information available during a game. The logs do
+not establish which cards the opponent played first.
 
 This is an agent-first repo — there's no UI. Everything runs from the shell, and
 every training run appends a record to `experiments/results.jsonl` so results
@@ -33,6 +35,37 @@ vocabulary. For newer cards or a fresh checkout, pass `--model PATH` to use
 a trusted checkpoint. Retrieval uses the dataset's vocabulary when it has a
 recorded mapping. Model fallback uses the checkpoint's vocabulary and reports
 unsupported card or tower names. Scores exclude revealed cards and their variants.
+A plain card name means the base token in exact mode. Use a model trained with
+`--evo ignore` when you only know base identities. A retrieval pool exported
+by `split --evo ignore --train-out` also matches and returns base names.
+
+## Train and compare the two tasks
+
+Use a prepared file with an embedded vocabulary. For legacy data omit
+`--vocab dataset` or supply its mapping. Keep validation and test separate.
+
+```sh
+python exp.py run --dataset replay.json.gz --vocab dataset --task loo --robustness --evaluate validation --save last.pt
+python exp.py run --dataset replay.json.gz --vocab dataset --task multilabel --mask-seed 0 --evaluate validation --save partial.pt
+python exp.py list --evaluated validation --sort mean_recall --stale-ok
+python exp.py predict --seen Knight Zap --tower "Tower Princess" --model models/partial.pt
+```
+
+Torch and transformer support both tasks. Sklearn supports LOO. Multilabel
+scores estimate individual inclusion probabilities. They need not sum to one.
+With fewer than seven reveals, a LOO model only provides ranking weights.
+`--robustness` evaluates all reveal counts and is automatic for multilabel.
+Compare `recall_h1` through `recall_h7` on the same labels, masks and scored
+population. The suffix counts **hidden** cards. In the older `robust@k`
+names, k counts **revealed** cards.
+
+**Scoring changed in version 2.** Checkpoints keep their token IDs. Scoring
+now excludes illegal outputs before ranking, conditions LOO scores on valid
+candidates, and evaluates all hidden labels per mask. New models also exclude
+outputs absent from their training decks. Evaluation uses the saved evolution
+mode. Re-evaluate old models before comparing scores. See the
+[task audit and protocol](docs/task_formulation_and_encoding.md) and
+[research ideas](docs/task_formulation_and_encoding_ideas.md).
 
 ## Local research files
 
@@ -68,7 +101,8 @@ Three backends on a 73k-deck ranked dataset (deck-level train/test split,
 
 Here the true eighth card was in the five-card shortlist about half the time.
 Pass `--robustness` to include `robust@k` (top-5 accuracy from only `k` revealed
-cards).
+cards). Version 2 computes this as the fraction of all hidden cards in the
+top five, averaged over masks.
 
 ## Setup
 
@@ -347,7 +381,8 @@ out base sets. `--split-seed` controls partitioning independently of `--seed`.
 
 **Changed behavior.** Experiment `--sample` and `--dedupe` now affect training
 only. `--weighting` accepts `frequency`, `unique`, `player-deck` or `player`.
-Sweeps rank validation. Single runs still score test unless you specify
+Sweeps rank validation by top-1 for LOO and mean recall for multilabel.
+Single runs still score test unless you specify
 `--evaluate validation`. New checkpoints replay the original partition in
 `eval`. Use `--external` for a separate, ID-disjoint file. See the
 [workflow](docs/dataset_engineering.md) for definitions and safeguards.

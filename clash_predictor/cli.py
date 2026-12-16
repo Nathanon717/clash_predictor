@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 from clash_predictor.config import DATASET_DIR, MODEL_DIR
+from clash_predictor.data.task import TASKS, TASK_VERSION
 from clash_predictor.vocab import PINNED_VOCAB, Vocabulary, vocab_hash, vocabulary_from_metadata
 from clash_predictor.experiments.training import do_run, read_results
 
@@ -35,6 +36,8 @@ def _parse_layers(s):
 def base_params(a):
     return {
         "backend": a.backend, "dataset": a.dataset,
+        "task": a.task, "mask_seed": a.mask_seed,
+        "hidden_weights": None if a.hidden_weights is None else list(map(float, a.hidden_weights.split(","))),
         "evo_mode": a.evo if isinstance(a.evo, str) and "," not in a.evo else "default",
         "hidden": _parse_layers(a.hidden),
         "lr": float(str(a.lr).split(",")[0]),
@@ -75,6 +78,8 @@ def _load(dataset, vocabulary_option):
 # --------------------------------------------------------------------------- #
 
 def cmd_run(a):
+    if "," in a.evo:
+        raise ValueError("use sweep for multiple evolution modes")
     decks, vocabulary = _load(a.dataset, a.vocab)
     do_run(decks, {**base_params(a), "vocabulary": vocabulary})
 
@@ -109,8 +114,15 @@ def cmd_sweep(a):
         except Exception as e:
             print(f"  FAILED: {e}")
     if recs:
-        print("\nRanked by top1:")
-        _table(sorted(recs, key=lambda r: _metric_sort_key(r, "top1")))
+        metric = "mean_recall" if a.task == "multilabel" else "top1"
+        # Collapsing variants changes both the target and the usable population.
+        groups = {}
+        for record in recs:
+            base = record["evo_mode"] == "ignore" or record["mapping"].get("variant_policy") == "base"
+            groups.setdefault("base" if base else "exact", []).append(record)
+        for label, group in groups.items():
+            print(f"\nRanked by {metric} ({label} targets):")
+            _table(sorted(group, key=lambda r: _metric_sort_key(r, metric)))
     if len(recs) != len(combos):
         return 1
 
@@ -121,6 +133,8 @@ def cmd_list(a):
         v = getattr(a, f)
         if v:
             rows = [r for r in rows if r.get(f) == v]
+    if a.task:
+        rows = [r for r in rows if r.get("task", "loo") == a.task]
     if a.stale_ok is False:
         rows = [r for r in rows if r.get("vocab_hash") == vocab_hash]
     if not rows:
@@ -190,7 +204,8 @@ def cmd_eval(a):
         label = "legacy random subset, overlap unverified"
     rep = full_report(model, test, evo, robustness=True)
     print(f"{a.model}  on {a.dataset}  ({len(test):,} decks, {label}, evo={evo})")
-    print(f"  model vocabulary {model.vocabulary.hash}")
+    print(f"  model vocabulary {model.vocabulary.hash}, task={model.meta.get('task', 'loo')}, "
+          f"scoring version={TASK_VERSION}")
     for k, v in rep.items():
         value = f"{v:.4f}" if isinstance(v, float) else v
         print(f"  {k:12} {'n/a' if v is None else value}")
@@ -227,6 +242,7 @@ def cmd_models(a):
             if meta.exists():
                 m = json.loads(meta.read_text())
                 info = f"  {m.get('kind')}  hidden={m.get('hidden')}  evo={m.get('evo_mode')}"
+                info += f"  task={m.get('task', 'loo')}"
             print(f"  {p.name}{info}")
 
 
@@ -243,8 +259,9 @@ def _metric_text(metrics, name):
 
 
 def _table(records):
-    hdr = ["id", "backend", "dataset", "hidden", "evo", "scored", "top1", "top3", "top5", "ece", "when"]
-    w = [9, 8, 24, 14, 8, 10, 7, 7, 7, 6, 16]
+    hdr = ["id", "backend", "dataset", "hidden", "evo", "task", "ver", "scored",
+           "top1", "top3", "top5", "ece", "mean_R", "when"]
+    w = [9, 11, 24, 14, 8, 10, 3, 10, 7, 7, 7, 6, 7, 16]
     fmt = "  ".join(f"{{:<{x}}}" for x in w)
     print(fmt.format(*hdr))
     print("-" * (sum(w) + 2 * len(w)))
@@ -256,9 +273,10 @@ def _table(records):
             arch = str(pr.get("hidden", ""))
         print(fmt.format(
             r["id"], r["backend"], r["dataset"][:24],
-            arch[:14], str(pr.get("evo_mode", ""))[:8], r.get("evaluated", "legacy"),
+            arch[:14], str(pr.get("evo_mode", ""))[:8], r.get("task", "loo"),
+            r.get("task_version", 1), r.get("evaluated", "legacy"),
             _metric_text(m, "top1"), _metric_text(m, "top3"),
-            _metric_text(m, "top5"), _metric_text(m, "ece"), r.get("ts", "")[:16],
+            _metric_text(m, "top5"), _metric_text(m, "ece"), _metric_text(m, "mean_recall"), r.get("ts", "")[:16],
         ))
 
 
@@ -284,6 +302,10 @@ def _add_common(sp):
     sp.add_argument("--dataset", required=True)
     sp.add_argument("--vocab", default="pinned", help="pinned, dataset, or path to a vocabulary snapshot")
     sp.add_argument("--backend", choices=["sklearn", "torch", "transformer"], default="torch")
+    sp.add_argument("--task", choices=TASKS, default="loo",
+                    help="loo hides one card, multilabel predicts all missing cards (Torch backends)")
+    sp.add_argument("--mask-seed", type=int, help="multilabel training masks and shuffle (default 0)")
+    sp.add_argument("--hidden-weights", help="seven comma-separated training weights for 1..7 hidden cards")
     sp.add_argument("--hidden", default="512,256")
     sp.add_argument("--evo", default="default", help="default|ignore|both (sweep: comma list)")
     sp.add_argument("--lr", default="0.001")
@@ -297,7 +319,8 @@ def _add_common(sp):
     sp.add_argument("--patience", type=int, default=6)
     _add_partition(sp)
     sp.add_argument("--seed", default="42")
-    sp.add_argument("--robustness", action="store_true")
+    sp.add_argument("--robustness", action="store_true",
+                    help="score all partial reveal counts (automatic for multilabel)")
     sp.add_argument("--save", default=None, help="persist model under models/<name>")
     sp.add_argument("--tag", default=None)
 
@@ -331,7 +354,8 @@ def main():
     sp = sub.add_parser("list")
     sp.add_argument("--dataset"); sp.add_argument("--backend"); sp.add_argument("--tag")
     sp.add_argument("--evaluated", choices=("validation", "test"))
-    sp.add_argument("--sort", default="top1", choices=["top1", "top3", "top5", "ece"])
+    sp.add_argument("--task", choices=TASKS)
+    sp.add_argument("--sort", default="top1", choices=["top1", "top3", "top5", "ece", "mean_recall"])
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--stale-ok", dest="stale_ok", action="store_true",
                     help="include runs from a different vocab_hash")

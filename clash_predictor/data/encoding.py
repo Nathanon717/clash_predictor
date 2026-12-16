@@ -1,130 +1,206 @@
-# encode.py — the leave-one-card-out task framing.
-#
-# Given a deck of 8 cards + a tower troop, emit 8 samples: hide one card, the
-# model must predict it from the other 7 + tower.
-#
-# evo_mode:
-#   "default" — "Evo X" and "X" are separate tokens
-#   "ignore"  — strip the "Evo " prefix everywhere ("Evo X" -> "X")
-#   "both"    — input sets both the "Evo X" and the "X" bit; target keeps "Evo X"
+"""Deck-level storage and batch expansion for unordered card completion."""
+
+from functools import cached_property
 
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from clash_predictor.data.dataset import is_deck_record
+from clash_predictor.data.dataset import distinct_cards, is_deck_record
 from clash_predictor.data.splitting import Corpus, DeckView
+from clash_predictor.data.task import LabelSpace, check_mode, task_settings
 from clash_predictor.vocab import PINNED_VOCAB, strip_evo
 
 
 def unsupported_tokens(cards, tower, evo_mode, vocabulary):
-    if evo_mode == "ignore":
+    if check_mode(evo_mode) == "ignore":
         cards = [strip_evo(c) for c in cards]
     return vocabulary.unsupported(cards, tower)
 
 
-def deck_indices(cards, tower, evo_mode, vocabulary):
+def validate_partial(cards, tower):
+    if not distinct_cards(cards, 1, 7):
+        raise ValueError("Provide 1 to 7 distinct playing cards")
+    if not isinstance(tower, str) or not tower.strip():
+        raise ValueError("Provide one tower troop")
+
+
+def primary_indices(cards, tower, evo_mode, vocabulary):
     unknown = unsupported_tokens(cards, tower, evo_mode, vocabulary)
     if unknown:
         raise ValueError(f"unsupported inputs for vocabulary {vocabulary.hash}: {', '.join(sorted(unknown))}")
     primary = [strip_evo(c) for c in cards] if evo_mode == "ignore" else cards
+    return [vocabulary.indices[card] for card in primary], vocabulary.indices[tower]
+
+
+def deck_indices(cards, tower, evo_mode, vocabulary):
+    primary, tower_id = primary_indices(cards, tower, evo_mode, vocabulary)
     indices = vocabulary.indices
     extras = [indices[strip_evo(card)] if evo_mode == "both" and strip_evo(card) != card else None
               for card in cards]
-    return [indices[card] for card in primary], indices[tower], extras
+    return primary, tower_id, extras
 
 
 def iter_encoded_decks(decks, evo_mode, vocabulary):
-    if evo_mode not in ("default", "ignore", "both"):
-        raise ValueError(f"unknown evolution mode: {evo_mode}")
+    check_mode(evo_mode)
+    _check_projection(decks, vocabulary, evo_mode)
     for deck in decks:
-        if not is_deck_record(deck):
-            continue
-        try:
-            encoded = deck_indices(deck["cards"], deck["tower_troop"], evo_mode, vocabulary)
-        except ValueError:
-            continue
-        yield encoded
+        if is_deck_record(deck):
+            cards, tower = deck["cards"], deck["tower_troop"]
+            if not unsupported_tokens(cards, tower, evo_mode, vocabulary):
+                yield deck_indices(cards, tower, evo_mode, vocabulary)
 
 
 def iter_samples(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
-    """Yield (context_idxs, extra_input_idxs, target_idx) per leave-one-out sample."""
-    for p_idxs, t_idx, base_idxs in iter_encoded_decks(decks, evo_mode, vocabulary):
-        for i in range(8):
-            target = p_idxs[i]
-            context = p_idxs[:i] + p_idxs[i + 1:] + [t_idx]
-            extra = [base_idxs[j] for j in range(8) if j != i and base_idxs[j] is not None]
-            yield context, extra, target
-
-
-def encode_sparse(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
-    """Multi-hot CSR matrix (n_samples, vocab_size) + target vector. For sklearn."""
-    rows, cols, y = [], [], []
-    r = 0
-    for context, extra, target in iter_samples(decks, evo_mode, vocabulary):
-        for c in set(context + extra):
-            rows.append(r)
-            cols.append(c)
-        y.append(target)
-        r += 1
-    data = np.ones(len(rows), dtype=np.float32)
-    X = csr_matrix((data, (rows, cols)), shape=(r, vocabulary.size), dtype=np.float32)
-    return X, np.array(y, dtype=np.int64)
+    """Reference iterator of (context IDs, extra base IDs, hidden label ID)."""
+    for cards, tower, extras in iter_encoded_decks(decks, evo_mode, vocabulary):
+        for i, target in enumerate(cards):
+            extra = [c for j, c in enumerate(extras) if j != i and c is not None]
+            yield cards[:i] + cards[i + 1:] + [tower], extra, target
 
 
 def encode_sequences(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
-    """List of (context_token_ids, target) with fixed-length context. For torch."""
-    samples = []
-    for context, extra, target in iter_samples(decks, evo_mode, vocabulary):
-        seq = context + extra          # length 8 (default/ignore) or up to 15 (both)
-        samples.append((seq, target))
-    return samples
+    """Materialize the legacy list of (variable-length context, target) pairs."""
+    return [(ctx + extra, y) for ctx, extra, y in iter_samples(decks, evo_mode, vocabulary)]
+
+
+def pad_contexts(contexts, size):
+    if isinstance(contexts, np.ndarray) and contexts.ndim == 2:
+        return contexts.astype(np.int64, copy=False)
+    width = max((len(row) for row in contexts), default=0)
+    x = np.full((len(contexts), width), size, dtype=np.int64)
+    for i, row in enumerate(contexts):
+        x[i, :len(row)] = row
+    return x
+
+
+def sparse_contexts(x, size):
+    """Build CSR directly. Valid contexts have unique IDs apart from padding."""
+    valid = x != size
+    cols = x[valid].astype(np.int32)
+    ptr = np.empty(len(x) + 1, dtype=np.int32)
+    ptr[0] = 0
+    np.cumsum(valid.sum(axis=1), out=ptr[1:])
+    matrix = csr_matrix((np.ones(len(cols), np.float32), cols, ptr), shape=(len(x), size))
+    matrix.sort_indices()
+    return matrix
+
+
+def encode_sparse(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
+    """Materialize legacy LOO features without Python coordinate lists."""
+    packed = PackedDecks(decks, evo_mode, vocabulary, allow_empty=True)
+    n = 8 * len(packed.rows)
+    # Seven visible cards and one tower per row. An evolved feature is
+    # repeated in exactly seven of its deck's eight contexts.
+    nnz = 8 * n
+    if packed.labels.extra is not None:
+        has_extra = packed.labels.extra != packed.size
+        for start in range(0, len(packed.rows), 8192):
+            nnz += 7 * np.count_nonzero(has_extra[packed.rows[start:start + 8192, :8]])
+    dtype = np.int32 if nnz < 2**31 else np.int64
+    cols, ptr = np.empty(nnz, dtype=dtype), np.empty(n + 1, dtype=dtype)
+    ptr[0] = 0
+    targets = np.empty(n, dtype=np.int64)
+    offset = start = 0
+    for x, y in packed.sparse_batches(8192):
+        end = start + len(y)
+        cols[offset:offset + x.nnz] = x.indices
+        ptr[start + 1:end + 1] = offset + x.indptr[1:].astype(dtype, copy=False)
+        targets[start:end] = y
+        start, offset = end, offset + x.nnz
+    return csr_matrix((np.ones(nnz, np.float32), cols, ptr), shape=(n, packed.size)), targets
 
 
 # Column indices for the eight leave-one-out contexts, including the tower.
 _CONTEXT = np.array([[j for j in range(9) if i != j] for i in range(8)])
 
 
-def _encode_view(view, mode, vocabulary):
-    """Translate each distinct name once. Validate roles before expanding rows."""
-    if mode not in ("default", "ignore", "both"):
-        raise ValueError(f"unknown evolution mode: {mode}")
-    names = view.corpus.names
-    primary = [strip_evo(c) for c in names] if mode == "ignore" else names
-    cards = np.array([vocabulary.indices[c] if c in vocabulary.playable else -1
-                      for c in primary], dtype=np.int32)
-    towers = np.array([vocabulary.indices[c] if c in vocabulary.towers else -1
-                       for c in names], dtype=np.int32)
-    rows = np.empty((len(view), 9), dtype=np.int32)
-    for start in range(0, len(view), 8192):
-        chunk = slice(start, start + 8192)
-        tokens = view.corpus.data["tokens"][view.indices[chunk]]
-        rows[chunk, :8] = cards[tokens[:, :8]]
-        rows[chunk, 8] = towers[tokens[:, 8]]
-    usable = rows.min(axis=1) >= 0
-    return rows if usable.all() else rows[usable]
+def _check_projection(decks, vocab, mode):
+    if mode == "ignore" or not isinstance(decks, DeckView):
+        return
+    trained = vocab.interpretation.get("variant_policy")
+    observed = decks.corpus.meta.get("mapping", {}).get("variant_policy")
+
+    # Both legacy and strict merge positive levels. Numeric levels do not.
+    def semantics(policy):
+        return "merged" if policy in ("strict", "legacy") else policy
+
+    if trained and observed and semantics(trained) != semantics(observed):
+        raise ValueError(f"dataset variant policy {observed} differs from checkpoint {trained}")
 
 
 class PackedDecks:
-    """Store nine token IDs per usable deck, expanding only a batch at a time."""
-    def __init__(self, decks, evo_mode, vocabulary):
+    """Nine IDs per usable observation. Expand masks only within a batch."""
+
+    def __init__(self, decks, evo_mode, vocabulary, *, allow_empty=False):
+        _check_projection(decks, vocabulary, evo_mode)
+        self.labels = LabelSpace(vocabulary, evo_mode)
         self.size = vocabulary.size
-        self.extra = None
-        if evo_mode == "both":
-            self.extra = np.array([
-                vocabulary.indices[strip_evo(c)] if strip_evo(c) != c and c in vocabulary.playable
-                else self.size for c in vocabulary.tokens
-            ], dtype=np.int64)
+        self.n_input = self.invalid = 0
+        self.unsupported = set()
+        self.positions = None
+        dtype = np.min_scalar_type(self.size)
         if isinstance(decks, DeckView):
-            self.rows = _encode_view(decks, evo_mode, vocabulary)
+            self.rows = self._encode_view(decks, evo_mode, vocabulary, dtype)
         else:
-            self.rows = np.fromiter(
-                ((*cards, tower) for cards, tower, _ in iter_encoded_decks(decks, evo_mode, vocabulary)),
-                dtype=np.dtype((np.int32, 9)))
-        self.n_input = len(decks)
-        if not len(self.rows):
-            raise ValueError("no usable samples for the selected vocabulary")
+            # Keep source positions only when holes matter for paired evaluation masks.
+            positions = bytearray()
+
+            def records():
+                for deck in decks:
+                    self.n_input += 1
+                    positions.append(0)
+                    if not is_deck_record(deck):
+                        self.invalid += 1
+                        continue
+                    cards, tower = deck["cards"], deck["tower_troop"]
+                    missing = unsupported_tokens(cards, tower, evo_mode, vocabulary)
+                    if missing:
+                        self.unsupported.update(missing)
+                        continue
+                    if evo_mode == "ignore":
+                        cards = map(strip_evo, cards)
+                    positions[-1] = 1
+                    yield (*map(vocabulary.indices.__getitem__, cards), vocabulary.indices[tower])
+            self.rows = np.fromiter(records(), dtype=np.dtype((dtype, 9)))
+            if len(self.rows) != self.n_input:
+                self.positions = np.flatnonzero(np.frombuffer(positions, dtype=np.uint8))
+        if not len(self.rows) and not allow_empty:
+            detail = ", ".join(sorted(self.unsupported)[:10]) or "empty or invalid input"
+            raise ValueError(f"no usable samples for the selected vocabulary {vocabulary.hash} ({detail})")
+
+    def _encode_view(self, view, mode, vocabulary, dtype):
+        self.n_input = len(view)
+        names = view.corpus.names
+        primary = [strip_evo(c) for c in names] if mode == "ignore" else names
+        cards = np.array([vocabulary.indices[c] if c in vocabulary.card_tokens else self.size
+                          for c in primary], dtype=dtype)
+        towers = np.array([vocabulary.indices[c] if c in vocabulary.towers else self.size
+                           for c in names], dtype=dtype)
+        rows = np.empty((len(view), 9), dtype=dtype)
+        for start in range(0, len(view), 8192):
+            chunk = slice(start, start + 8192)
+            tokens = view.corpus.data["tokens"][view.indices[chunk]]
+            rows[chunk, :8] = cards[tokens[:, :8]]
+            rows[chunk, 8] = towers[tokens[:, 8]]
+            missing = rows[chunk] == self.size
+            if missing.any():
+                self.unsupported.update(primary[i] for i in np.unique(tokens[:, :8][missing[:, :8]]))
+                self.unsupported.update(names[i] for i in np.unique(tokens[missing[:, 8], 8]))
+        if self.unsupported:
+            self.positions = np.flatnonzero(rows.max(axis=1) < self.size)
+            return rows[self.positions]
+        return rows
+
+    @cached_property
+    def target_ids(self):
+        seen = np.zeros(self.size, dtype=bool)
+        seen[self.rows[:, :8]] = True
+        return np.flatnonzero(seen).tolist()
 
     def batches(self, batch, rng=None):
+        """Exhaustive single-label LOO, in deck and slot order unless shuffled."""
+        if batch < 1:
+            raise ValueError("batch must be positive")
         n = len(self.rows) * 8
         order = None
         if rng is not None:
@@ -135,23 +211,45 @@ class PackedDecks:
                    else order[start:start + batch])
             row, hidden = np.divmod(ids, 8)
             x = self.rows[row[:, None], _CONTEXT[hidden]].astype(np.int64)
-            if self.extra is not None:
-                # Both backends mask padding. Pack extras to avoid seven empty columns.
-                extra = self.extra[x[:, :7]]
-                mask = extra != self.size
-                width = mask.sum(axis=1).max()
-                if width:
-                    packed = np.full((len(ids), width), self.size, dtype=np.int64)
-                    i, j = np.nonzero(mask)
-                    packed[i, mask.cumsum(axis=1)[i, j] - 1] = extra[i, j]
-                    x = np.column_stack((x, packed))
-            yield x, self.rows[row, hidden].astype(np.int64)
+            yield self.labels.add_extras(x), self.rows[row, hidden].astype(np.int64)
 
     def sparse_batches(self, batch, rng=None):
         for x, y in self.batches(batch, rng):
-            i, j = np.nonzero(x != self.size)
-            yield csr_matrix((np.ones(len(i), np.float32), (i, x[i, j])),
-                             shape=(len(y), self.size)), y
+            yield sparse_contexts(x, self.size), y
+
+    def masked_batches(self, batch, rng, *, hidden_weights=None, shuffle=None):
+        """One random subset per deck. Targets are padded IDs, never extra base bits."""
+        if batch < 1:
+            raise ValueError("batch must be positive")
+        weights = np.array(task_settings("multilabel", hidden_weights=hidden_weights)["hidden_weights"])
+        cdf = np.cumsum(weights / weights.max())
+        cdf /= cdf[-1]
+        order = None if shuffle is None else shuffle.permutation(len(self.rows))
+        for start in range(0, len(self.rows), batch):
+            chunk = slice(start, start + batch)
+            rows = self.rows[chunk if order is None else order[chunk]]
+            # Fixed draws per observation keep masks independent of batch boundaries.
+            draws = rng.random((len(rows), 9))
+            hidden = 1 + np.searchsorted(cdf, draws[:, 0], side="right")
+            yield self.masked(rows, draws[:, 1:], hidden)
+
+    def masked(self, rows, draws, hidden):
+        """Uniformly permute canonical base order, then partition before adding extras."""
+        cards = rows[:, :8]
+        canonical = self.labels.order[cards].argsort(axis=1)
+        perm = np.take_along_axis(canonical, draws.argsort(axis=1), axis=1)
+        cards = np.take_along_axis(cards, perm, axis=1).astype(np.int64)
+        hidden = np.broadcast_to(hidden, (len(rows),))
+        if np.any((hidden < 1) | (hidden > 7)):
+            raise ValueError("expected 1 to 7 hidden cards")
+        n = 8 - hidden
+        width = n.max() + 1
+        x = np.where(np.arange(width) < n[:, None], cards[:, :width], self.size)
+        x[np.arange(len(x)), n] = rows[:, 8]
+        # Remaining suffix in reverse order. No revealed token enters the target.
+        width = hidden.max()
+        y = np.where(np.arange(width) < hidden[:, None], cards[:, ::-1][:, :width], self.size)
+        return self.labels.add_extras(x), y
 
 
 def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
@@ -186,4 +284,12 @@ def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
     val = PackedDecks(validation, evo_mode, vocabulary)
     counts = {"n_train_decks": train.n_input, "n_train_scored_decks": len(train.rows),
               "n_validation_decks": val.n_input, "n_validation_scored_decks": len(val.rows)}
+    counts["train_unsupported_tokens"] = sorted(train.unsupported)
+    counts["validation_unsupported_tokens"] = sorted(val.unsupported)
+    counts["train_target_ids"] = train.target_ids
+    inputs = np.zeros(vocabulary.size + 1, dtype=bool)
+    inputs[train.rows] = True
+    if train.labels.extra is not None:
+        inputs[train.labels.extra[train.target_ids]] = True
+    counts["train_input_ids"] = np.flatnonzero(inputs[:-1]).tolist()
     return train, val, counts
