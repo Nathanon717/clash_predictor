@@ -35,7 +35,9 @@ unsupported card or tower names. Scores exclude revealed cards and their variant
 
 ## Local research files
 
-- `data/datasets/` holds nine deck datasets. Four exports without the required
+- `data/datasets/` holds current datasets. The nine March 2026 datasets live in
+  `data/datasets/historical/`. Pass a path such as `historical/1million.json.gz`
+  to use one. Four exports without the required
   record format or tower information live in `data/raw/` with collection metadata.
 - `models/historical/{cli,web}/` holds the original checkpoints and sidecars.
   Only the two router checkpoints have been validated for current inference.
