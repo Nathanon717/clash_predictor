@@ -1,14 +1,18 @@
-"""Bounded evaluation of last-card accuracy and partial-deck retrieval."""
+"""Shared masks, rankings and streaming metrics for deck completion."""
 
-from itertools import islice
+from itertools import combinations, islice
 
 import numpy as np
 
 from clash_predictor.data.encoding import PackedDecks
 from clash_predictor.data.splitting import DeckView
 from clash_predictor.data.task import EVAL_SEED, model_mode
-from clash_predictor.prediction.inference import score_encoded_contexts, score_packed
+from clash_predictor.prediction.inference import score_encoded_contexts
 from clash_predictor.vocab import Vocabulary
+
+EVALUATION_VERSION = 1
+REVEALS = range(1, 8)
+DRAWS = 3
 
 
 def _rank(probs, k, vocabulary=None):
@@ -45,68 +49,140 @@ def _batches(rows, size=512):
             yield batch
 
 
-class _Robustness:
-    """Independent random stream per reveal count, shared across models and batch sizes."""
+class Masks:
+    """One stream per reveal count. Keep siblings contiguous for paired scoring."""
 
-    def __init__(self, ks, n_contexts=3, seed=EVAL_SEED):
-        ks = tuple(ks)
-        if not ks or any(type(k) is not int or not 1 <= k <= 7 for k in ks):
+    def __init__(self, reveals=REVEALS, draws=DRAWS, seed=EVAL_SEED, *, exhaustive=False):
+        reveals = tuple(reveals)
+        if not reveals or any(type(r) is not int or r not in REVEALS for r in reveals):
             raise ValueError("expected reveal counts from 1 to 7")
-        if type(n_contexts) is not int or n_contexts < 1:
+        if type(draws) is not int or draws < 1:
             raise ValueError("n_contexts must be positive")
-        self.rngs = {k: np.random.default_rng([seed, k]) for k in ks}
-        self.hits = {k: np.zeros(3, dtype=np.int64) for k in ks}
-        self.n_contexts = n_contexts
-        self.n = 0
+        self.rngs = {r: np.random.default_rng([seed, r]) for r in reveals}
+        self.draws = draws
+        self.exhaustive = exhaustive
 
-    def add(self, model, packed):
-        rows = np.repeat(packed.rows, self.n_contexts, axis=0)
-        self.n += len(rows)
-        for k, rng in self.rngs.items():
-            # Draw even for skipped rows to pair masks on the common population.
-            draws = rng.random((packed.n_input, self.n_contexts, 8))
-            if not len(rows):
+    def contexts(self, packed):
+        for r, rng in self.rngs.items():
+            if r == 7:
+                # The last-card case is always exact, in original LOO order.
+                if len(packed.rows):
+                    x, y = next(packed.batches(8 * len(packed.rows)))
+                    yield r, x, y[:, None]
                 continue
-            if packed.positions is not None:
-                draws = draws[packed.positions]
-            h = 8 - k
-            x, y = packed.masked(rows, draws.reshape(-1, 8), h)
-            probs = score_encoded_contexts(model, x)
-            top = _rank(probs, max(h, 5), model.vocabulary)
-            correct = (top[:, :, None] == y[:, None, :]).any(axis=2)
-            self.hits[k] += [correct[:, 0].sum(), correct[:, :h].sum(), correct[:, :5].sum()]
+            if self.exhaustive:
+                if not len(packed.rows):
+                    continue
+                choices = np.array(list(combinations(range(8), r)))
+                # Unique ranks keep token order reproducible across sort implementations.
+                ranks = np.tile(np.arange(8, 16, dtype=np.int8), (len(choices), 1))
+                np.put_along_axis(ranks, choices, np.arange(r), axis=1)
+                draws = np.tile(ranks, (len(packed.rows), 1))
+            else:
+                # Consume draws for excluded observations to preserve pairing.
+                draws = rng.random((packed.n_input, self.draws, 8))
+                if not len(packed.rows):
+                    continue
+                if packed.positions is not None:
+                    draws = draws[packed.positions]
+                draws = draws.reshape(-1, 8)
+            rows = np.repeat(packed.rows, len(draws) // len(packed.rows), axis=0)
+            yield r, *packed.masked(rows, draws, 8 - r)
 
-    def report(self, *, detailed=False):
-        result = {}
-        for k, (first, matched, five) in self.hits.items():
-            h = 8 - k
-            result[f"robust@k{k}"] = float(five / (self.n * h)) if self.n else None
-            if detailed:
-                result[f"precision1_h{h}"] = float(first / self.n) if self.n else None
-                result[f"recall_h{h}"] = float(matched / (self.n * h)) if self.n else None
-        return result
+
+class RevealMetrics:
+    """Accumulate one reveal count globally. Never average bin errors across batches."""
+
+    def __init__(self, reveals, bins=10):
+        if type(bins) is not int or bins < 1:
+            raise ValueError("bins must be positive")
+        self.h = 8 - reveals
+        self.n = self.matched = self.answered = 0
+        self.hits = dict.fromkeys((1, 3, 5), 0)
+        self.any_hit = self.hits.copy()
+        self.edges = np.linspace(0, 1, bins + 1)
+        self.counts = np.zeros(bins, dtype=np.int64)
+        self.confidence = np.zeros(bins)
+        self.success = np.zeros(bins)
+        self.squared_error = self.inclusion_error = self.predicted_count = 0.
+
+    def add(self, probs, targets, vocabulary, *, calibrate):
+        """Return recall@H per context for paired comparisons and population slices."""
+        if (probs.ndim != 2 or not probs.size or targets.shape != (len(probs), self.h)
+                or (isinstance(vocabulary, Vocabulary) and probs.shape[1] != vocabulary.size)
+                or not np.issubdtype(targets.dtype, np.integer)
+                or targets.min() < 0 or targets.max() >= probs.shape[1]
+                or not np.isfinite(probs).all() or probs.min() < 0 or probs.max() > 1):
+            raise ValueError("expected finite scores in [0, 1] aligned with contexts and vocabulary")
+        ranked = _rank(probs, max(self.h, 5), vocabulary)
+        correct = (ranked[:, :, None] == targets[:, None, :]).any(axis=2)
+        matched = correct[:, :self.h].sum(axis=1)
+        self.matched += int(matched.sum())
+        self.n += len(probs)
+        for k in self.hits:
+            self.hits[k] += int(correct[:, :k].sum())
+            self.any_hit[k] += int(correct[:, :k].any(axis=1).sum())
+        answered = ranked[:, 0] >= 0
+        self.answered += int(answered.sum())
+        if calibrate:
+            # Abstentions have no stated confidence. Ranking still counts them as misses.
+            p = probs.max(axis=1)[answered].astype(float)
+            y = correct[answered, 0]
+            idx = np.searchsorted(self.edges[1:-1], p, side="right")
+            self.counts += np.bincount(idx, minlength=len(self.counts))
+            self.confidence += np.bincount(idx, weights=p, minlength=len(self.counts))
+            self.success += np.bincount(idx, weights=y, minlength=len(self.counts))
+            self.squared_error += float(np.square(y - p).sum())
+            # Subtract at positive IDs instead of materializing dense targets.
+            errors = probs.astype(float)
+            self.predicted_count += float(errors.sum())
+            errors[np.arange(len(probs))[:, None], targets] -= 1
+            self.inclusion_error += float(np.einsum("ij,ij->i", errors, errors)[answered].sum())
+        return matched / self.h
+
+    def report(self, *, reliability=False):
+        n = self.n
+        m = {"contexts": n, "hidden": self.h, "answered": self.answered,
+             "coverage": self.answered / n if n else None,
+             "recall_at_hidden": self.matched / (n * self.h) if n else None}
+        for k in self.hits:
+            m[f"top{k}"] = self.any_hit[k] / n if n else None
+            m[f"recall{k}"] = self.hits[k] / (n * self.h) if n else None
+            m[f"precision{k}"] = self.hits[k] / (n * k) if n else None
+        count = int(self.counts.sum())
+        m.update(calibration_contexts=count,
+                 ece=float(abs(self.success - self.confidence).sum() / count) if count else None,
+                 brier=self.squared_error / count if count else None,
+                 inclusion_brier=self.inclusion_error / count if count else None,
+                 predicted_count=self.predicted_count / count if count else None)
+        if reliability and count:
+            m["reliability"] = [
+                dict(bin=i, count=int(c), accuracy=float(self.success[i] / c),
+                     confidence=float(self.confidence[i] / c))
+                for i, c in enumerate(self.counts) if c
+            ]
+        return m
 
 
-def robustness_curve(model, test_decks, ks=(2, 4, 6), n_contexts=3, seed=EVAL_SEED, evo_mode=None):
+def robustness_curve(model, test_decks, ks=(2, 4, 6), n_contexts=DRAWS, seed=EVAL_SEED, evo_mode=None):
     """Expected top-five hit on a uniform hidden target, averaging all hidden labels."""
     mode = model_mode(model.meta, evo_mode)
-    robust = _Robustness(ks, n_contexts, seed)
+    masks = Masks(ks, n_contexts, seed)
+    metrics = {k: RevealMetrics(k) for k in masks.rngs}
     for batch in _batches(test_decks):
-        robust.add(model, PackedDecks(batch, mode, model.vocabulary, allow_empty=True))
-    return robust.report()
+        packed = PackedDecks(batch, mode, model.vocabulary, allow_empty=True)
+        for k, x, y in masks.contexts(packed):
+            metrics[k].add(score_encoded_contexts(model, x), y, model.vocabulary, calibrate=False)
+    return {f"robust@k{k}": metric.report()["recall5"] for k, metric in metrics.items()}
 
 
 def full_report(model, test_decks, evo_mode=None, robustness=True, *, bins=10):
-    """Compute global calibration bins and coverage over one pass through the holdout."""
+    """Compute global bins and coverage over one bounded pass through the holdout."""
     mode = model_mode(model.meta, evo_mode)
     vocab = getattr(model, "vocabulary", None)
-    if type(bins) is not int or bins < 1:
-        raise ValueError("bins must be positive")
-    hits = dict.fromkeys((1, 3, 5), 0)
-    robust = _Robustness(range(1, 7)) if robustness else None
-    residual = np.zeros(bins)
-    edges = np.linspace(0, 1, bins + 1)
-    total = n = invalid = unseen = unseen_inputs = 0
+    masks = Masks(REVEALS if robustness else (7,))
+    metrics = {r: RevealMetrics(r, bins) for r in masks.rngs}
+    total = invalid = unseen = unseen_inputs = 0
     names = set()
     seen_ids = model.meta.get("train_target_ids")
     input_ids = model.meta.get("train_input_ids")
@@ -114,7 +190,6 @@ def full_report(model, test_decks, evo_mode=None, robustness=True, *, bins=10):
         total += len(batch)
         if isinstance(vocab, Vocabulary) and hasattr(model, "score_contexts"):
             packed = PackedDecks(batch, mode, vocab, allow_empty=True)
-            probs, y = score_packed(model, packed)
             if input_ids is not None:
                 # A lone unseen card is a feature in seven of the eight LOO rows.
                 missing = ~np.isin(packed.rows, input_ids)
@@ -122,37 +197,36 @@ def full_report(model, test_decks, evo_mode=None, robustness=True, *, bins=10):
                                       - ((missing.sum(axis=1) == 1) & ~missing[:, 8])).sum())
             invalid += packed.invalid
             names.update(packed.unsupported)
-            if robust:
-                robust.add(model, packed)
+            if seen_ids is not None:
+                unseen += int((~np.isin(packed.rows[:, :8], seen_ids)).sum())
+            for r, x, y in masks.contexts(packed):
+                metrics[r].add(score_encoded_contexts(model, x), y, vocab,
+                               calibrate=r == 7 or model.meta.get("task") == "multilabel")
         else:
-            # Compatibility for external LOO estimators exposing only proba().
-            if robust:
+            if robustness:
                 raise ValueError("partial evaluation requires a vocabulary and context scorer")
             probs, y = model.proba(batch, mode)
-        if not len(y):
-            continue
-        n += len(y)
-        if seen_ids is not None:
-            unseen += int((~np.isin(y, seen_ids)).sum())
-        ranked = _rank(probs, 5, vocab)
-        correct = ranked == y[:, None]
-        for k in hits:
-            hits[k] += int(correct[:, :k].any(axis=1).sum())
-        confidence = probs.max(axis=1)
-        index = np.searchsorted(edges[1:-1], confidence, side="right")
-        residual += np.bincount(index, weights=correct[:, 0] - confidence.astype(float), minlength=bins)
+            if len(y):
+                metrics[7].add(probs, y[:, None], vocab, calibrate=True)
+                if seen_ids is not None:
+                    unseen += int((~np.isin(y, seen_ids)).sum())
 
-    m = {f"top{k}": count / n if n else None for k, count in hits.items()}
-    m.update(n_samples=n, ece=float(abs(residual).sum() / n) if n else None,
+    curve = {str(r): metric.report() for r, metric in metrics.items()}
+    last = curve["7"]
+    n = last["contexts"]
+    m = {key: last[key] for key in ("top1", "top3", "top5", "ece", "brier")}
+    m.update(evaluation_version=EVALUATION_VERSION, by_reveal=curve, n_samples=n,
              n_input_decks=total, n_scored_decks=n // 8, n_skipped_decks=total - n // 8,
              n_invalid_decks=invalid, n_unsupported_decks=total - n // 8 - invalid,
              n_unseen_input_samples=unseen_inputs if input_ids is not None else None,
              unsupported_tokens=sorted(names), n_unseen_targets=unseen if seen_ids is not None else None)
-    if robust:
-        m.update(robust.report(detailed=True))
-        # All eight last-card masks are already scored exactly.
-        m.update(recall_h1=m["top1"], precision1_h1=m["top1"], **{"robust@k7": m["top5"]})
-        m["mean_recall"] = sum(m[f"recall_h{h}"] for h in range(1, 8)) / 7 if n else None
-        m["n_contexts_per_reveal"] = robust.n
+    if robustness:
+        for r in REVEALS:
+            row = curve[str(r)]
+            m[f"robust@k{r}"] = row["recall5"]
+            m[f"precision1_h{8-r}"] = row["precision1"]
+            m[f"recall_h{8-r}"] = row["recall_at_hidden"]
+        m["mean_recall"] = sum(m[f"recall_h{h}"] for h in REVEALS) / 7 if n else None
+        m["n_contexts_per_reveal"] = curve["1"]["contexts"]
         m["eval_mask_seed"] = EVAL_SEED
     return m

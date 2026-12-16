@@ -29,6 +29,17 @@ def read_results():
     return out
 
 
+def projected_vocabulary(corpus, vocabulary):
+    """Source projection determines label meaning even with a custom column mapping."""
+    mapping = corpus.meta.get("mapping", {})
+    interpretation = {k: mapping[k] for k in ("variant_policy", "names") if k in mapping}
+    return Vocabulary({**vocabulary.export(), **interpretation}) if interpretation else vocabulary
+
+
+def model_path(name):
+    return Path(MODEL_DIR) / name
+
+
 def do_run(decks, p, quiet=False):
     from clash_predictor.data.splitting import Corpus
     from clash_predictor.experiments.evaluation import full_report
@@ -41,14 +52,8 @@ def do_run(decks, p, quiet=False):
     multi = options["task"] == "multilabel"
     if multi and p["backend"] == "sklearn":
         raise ValueError("--task multilabel requires the torch or transformer backend")
-    vocabulary = p.get("vocabulary", PINNED_VOCAB)
     corpus = decks if isinstance(decks, Corpus) else Corpus(decks)
-    # The source projection determines the meaning of labels even when a
-    # different column order or subset was selected for the network.
-    mapping = corpus.meta.get("mapping", {})
-    interpretation = {k: mapping[k] for k in ("variant_policy", "names") if k in mapping}
-    if interpretation:
-        vocabulary = Vocabulary({**vocabulary.export(), **interpretation})
+    vocabulary = projected_vocabulary(corpus, p.get("vocabulary", PINNED_VOCAB))
     parts, manifest = corpus.partition(
         strategy=p.get("split", "auto"), split_seed=p.get("split_seed", 42),
         test_frac=p["test_frac"], val_frac=p.get("val_frac", 0.1),
@@ -101,12 +106,12 @@ def do_run(decks, p, quiet=False):
     epochs = model.meta.get("epochs", model.meta.get("n_iter"))
     work = {"epochs": epochs, "examples_per_epoch": examples,
             "optimizer_steps": epochs * ((examples + p["batch"] - 1) // p["batch"])}
-    model.meta.update(work, partition=manifest)
+    model.meta.update(work, partition=manifest, max_iter=p["max_iter"], patience=p["patience"])
     metrics = full_report(model, held, p["evo_mode"], robustness=multi or p["robustness"])
 
     model_file = None
     if p.get("save"):
-        model_file = str(Path(MODEL_DIR) / p["save"])
+        model_file = str(model_path(p["save"]))
         Path(MODEL_DIR).mkdir(exist_ok=True)
         model.save(model_file)
 
@@ -130,8 +135,7 @@ def do_run(decks, p, quiet=False):
         "params": {k: p[k] for k in ("hidden", "evo_mode", "lr", "batch", "alpha",
                                      "embed", "heads", "layers", "dropout", "max_iter",
                                      "patience", "seed", "sample", "dedupe")},
-        "metrics": {k: (round(v, 4) if isinstance(v, float) else v)
-                    for k, v in metrics.items()},
+        "metrics": metrics,
         "train_time_s": round(train_time, 1),
         "stop_reason": model.meta.get("stop_reason"),
         "model_file": model_file,

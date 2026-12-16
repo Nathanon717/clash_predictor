@@ -20,7 +20,7 @@ _MILLISECOND = timedelta(milliseconds=1)
 _MISSING = np.iinfo(np.int64).min
 # Fixed-width identifiers avoid keeping a million Python strings and dicts alive.
 _ROW = np.dtype([("ordinal", "<i8"), ("identity", "V16"), ("has_id", "?"), ("owner", "V16"),
-                 ("time", "<i8"), ("battle_type", "<u4"), ("tokens", "<u4", 9)])
+                 ("time", "<i8"), ("battle_type", "<u4"), ("arena", "<u4"), ("tokens", "<u4", 9)])
 
 
 def _key(value):
@@ -52,7 +52,7 @@ class Corpus:
         self.meta = meta or {}
         self.counts = Counter()
         digest = hashlib.sha256()
-        names, types = {}, {}
+        names, types, arenas = {}, {}, {}
 
         def records():
             for i, row in enumerate(rows):
@@ -77,13 +77,18 @@ class Corpus:
                 if not isinstance(battle_type, str) or not battle_type.strip():
                     battle_type = None
                 code = types.setdefault(battle_type, len(types))
-                yield i, key, has_id, _key(tag) if tag else bytes(16), stamp, code, tokens
+                arena = row.get("arena")
+                if not isinstance(arena, str) or not arena.strip():
+                    arena = None
+                arena_code = arenas.setdefault(arena, len(arenas))
+                yield i, key, has_id, _key(tag) if tag else bytes(16), stamp, code, arena_code, tokens
 
         data = np.fromiter(records(), dtype=_ROW)
         self.sha256 = digest.hexdigest()
         check_deck_rows(self.meta, self.counts["input"], self.sha256)
         self.names = tuple(names)
         self.types = tuple(types)
+        self.arenas = tuple(arenas)
         self.data = self._remove_replays(data)
         self.counts["retained"] = len(self.data)
 

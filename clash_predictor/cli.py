@@ -21,7 +21,7 @@ from pathlib import Path
 from clash_predictor.config import DATASET_DIR, MODEL_DIR
 from clash_predictor.data.task import TASKS, TASK_VERSION
 from clash_predictor.vocab import PINNED_VOCAB, Vocabulary, vocab_hash, vocabulary_from_metadata
-from clash_predictor.experiments.training import do_run, read_results
+from clash_predictor.experiments.training import do_run, model_path, read_results
 
 
 def _parse_layers(s):
@@ -34,6 +34,8 @@ def _parse_layers(s):
 # --------------------------------------------------------------------------- #
 
 def base_params(a):
+    if a.task == "multilabel" and not a.robustness:
+        raise ValueError("--last-only is limited to the loo task")
     return {
         "backend": a.backend, "dataset": a.dataset,
         "task": a.task, "mask_seed": a.mask_seed,
@@ -60,7 +62,11 @@ def base_params(a):
 def _load(dataset, vocabulary_option):
     from clash_predictor.data.splitting import Corpus
     decks = Corpus.read(dataset)
-    meta = decks.meta
+    print(f"Loaded {len(decks.data):,} decks from {dataset}")
+    return decks, _vocabulary(decks.meta, vocabulary_option)
+
+
+def _vocabulary(meta, vocabulary_option):
     if vocabulary_option == "dataset":
         if not meta or "mapping" not in meta:
             raise ValueError("dataset has no embedded vocabulary; supply --vocab PATH or pinned")
@@ -69,8 +75,7 @@ def _load(dataset, vocabulary_option):
         vocabulary = PINNED_VOCAB
     else:
         vocabulary = Vocabulary.read(vocabulary_option)
-    print(f"Loaded {len(decks.data):,} decks from {dataset}")
-    return decks, vocabulary
+    return vocabulary
 
 
 # --------------------------------------------------------------------------- #
@@ -80,6 +85,8 @@ def _load(dataset, vocabulary_option):
 def cmd_run(a):
     if "," in a.evo:
         raise ValueError("use sweep for multiple evolution modes")
+    if "," in a.seed:
+        raise ValueError("use sweep for multiple seeds")
     decks, vocabulary = _load(a.dataset, a.vocab)
     do_run(decks, {**base_params(a), "vocabulary": vocabulary})
 
@@ -100,12 +107,22 @@ def cmd_sweep(a):
     }
     keys = list(axes)
     combos = list(itertools.product(*(axes[k] for k in keys)))
+    saves = [None] * len(combos)
+    if a.save:
+        saves = [a.save.replace("{seed}", str(combo[keys.index("seed")])).replace("{index}", str(i))
+                 for i, combo in enumerate(combos, 1)]
+        targets = [model_path(name) for name in saves]
+        if len(set(targets)) != len(targets):
+            raise ValueError("use {seed} or {index} in --save for distinct sweep checkpoints")
+        for target in targets:
+            if target.exists() or target.with_suffix(".meta.json").exists():
+                raise ValueError(f"sweep checkpoint already exists: {target}")
     print(f"Sweep: {len(combos)} run(s)\n")
     recs = []
     for i, combo in enumerate(combos, 1):
         p = base_params(a)
         p.update(dict(zip(keys, combo)))
-        p["save"] = None
+        p["save"] = saves[i - 1]
         p["vocabulary"] = vocabulary
         label = ", ".join(f"{k}={p[k]}" for k in keys if len(axes[k]) > 1) or "default"
         print(f"[{i}/{len(combos)}] {label}")
@@ -114,7 +131,7 @@ def cmd_sweep(a):
         except Exception as e:
             print(f"  FAILED: {e}")
     if recs:
-        metric = "mean_recall" if a.task == "multilabel" else "top1"
+        metric = "mean_recall" if a.robustness or a.task == "multilabel" else "top1"
         # Collapsing variants changes both the target and the usable population.
         groups = {}
         for record in recs:
@@ -140,6 +157,15 @@ def cmd_list(a):
     if not rows:
         print("No matching results.")
         return
+    protocols = set()
+    for row in rows:
+        partition = row.get("partition", {})
+        fold = row.get("evaluated")
+        protocols.add((partition.get("rows_sha256"), partition.get(fold, {}).get("ordinal_sha256"),
+                       fold, row.get("mapping_sha256"), row.get("evo_mode") == "ignore",
+                       row["metrics"].get("evaluation_version")))
+    if len(protocols) > 1 or any(None in protocol for protocol in protocols):
+        print("Warning: mixed or unverified evaluations. Use benchmark for a paired comparison.")
     rows.sort(key=lambda r: _metric_sort_key(r, a.sort))
     _table(rows[: a.limit])
 
@@ -207,24 +233,45 @@ def cmd_eval(a):
     print(f"  model vocabulary {model.vocabulary.hash}, task={model.meta.get('task', 'loo')}, "
           f"scoring version={TASK_VERSION}")
     for k, v in rep.items():
+        if k == "by_reveal":
+            continue
         value = f"{v:.4f}" if isinstance(v, float) else v
         print(f"  {k:12} {'n/a' if v is None else value}")
+    columns = ("top1", "top3", "top5", "precision3", "precision5", "recall3", "recall5",
+               "recall_at_hidden", "ece", "brier", "inclusion_brier", "predicted_count")
+    print("revealed  contexts  " + " ".join(f"{key:>8}" for key in columns))
+    for r, row in rep["by_reveal"].items():
+        print(f"{r:>8}  {row['contexts']:>8}  " + " ".join(
+            f"{_metric_text(row, key):>{max(len(key), 8)}}" for key in columns))
 
 
 def cmd_split(a):
     from clash_predictor.data.splitting import Corpus, export_training
 
+    if (a.vocab or a.exhaustive) and not a.benchmark_out:
+        raise ValueError("--vocab and --exhaustive require --benchmark-out on split")
     corpus = Corpus.read(a.dataset)
     parts, report = corpus.partition(strategy=a.split, split_seed=a.split_seed,
                                      val_frac=a.val_frac, test_frac=a.test_frac,
                                      battle_type=a.battle_type, val_from=a.val_from, test_from=a.test_from,
                                      sample=a.sample, evo_mode=a.evo,
                                      weighting="unique" if a.dedupe else a.weighting)
-    if a.compare:
-        report["overlap"] = corpus.overlap(Corpus.read(a.compare))
+    overlap = corpus.overlap(Corpus.read(a.compare)) if a.compare else None
     if a.train_out:
         export_training(a.dataset, parts["train"], report, a.train_out)
+    if a.benchmark_out:
+        from clash_predictor.experiments.benchmark import freeze
+        from clash_predictor.experiments.training import projected_vocabulary
+        vocab = projected_vocabulary(corpus, _vocabulary(corpus.meta, a.vocab or "pinned"))
+        report["benchmark_sha256"] = freeze(a.benchmark_out, report, vocab, a.exhaustive)
+    if overlap:
+        report["overlap"] = overlap
     print(json.dumps(report, indent=2))
+
+
+def cmd_benchmark(a):
+    from clash_predictor.experiments.benchmark import run
+    run(a)
 
 
 def cmd_datasets(a):
@@ -319,9 +366,12 @@ def _add_common(sp):
     sp.add_argument("--patience", type=int, default=6)
     _add_partition(sp)
     sp.add_argument("--seed", default="42")
-    sp.add_argument("--robustness", action="store_true",
-                    help="score all partial reveal counts (automatic for multilabel)")
-    sp.add_argument("--save", default=None, help="persist model under models/<name>")
+    scoring = sp.add_mutually_exclusive_group()
+    scoring.add_argument("--robustness", action="store_true", default=True,
+                         help="score all partial reveal counts (default)")
+    scoring.add_argument("--last-only", dest="robustness", action="store_false",
+                         help="skip partial evaluation for a faster LOO run")
+    sp.add_argument("--save", default=None, help="persist under models/ (sweep supports {seed} and {index})")
     sp.add_argument("--tag", default=None)
 
 
@@ -348,14 +398,28 @@ def main():
     sp.add_argument("--evo", choices=("default", "ignore", "both"), default="default")
     sp.add_argument("--compare", help="check for shared observation IDs and players with another gzip")
     sp.add_argument("--train-out", help="write the training rows for retrieval to a new gzip")
+    sp.add_argument("--benchmark-out", help="freeze splits, vocabulary and masks in a new JSON manifest")
+    sp.add_argument("--vocab", help="benchmark vocabulary (pinned, dataset or a snapshot path)")
+    sp.add_argument("--exhaustive", action="store_true", help="freeze all 254 masks per deck")
     _add_partition(sp)
     sp.set_defaults(func=cmd_split)
+
+    sp = sub.add_parser("benchmark", help="Compare baselines, checkpoints and hybrids on frozen masks")
+    sp.add_argument("--dataset", required=True)
+    sp.add_argument("--manifest", required=True, help="JSON from split --benchmark-out")
+    sp.add_argument("--partition", choices=("validation", "test"), default="validation")
+    sp.add_argument("--model", nargs=2, metavar=("NAME", "PATH"), action="append", default=[],
+                    help="repeat a name for training seeds, also scores hybrid/NAME")
+    sp.add_argument("--compare", nargs=2, metavar=("CANDIDATE", "REFERENCE"),
+                    help="paired mean recall delta, e.g. hybrid/net net")
+    sp.add_argument("--out", help="write full JSON to a new file and print only the summary")
+    sp.set_defaults(func=cmd_benchmark)
 
     sp = sub.add_parser("list")
     sp.add_argument("--dataset"); sp.add_argument("--backend"); sp.add_argument("--tag")
     sp.add_argument("--evaluated", choices=("validation", "test"))
     sp.add_argument("--task", choices=TASKS)
-    sp.add_argument("--sort", default="top1", choices=["top1", "top3", "top5", "ece", "mean_recall"])
+    sp.add_argument("--sort", default="mean_recall", choices=["top1", "top3", "top5", "ece", "mean_recall"])
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--stale-ok", dest="stale_ok", action="store_true",
                     help="include runs from a different vocab_hash")

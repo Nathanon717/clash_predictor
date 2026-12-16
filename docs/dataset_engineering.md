@@ -245,6 +245,8 @@ risk. Batch expansion bounds contexts and probabilities. Explicit legacy
 `load_dataset`, `encode_sequences` and full-array model APIs still materialize
 their results.
 
+The [benchmark runner](evaluation_and_benchmarking.md) freezes the split,
+scores training-only baselines, and reports paired player-clustered intervals.
 For uncertainty, compare methods on the same held-out observations. Aggregate
 the eight targets per deck first. Resample owners or time blocks appropriate
 to the claim and report variation over training seeds separately. An interval

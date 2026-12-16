@@ -142,7 +142,7 @@ hybrid. A plain retrieval dataset defaults to exact matching.
 | `ece` | Ten-bin top-prediction calibration error on those same rows, aggregated globally |
 | `precision1_hH` | Fraction of contexts whose first guess belongs to the H hidden cards |
 | `recall_hH` | Fraction of H hidden cards in the first H guesses, averaged over contexts |
-| `mean_recall` | Unweighted mean of the seven recall values, used to rank multilabel sweeps |
+| `mean_recall` | Unweighted mean of the seven recall values, used to rank full sweeps |
 | `robust@kK` | Recall in the first five guesses given K **revealed** cards |
 
 For H = 1, the full report reuses all eight LOO rows. For each of K = 1
@@ -155,8 +155,9 @@ rows changes the masks. Averaging over all hidden cards gives the expected
 hit for a uniformly selected hidden card without a second random draw.
 For seven hidden cards the maximum possible top-five recall is 5/7.
 
-Use `--robustness` for LOO training runs. Multilabel runs and `eval` include
-the partial report automatically. Empty coverage yields unavailable metrics.
+Both tasks and `eval` include the partial report by default. Use `--last-only`
+for faster LOO runs. See the [benchmark guide](evaluation_and_benchmarking.md)
+for `by_reveal`, the exhaustive option and paired tests. Empty coverage yields unavailable metrics.
 Check each H separately. A mask is a repeated measurement on a deck, so use
 the observation or player as the resampling unit for uncertainty estimates.
 Re-score old checkpoints under version 2 before comparing. Older result rows

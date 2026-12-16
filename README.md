@@ -54,7 +54,8 @@ python exp.py predict --seen Knight Zap --tower "Tower Princess" --model models/
 Torch and transformer support both tasks. Sklearn supports LOO. Multilabel
 scores estimate individual inclusion probabilities. They need not sum to one.
 With fewer than seven reveals, a LOO model only provides ranking weights.
-`--robustness` evaluates all reveal counts and is automatic for multilabel.
+Both tasks now evaluate all reveal counts by default. `--robustness` remains
+accepted. Use `--last-only` for a faster LOO run.
 Compare `recall_h1` through `recall_h7` on the same labels, masks and scored
 population. The suffix counts **hidden** cards. In the older `robust@k`
 names, k counts **revealed** cards.
@@ -66,6 +67,28 @@ outputs absent from their training decks. Evaluation uses the saved evolution
 mode. Re-evaluate old models before comparing scores. See the
 [task audit and protocol](docs/task_formulation_and_encoding.md) and
 [research ideas](docs/task_formulation_and_encoding_ideas.md).
+
+## Benchmark a change
+
+**Mean Recall@H** is the primary deck-completion metric. At each reveal count,
+give the predictor as many guesses as there are hidden cards (H), measure
+the fraction recovered, then average the seven scores equally. Keep
+last-card accuracy, precision, calibration and coverage alongside it.
+
+```sh
+python exp.py split --dataset replay.json.gz --vocab dataset --benchmark-out fixed.json
+python exp.py benchmark --dataset replay.json.gz --manifest fixed.json --model last models/last.pt --model partial models/partial.pt --compare partial last --out validation.json
+```
+
+This scores the checkpoints above, both retrieval-first hybrids, exact
+retrieval and two popularity baselines on identical validation contexts.
+Repeat `--model NAME PATH` under the same name for multiple training seeds.
+Omit models to run the baselines alone. For small datasets, add
+`--exhaustive` to `split` to use all 254 reveal subsets per deck.
+The [benchmark guide](docs/evaluation_and_benchmarking.md) covers two frozen
+datasets, population slices, paired uncertainty, limitations and the final
+test procedure. [Research ideas](docs/evaluation_and_benchmarking_ideas.md)
+are separate.
 
 ## Local research files
 
@@ -100,9 +123,8 @@ Three backends on a 73k-deck ranked dataset (deck-level train/test split,
 | `sklearn`     | 0.240     | 0.420     | 0.515     | 0.078     |
 
 Here the true eighth card was in the five-card shortlist about half the time.
-Pass `--robustness` to include `robust@k` (top-5 accuracy from only `k` revealed
-cards). Version 2 computes this as the fraction of all hidden cards in the
-top five, averaged over masks.
+Current `robust@k` scores give the fraction of all hidden cards in the top
+five after `k` reveals, averaged over masks.
 
 ## Setup
 
@@ -381,7 +403,9 @@ out base sets. `--split-seed` controls partitioning independently of `--seed`.
 
 **Changed behavior.** Experiment `--sample` and `--dedupe` now affect training
 only. `--weighting` accepts `frequency`, `unique`, `player-deck` or `player`.
-Sweeps rank validation by top-1 for LOO and mean recall for multilabel.
+Sweeps rank validation by mean recall for both tasks, or top-1 with
+`--last-only`. The results list defaults to mean recall. Use `--sort top1`
+to browse older last-card runs.
 Single runs still score test unless you specify
 `--evaluate validation`. New checkpoints replay the original partition in
 `eval`. Use `--external` for a separate, ID-disjoint file. See the
