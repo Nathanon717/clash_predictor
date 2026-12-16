@@ -42,3 +42,5 @@ htmlcov/
 /data/datasets/battles.sqlite3.legacy-*
 /data/datasets/.battles.sqlite3.locks/
 /data/datasets/.league-crawls/
+literature/experiments/*/checkpoints/
+literature/**/*.pt

@@ -1,0 +1,1803 @@
+{
+  "config": {
+    "dataset": "C:\\stuff\\dev\\clash_predictor\\data\\datasets\\200k_evo.json.gz",
+    "vocab_size": 180,
+    "vocab_hash": "b8f159ec2719",
+    "n_sample": 50000,
+    "n_train_total": 40000,
+    "n_tr": 36000,
+    "n_val": 4000,
+    "n_test": 10000,
+    "loo_matched_count": 48452,
+    "loo_matched_frac": 0.60565,
+    "embed_dim": 64,
+    "hidden": [
+      256,
+      128
+    ],
+    "dropout": 0.2,
+    "lr": 0.001,
+    "batch_size": 1024,
+    "max_epochs": 300,
+    "patience": 15,
+    "masks_per_deck_per_epoch": 8,
+    "seed": 42,
+    "device": "cuda",
+    "gpu_name": "NVIDIA GeForce RTX 4070 SUPER",
+    "n_anti_synergy_pairs": 1630
+  },
+  "models": {
+    "A_loo_ce": {
+      "family": "softmax",
+      "train": {
+        "epochs_run": 112,
+        "best_epoch": 97,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 1.66482,
+        "train_time_s": 39.74,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.59675,
+        "top3": 0.74533,
+        "top5": 0.79334,
+        "nll": 1.6884,
+        "ece": 0.00933,
+        "ece_raw_conf": 0.00933,
+        "mean_p_true_cat": 0.4944,
+        "matched": {
+          "n": 48452,
+          "top1": 0.78329,
+          "top3": 0.91689,
+          "top5": 0.9433,
+          "nll": 0.80887
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.31026,
+          "top3": 0.48184,
+          "top5": 0.56302,
+          "nll": 3.0392
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.487,
+            "top3": 0.62701,
+            "top5": 0.67691,
+            "nll": 2.28368
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.63091,
+            "top3": 0.78062,
+            "top5": 0.83032,
+            "nll": 1.49265
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.69878,
+            "top3": 0.85907,
+            "top5": 0.89976,
+            "nll": 1.16048
+          }
+        }
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.591,
+            "prec_at_1": 0.591,
+            "ml_ece": 0.0001,
+            "mean_marg_sum": 1.0
+          },
+          "2": {
+            "recall_at_k": 0.41505,
+            "prec_at_1": 0.591,
+            "ml_ece": 0.0036,
+            "mean_marg_sum": 1.7557
+          },
+          "3": {
+            "recall_at_k": 0.31543,
+            "prec_at_1": 0.5029,
+            "ml_ece": 0.00737,
+            "mean_marg_sum": 2.6852
+          },
+          "4": {
+            "recall_at_k": 0.26185,
+            "prec_at_1": 0.4273,
+            "ml_ece": 0.01018,
+            "mean_marg_sum": 3.7394
+          },
+          "5": {
+            "recall_at_k": 0.21778,
+            "prec_at_1": 0.3471,
+            "ml_ece": 0.01436,
+            "mean_marg_sum": 4.7785
+          },
+          "6": {
+            "recall_at_k": 0.17843,
+            "prec_at_1": 0.2741,
+            "ml_ece": 0.01915,
+            "mean_marg_sum": 5.8334
+          },
+          "7": {
+            "recall_at_k": 0.14161,
+            "prec_at_1": 0.1852,
+            "ml_ece": 0.02627,
+            "mean_marg_sum": 6.8283
+          }
+        },
+        "mean_recall_at_k": 0.30302,
+        "mean_ml_ece": 0.01157
+      }
+    },
+    "B_loo_ce_subs": {
+      "family": "softmax",
+      "train": {
+        "epochs_run": 132,
+        "best_epoch": 117,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 1.61648,
+        "train_time_s": 47.59,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.59842,
+        "top3": 0.74813,
+        "top5": 0.79688,
+        "nll": 1.65615,
+        "ece": 0.01184,
+        "ece_raw_conf": 0.01184,
+        "mean_p_true_cat": 0.49479,
+        "matched": {
+          "n": 48452,
+          "top1": 0.77869,
+          "top3": 0.91455,
+          "top5": 0.94025,
+          "nll": 0.8119
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.32157,
+          "top3": 0.49252,
+          "top5": 0.57668,
+          "nll": 2.95276
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.49201,
+            "top3": 0.63031,
+            "top5": 0.68094,
+            "nll": 2.22903
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.62836,
+            "top3": 0.78564,
+            "top5": 0.83531,
+            "nll": 1.46195
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.70512,
+            "top3": 0.8556,
+            "top5": 0.89893,
+            "nll": 1.16227
+          }
+        }
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.5974,
+            "prec_at_1": 0.5974,
+            "ml_ece": 9e-05,
+            "mean_marg_sum": 1.0
+          },
+          "2": {
+            "recall_at_k": 0.43985,
+            "prec_at_1": 0.608,
+            "ml_ece": 0.00321,
+            "mean_marg_sum": 1.752
+          },
+          "3": {
+            "recall_at_k": 0.338,
+            "prec_at_1": 0.5253,
+            "ml_ece": 0.00638,
+            "mean_marg_sum": 2.6859
+          },
+          "4": {
+            "recall_at_k": 0.27577,
+            "prec_at_1": 0.4392,
+            "ml_ece": 0.00885,
+            "mean_marg_sum": 3.7706
+          },
+          "5": {
+            "recall_at_k": 0.2193,
+            "prec_at_1": 0.3423,
+            "ml_ece": 0.0127,
+            "mean_marg_sum": 4.826
+          },
+          "6": {
+            "recall_at_k": 0.17695,
+            "prec_at_1": 0.2597,
+            "ml_ece": 0.01828,
+            "mean_marg_sum": 5.8571
+          },
+          "7": {
+            "recall_at_k": 0.12891,
+            "prec_at_1": 0.1904,
+            "ml_ece": 0.02798,
+            "mean_marg_sum": 6.8727
+          }
+        },
+        "mean_recall_at_k": 0.31088,
+        "mean_ml_ece": 0.01107
+      }
+    },
+    "C_ml_bce": {
+      "family": "sigmoid",
+      "train": {
+        "epochs_run": 134,
+        "best_epoch": 119,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 0.061931,
+        "train_time_s": 53.9,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.56115,
+        "top3": 0.71413,
+        "top5": 0.76712,
+        "nll": 1.86285,
+        "ece": 0.04564,
+        "ece_raw_conf": 0.03937,
+        "mean_p_true_cat": 0.42534,
+        "matched": {
+          "n": 48452,
+          "top1": 0.72608,
+          "top3": 0.86909,
+          "top5": 0.90399,
+          "nll": 1.08453
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.30785,
+          "top3": 0.47613,
+          "top5": 0.55693,
+          "nll": 3.05822
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.44734,
+            "top3": 0.5875,
+            "top5": 0.64473,
+            "nll": 2.4511
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.59089,
+            "top3": 0.74884,
+            "top5": 0.8033,
+            "nll": 1.68523
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.68083,
+            "top3": 0.8433,
+            "top5": 0.8856,
+            "nll": 1.30261
+          }
+        },
+        "mean_sig_sum_k1": 1.0312,
+        "mean_sig_true_k1": 0.43778
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.5554,
+            "prec_at_1": 0.5554,
+            "ml_ece": 0.00037,
+            "mean_marg_sum": 1.0334
+          },
+          "2": {
+            "recall_at_k": 0.5641,
+            "prec_at_1": 0.6507,
+            "ml_ece": 0.0006,
+            "mean_marg_sum": 2.0038
+          },
+          "3": {
+            "recall_at_k": 0.5524,
+            "prec_at_1": 0.6784,
+            "ml_ece": 0.00084,
+            "mean_marg_sum": 3.0151
+          },
+          "4": {
+            "recall_at_k": 0.5386,
+            "prec_at_1": 0.6817,
+            "ml_ece": 0.00146,
+            "mean_marg_sum": 3.9909
+          },
+          "5": {
+            "recall_at_k": 0.50706,
+            "prec_at_1": 0.6605,
+            "ml_ece": 0.0024,
+            "mean_marg_sum": 4.9116
+          },
+          "6": {
+            "recall_at_k": 0.4354,
+            "prec_at_1": 0.5945,
+            "ml_ece": 0.00279,
+            "mean_marg_sum": 5.9335
+          },
+          "7": {
+            "recall_at_k": 0.31393,
+            "prec_at_1": 0.4523,
+            "ml_ece": 0.00161,
+            "mean_marg_sum": 7.188
+          }
+        },
+        "mean_recall_at_k": 0.49527,
+        "mean_ml_ece": 0.00144
+      }
+    },
+    "D1_ml_asl_g4_c05": {
+      "family": "sigmoid",
+      "train": {
+        "epochs_run": 60,
+        "best_epoch": 45,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 0.021487,
+        "train_time_s": 29.84,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.54121,
+        "top3": 0.69532,
+        "top5": 0.7521,
+        "nll": 3.58894,
+        "ece": 0.49751,
+        "ece_raw_conf": 0.23315,
+        "mean_p_true_cat": 0.04058,
+        "matched": {
+          "n": 48452,
+          "top1": 0.70629,
+          "top3": 0.85239,
+          "top5": 0.89214,
+          "nll": 3.13347
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.28769,
+          "top3": 0.4541,
+          "top5": 0.53702,
+          "nll": 4.28846
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.41592,
+            "top3": 0.55744,
+            "top5": 0.613,
+            "nll": 3.82652
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.57304,
+            "top3": 0.7336,
+            "top5": 0.79247,
+            "nll": 3.53439
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.67519,
+            "top3": 0.83484,
+            "top5": 0.88855,
+            "nll": 3.32076
+          }
+        },
+        "mean_sig_sum_k1": 27.4467,
+        "mean_sig_true_k1": 0.69191
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.538,
+            "prec_at_1": 0.538,
+            "ml_ece": 0.16011,
+            "mean_marg_sum": 27.4274
+          },
+          "2": {
+            "recall_at_k": 0.54755,
+            "prec_at_1": 0.6323,
+            "ml_ece": 0.19839,
+            "mean_marg_sum": 35.0574
+          },
+          "3": {
+            "recall_at_k": 0.5389,
+            "prec_at_1": 0.6635,
+            "ml_ece": 0.23388,
+            "mean_marg_sum": 42.3358
+          },
+          "4": {
+            "recall_at_k": 0.5258,
+            "prec_at_1": 0.6685,
+            "ml_ece": 0.27151,
+            "mean_marg_sum": 50.0843
+          },
+          "5": {
+            "recall_at_k": 0.49736,
+            "prec_at_1": 0.6473,
+            "ml_ece": 0.31092,
+            "mean_marg_sum": 58.263
+          },
+          "6": {
+            "recall_at_k": 0.43145,
+            "prec_at_1": 0.5923,
+            "ml_ece": 0.35016,
+            "mean_marg_sum": 66.531
+          },
+          "7": {
+            "recall_at_k": 0.31234,
+            "prec_at_1": 0.4497,
+            "ml_ece": 0.39242,
+            "mean_marg_sum": 75.4546
+          }
+        },
+        "mean_recall_at_k": 0.48449,
+        "mean_ml_ece": 0.27391
+      }
+    },
+    "D2_ml_asl_g2_c02": {
+      "family": "sigmoid",
+      "train": {
+        "epochs_run": 92,
+        "best_epoch": 77,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 0.030419,
+        "train_time_s": 46.15,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.5498,
+        "top3": 0.70312,
+        "top5": 0.75971,
+        "nll": 2.88822,
+        "ece": 0.43025,
+        "ece_raw_conf": 0.13513,
+        "mean_p_true_cat": 0.10933,
+        "matched": {
+          "n": 48452,
+          "top1": 0.71462,
+          "top3": 0.85918,
+          "top5": 0.89825,
+          "nll": 2.2492
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.29666,
+          "top3": 0.46345,
+          "top5": 0.54694,
+          "nll": 3.86964
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.4248,
+            "top3": 0.57076,
+            "top5": 0.62864,
+            "nll": 3.23391
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.58997,
+            "top3": 0.7443,
+            "top5": 0.80059,
+            "nll": 2.78842
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.66295,
+            "top3": 0.82625,
+            "top5": 0.88137,
+            "nll": 2.5478
+          }
+        },
+        "mean_sig_sum_k1": 11.0885,
+        "mean_sig_true_k1": 0.5856
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.5463,
+            "prec_at_1": 0.5463,
+            "ml_ece": 0.06113,
+            "mean_marg_sum": 11.0902
+          },
+          "2": {
+            "recall_at_k": 0.55625,
+            "prec_at_1": 0.6441,
+            "ml_ece": 0.08371,
+            "mean_marg_sum": 15.948
+          },
+          "3": {
+            "recall_at_k": 0.5437,
+            "prec_at_1": 0.6722,
+            "ml_ece": 0.10592,
+            "mean_marg_sum": 20.8141
+          },
+          "4": {
+            "recall_at_k": 0.53253,
+            "prec_at_1": 0.6733,
+            "ml_ece": 0.12861,
+            "mean_marg_sum": 25.8301
+          },
+          "5": {
+            "recall_at_k": 0.50276,
+            "prec_at_1": 0.6545,
+            "ml_ece": 0.15396,
+            "mean_marg_sum": 31.3721
+          },
+          "6": {
+            "recall_at_k": 0.43302,
+            "prec_at_1": 0.5892,
+            "ml_ece": 0.18256,
+            "mean_marg_sum": 37.5594
+          },
+          "7": {
+            "recall_at_k": 0.31234,
+            "prec_at_1": 0.4526,
+            "ml_ece": 0.21855,
+            "mean_marg_sum": 45.1238
+          }
+        },
+        "mean_recall_at_k": 0.48956,
+        "mean_ml_ece": 0.13349
+      }
+    },
+    "E_orderless_nade": {
+      "family": "softmax",
+      "train": {
+        "epochs_run": 192,
+        "best_epoch": 177,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 3.019701,
+        "train_time_s": 77.27,
+        "n_params": 84340
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.57531,
+        "top3": 0.72876,
+        "top5": 0.7813,
+        "nll": 1.75366,
+        "ece": 0.02783,
+        "ece_raw_conf": 0.02783,
+        "mean_p_true_cat": 0.45765,
+        "matched": {
+          "n": 48452,
+          "top1": 0.74492,
+          "top3": 0.88655,
+          "top5": 0.91839,
+          "nll": 0.97237
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.31482,
+          "top3": 0.48643,
+          "top5": 0.57075,
+          "nll": 2.95358
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.46822,
+            "top3": 0.6083,
+            "top5": 0.66147,
+            "nll": 2.31835
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.60765,
+            "top3": 0.76561,
+            "top5": 0.81989,
+            "nll": 1.56266
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.67731,
+            "top3": 0.84234,
+            "top5": 0.88957,
+            "nll": 1.26581
+          }
+        }
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.573,
+            "prec_at_1": 0.573,
+            "ml_ece": 0.00031,
+            "mean_marg_sum": 1.0
+          },
+          "2": {
+            "recall_at_k": 0.57015,
+            "prec_at_1": 0.6531,
+            "ml_ece": 0.00104,
+            "mean_marg_sum": 1.9542
+          },
+          "3": {
+            "recall_at_k": 0.5539,
+            "prec_at_1": 0.6698,
+            "ml_ece": 0.00131,
+            "mean_marg_sum": 2.9454
+          },
+          "4": {
+            "recall_at_k": 0.53673,
+            "prec_at_1": 0.6717,
+            "ml_ece": 0.00188,
+            "mean_marg_sum": 3.9605
+          },
+          "5": {
+            "recall_at_k": 0.50202,
+            "prec_at_1": 0.6501,
+            "ml_ece": 0.00274,
+            "mean_marg_sum": 4.9827
+          },
+          "6": {
+            "recall_at_k": 0.43118,
+            "prec_at_1": 0.5838,
+            "ml_ece": 0.00321,
+            "mean_marg_sum": 5.9975
+          },
+          "7": {
+            "recall_at_k": 0.31096,
+            "prec_at_1": 0.4383,
+            "ml_ece": 0.00229,
+            "mean_marg_sum": 6.9999
+          }
+        },
+        "mean_recall_at_k": 0.49685,
+        "mean_ml_ece": 0.00182
+      }
+    },
+    "E_orderless_nade_kemb": {
+      "family": "softmax",
+      "train": {
+        "epochs_run": 192,
+        "best_epoch": 177,
+        "stop_reason": "early_stopping",
+        "best_val_loss": 3.01833,
+        "train_time_s": 82.74,
+        "n_params": 88564
+      },
+      "loo": {
+        "n_samples": 80000,
+        "top1": 0.57652,
+        "top3": 0.73166,
+        "top5": 0.78266,
+        "nll": 1.75014,
+        "ece": 0.02466,
+        "ece_raw_conf": 0.02466,
+        "mean_p_true_cat": 0.46017,
+        "matched": {
+          "n": 48452,
+          "top1": 0.74684,
+          "top3": 0.89024,
+          "top5": 0.92031,
+          "nll": 0.96448
+        },
+        "unmatched": {
+          "n": 31548,
+          "top1": 0.31495,
+          "top3": 0.48811,
+          "top5": 0.57126,
+          "nll": 2.95678
+        },
+        "by_card_freq": {
+          "rare_lt5pct": {
+            "n": 26349,
+            "top1": 0.46924,
+            "top3": 0.61035,
+            "top5": 0.66059,
+            "nll": 2.31935
+          },
+          "medium_5_15pct": {
+            "n": 38048,
+            "top1": 0.60524,
+            "top3": 0.76948,
+            "top5": 0.82286,
+            "nll": 1.55995
+          },
+          "common_gt15pct": {
+            "n": 15603,
+            "top1": 0.68769,
+            "top3": 0.84432,
+            "top5": 0.89079,
+            "nll": 1.25272
+          }
+        }
+      },
+      "multicard": {
+        "per_k": {
+          "1": {
+            "recall_at_k": 0.5706,
+            "prec_at_1": 0.5706,
+            "ml_ece": 0.00026,
+            "mean_marg_sum": 1.0
+          },
+          "2": {
+            "recall_at_k": 0.5678,
+            "prec_at_1": 0.6579,
+            "ml_ece": 0.00111,
+            "mean_marg_sum": 1.9582
+          },
+          "3": {
+            "recall_at_k": 0.5546,
+            "prec_at_1": 0.6715,
+            "ml_ece": 0.00145,
+            "mean_marg_sum": 2.9513
+          },
+          "4": {
+            "recall_at_k": 0.5349,
+            "prec_at_1": 0.669,
+            "ml_ece": 0.00189,
+            "mean_marg_sum": 3.9638
+          },
+          "5": {
+            "recall_at_k": 0.50184,
+            "prec_at_1": 0.6405,
+            "ml_ece": 0.00251,
+            "mean_marg_sum": 4.9837
+          },
+          "6": {
+            "recall_at_k": 0.42982,
+            "prec_at_1": 0.5805,
+            "ml_ece": 0.00308,
+            "mean_marg_sum": 5.9979
+          },
+          "7": {
+            "recall_at_k": 0.31019,
+            "prec_at_1": 0.445,
+            "ml_ece": 0.00242,
+            "mean_marg_sum": 7.0
+          }
+        },
+        "mean_recall_at_k": 0.49568,
+        "mean_ml_ece": 0.00182
+      }
+    }
+  },
+  "decoding_study": {
+    "model": "E_orderless_nade",
+    "n_subset": 2000,
+    "full_10k_single_vs_greedy": {
+      "2": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0523,
+          "new_role_collision_rate": 0.0259,
+          "pred_internal_role_collision_rate": 0.0023,
+          "pred_internal_anti_synergy_rate": 0.0078,
+          "new_anti_synergy_rate": 0.0788,
+          "pred_internal_pmi": 0.3875,
+          "pred_cross_pmi": 0.3878,
+          "in_train_deck_rate": 0.5807
+        },
+        "single_shot": {
+          "recall_at_k": 0.57015,
+          "exact_set_match": 0.3922,
+          "evo_conflict_rate": 0.0153,
+          "full_role_collision_rate": 0.0624,
+          "new_role_collision_rate": 0.0358,
+          "pred_internal_role_collision_rate": 0.0186,
+          "pred_internal_anti_synergy_rate": 0.0444,
+          "new_anti_synergy_rate": 0.0787,
+          "pred_internal_pmi": 0.2953,
+          "pred_cross_pmi": 0.5428,
+          "in_train_deck_rate": 0.4664
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.57035,
+          "exact_set_match": 0.3949,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0599,
+          "new_role_collision_rate": 0.0333,
+          "pred_internal_role_collision_rate": 0.0147,
+          "pred_internal_anti_synergy_rate": 0.0292,
+          "new_anti_synergy_rate": 0.064,
+          "pred_internal_pmi": 0.3826,
+          "pred_cross_pmi": 0.5414,
+          "in_train_deck_rate": 0.4714
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.5701,
+          "exact_set_match": 0.4165,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0467,
+          "new_role_collision_rate": 0.0196,
+          "pred_internal_role_collision_rate": 0.001,
+          "pred_internal_anti_synergy_rate": 0.0007,
+          "new_anti_synergy_rate": 0.0406,
+          "pred_internal_pmi": 0.7168,
+          "pred_cross_pmi": 0.5417,
+          "in_train_deck_rate": 0.494
+        }
+      },
+      "3": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0523,
+          "new_role_collision_rate": 0.0346,
+          "pred_internal_role_collision_rate": 0.0073,
+          "pred_internal_anti_synergy_rate": 0.0208,
+          "new_anti_synergy_rate": 0.0993,
+          "pred_internal_pmi": 0.3839,
+          "pred_cross_pmi": 0.3856,
+          "in_train_deck_rate": 0.5807
+        },
+        "single_shot": {
+          "recall_at_k": 0.5539,
+          "exact_set_match": 0.2843,
+          "evo_conflict_rate": 0.0318,
+          "full_role_collision_rate": 0.0849,
+          "new_role_collision_rate": 0.0679,
+          "pred_internal_role_collision_rate": 0.0481,
+          "pred_internal_anti_synergy_rate": 0.0868,
+          "new_anti_synergy_rate": 0.1188,
+          "pred_internal_pmi": 0.3847,
+          "pred_cross_pmi": 0.5607,
+          "in_train_deck_rate": 0.4433
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.5544,
+          "exact_set_match": 0.2885,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0787,
+          "new_role_collision_rate": 0.0618,
+          "pred_internal_role_collision_rate": 0.0407,
+          "pred_internal_anti_synergy_rate": 0.0568,
+          "new_anti_synergy_rate": 0.0901,
+          "pred_internal_pmi": 0.4418,
+          "pred_cross_pmi": 0.5583,
+          "in_train_deck_rate": 0.4535
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.55327,
+          "exact_set_match": 0.3172,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.044,
+          "new_role_collision_rate": 0.0258,
+          "pred_internal_role_collision_rate": 0.0033,
+          "pred_internal_anti_synergy_rate": 0.001,
+          "new_anti_synergy_rate": 0.0474,
+          "pred_internal_pmi": 0.7286,
+          "pred_cross_pmi": 0.5584,
+          "in_train_deck_rate": 0.4962
+        }
+      },
+      "4": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0523,
+          "new_role_collision_rate": 0.041,
+          "pred_internal_role_collision_rate": 0.01,
+          "pred_internal_anti_synergy_rate": 0.0385,
+          "new_anti_synergy_rate": 0.1132,
+          "pred_internal_pmi": 0.3806,
+          "pred_cross_pmi": 0.388,
+          "in_train_deck_rate": 0.5807
+        },
+        "single_shot": {
+          "recall_at_k": 0.53673,
+          "exact_set_match": 0.2106,
+          "evo_conflict_rate": 0.0493,
+          "full_role_collision_rate": 0.1064,
+          "new_role_collision_rate": 0.0946,
+          "pred_internal_role_collision_rate": 0.0761,
+          "pred_internal_anti_synergy_rate": 0.1449,
+          "new_anti_synergy_rate": 0.1714,
+          "pred_internal_pmi": 0.4076,
+          "pred_cross_pmi": 0.5867,
+          "in_train_deck_rate": 0.4129
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.53722,
+          "exact_set_match": 0.2155,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0964,
+          "new_role_collision_rate": 0.0845,
+          "pred_internal_role_collision_rate": 0.0639,
+          "pred_internal_anti_synergy_rate": 0.1002,
+          "new_anti_synergy_rate": 0.1288,
+          "pred_internal_pmi": 0.4522,
+          "pred_cross_pmi": 0.5837,
+          "in_train_deck_rate": 0.4284
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.53587,
+          "exact_set_match": 0.2534,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0409,
+          "new_role_collision_rate": 0.0285,
+          "pred_internal_role_collision_rate": 0.0056,
+          "pred_internal_anti_synergy_rate": 0.0016,
+          "new_anti_synergy_rate": 0.0489,
+          "pred_internal_pmi": 0.7571,
+          "pred_cross_pmi": 0.5828,
+          "in_train_deck_rate": 0.5236
+        }
+      },
+      "5": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0523,
+          "new_role_collision_rate": 0.0471,
+          "pred_internal_role_collision_rate": 0.0179,
+          "pred_internal_anti_synergy_rate": 0.065,
+          "new_anti_synergy_rate": 0.1266,
+          "pred_internal_pmi": 0.3871,
+          "pred_cross_pmi": 0.3879,
+          "in_train_deck_rate": 0.5807
+        },
+        "single_shot": {
+          "recall_at_k": 0.50202,
+          "exact_set_match": 0.1455,
+          "evo_conflict_rate": 0.0655,
+          "full_role_collision_rate": 0.1336,
+          "new_role_collision_rate": 0.1285,
+          "pred_internal_role_collision_rate": 0.1129,
+          "pred_internal_anti_synergy_rate": 0.2182,
+          "new_anti_synergy_rate": 0.2313,
+          "pred_internal_pmi": 0.4102,
+          "pred_cross_pmi": 0.6253,
+          "in_train_deck_rate": 0.3828
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.50226,
+          "exact_set_match": 0.1499,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.1224,
+          "new_role_collision_rate": 0.1173,
+          "pred_internal_role_collision_rate": 0.1001,
+          "pred_internal_anti_synergy_rate": 0.1619,
+          "new_anti_synergy_rate": 0.1763,
+          "pred_internal_pmi": 0.4444,
+          "pred_cross_pmi": 0.6216,
+          "in_train_deck_rate": 0.4075
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.49534,
+          "exact_set_match": 0.1906,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0363,
+          "new_role_collision_rate": 0.0308,
+          "pred_internal_role_collision_rate": 0.0078,
+          "pred_internal_anti_synergy_rate": 0.0009,
+          "new_anti_synergy_rate": 0.0391,
+          "pred_internal_pmi": 0.7896,
+          "pred_cross_pmi": 0.6185,
+          "in_train_deck_rate": 0.5825
+        }
+      }
+    },
+    "subset_2k_all_decoders": {
+      "2": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0565,
+          "new_role_collision_rate": 0.03,
+          "pred_internal_role_collision_rate": 0.0025,
+          "pred_internal_anti_synergy_rate": 0.0085,
+          "new_anti_synergy_rate": 0.088,
+          "pred_internal_pmi": 0.3814,
+          "pred_cross_pmi": 0.374,
+          "in_train_deck_rate": 0.566
+        },
+        "single_shot": {
+          "recall_at_k": 0.5625,
+          "exact_set_match": 0.3855,
+          "evo_conflict_rate": 0.018,
+          "full_role_collision_rate": 0.0575,
+          "new_role_collision_rate": 0.031,
+          "pred_internal_role_collision_rate": 0.0165,
+          "pred_internal_anti_synergy_rate": 0.0495,
+          "new_anti_synergy_rate": 0.081,
+          "pred_internal_pmi": 0.2813,
+          "pred_cross_pmi": 0.5445,
+          "in_train_deck_rate": 0.4555
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.56325,
+          "exact_set_match": 0.3885,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0545,
+          "new_role_collision_rate": 0.028,
+          "pred_internal_role_collision_rate": 0.0115,
+          "pred_internal_anti_synergy_rate": 0.0315,
+          "new_anti_synergy_rate": 0.0635,
+          "pred_internal_pmi": 0.3814,
+          "pred_cross_pmi": 0.5421,
+          "in_train_deck_rate": 0.4605
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.5585,
+          "exact_set_match": 0.4,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.047,
+          "new_role_collision_rate": 0.0205,
+          "pred_internal_role_collision_rate": 0.001,
+          "pred_internal_anti_synergy_rate": 0.0015,
+          "new_anti_synergy_rate": 0.033,
+          "pred_internal_pmi": 0.7137,
+          "pred_cross_pmi": 0.5414,
+          "in_train_deck_rate": 0.4785
+        },
+        "beam8_top1": {
+          "recall_at_k": 0.559,
+          "exact_set_match": 0.404,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.047,
+          "new_role_collision_rate": 0.0205,
+          "pred_internal_role_collision_rate": 0.0015,
+          "pred_internal_anti_synergy_rate": 0.001,
+          "new_anti_synergy_rate": 0.0355,
+          "pred_internal_pmi": 0.7523,
+          "pred_cross_pmi": 0.5431,
+          "in_train_deck_rate": 0.482
+        },
+        "beam8_marg": {
+          "recall_at_k": 0.562,
+          "exact_set_match": 0.3985,
+          "evo_conflict_rate": 0.005,
+          "full_role_collision_rate": 0.0485,
+          "new_role_collision_rate": 0.022,
+          "pred_internal_role_collision_rate": 0.0025,
+          "pred_internal_anti_synergy_rate": 0.014,
+          "new_anti_synergy_rate": 0.044,
+          "pred_internal_pmi": 0.597,
+          "pred_cross_pmi": 0.5459,
+          "in_train_deck_rate": 0.4745
+        },
+        "mc16_marg": {
+          "recall_at_k": 0.5485,
+          "exact_set_match": 0.385,
+          "evo_conflict_rate": 0.0095,
+          "full_role_collision_rate": 0.0595,
+          "new_role_collision_rate": 0.033,
+          "pred_internal_role_collision_rate": 0.014,
+          "pred_internal_anti_synergy_rate": 0.0355,
+          "new_anti_synergy_rate": 0.07,
+          "pred_internal_pmi": 0.3382,
+          "pred_cross_pmi": 0.5194,
+          "in_train_deck_rate": 0.465
+        },
+        "mc64_marg": {
+          "recall_at_k": 0.5565,
+          "exact_set_match": 0.3875,
+          "evo_conflict_rate": 0.0115,
+          "full_role_collision_rate": 0.0535,
+          "new_role_collision_rate": 0.027,
+          "pred_internal_role_collision_rate": 0.0105,
+          "pred_internal_anti_synergy_rate": 0.028,
+          "new_anti_synergy_rate": 0.0575,
+          "pred_internal_pmi": 0.3933,
+          "pred_cross_pmi": 0.5362,
+          "in_train_deck_rate": 0.4705
+        },
+        "mc16_single_sample_avg": {
+          "recall_at_k": 0.42862,
+          "exact_set_match": 0.27663,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.063,
+          "new_role_collision_rate": 0.0375,
+          "pred_internal_role_collision_rate": 0.00262,
+          "pred_internal_anti_synergy_rate": 0.01025,
+          "new_anti_synergy_rate": 0.10462,
+          "pred_internal_pmi": 0.35762,
+          "pred_cross_pmi": 0.3507,
+          "in_train_deck_rate": 0.37912
+        }
+      },
+      "3": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0565,
+          "new_role_collision_rate": 0.039,
+          "pred_internal_role_collision_rate": 0.013,
+          "pred_internal_anti_synergy_rate": 0.0215,
+          "new_anti_synergy_rate": 0.107,
+          "pred_internal_pmi": 0.3832,
+          "pred_cross_pmi": 0.381,
+          "in_train_deck_rate": 0.566
+        },
+        "single_shot": {
+          "recall_at_k": 0.54417,
+          "exact_set_match": 0.274,
+          "evo_conflict_rate": 0.033,
+          "full_role_collision_rate": 0.089,
+          "new_role_collision_rate": 0.072,
+          "pred_internal_role_collision_rate": 0.0535,
+          "pred_internal_anti_synergy_rate": 0.0905,
+          "new_anti_synergy_rate": 0.127,
+          "pred_internal_pmi": 0.3747,
+          "pred_cross_pmi": 0.5585,
+          "in_train_deck_rate": 0.423
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.54533,
+          "exact_set_match": 0.279,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0795,
+          "new_role_collision_rate": 0.063,
+          "pred_internal_role_collision_rate": 0.0425,
+          "pred_internal_anti_synergy_rate": 0.0595,
+          "new_anti_synergy_rate": 0.097,
+          "pred_internal_pmi": 0.4349,
+          "pred_cross_pmi": 0.557,
+          "in_train_deck_rate": 0.434
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.54867,
+          "exact_set_match": 0.3125,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0465,
+          "new_role_collision_rate": 0.028,
+          "pred_internal_role_collision_rate": 0.006,
+          "pred_internal_anti_synergy_rate": 0.002,
+          "new_anti_synergy_rate": 0.0505,
+          "pred_internal_pmi": 0.7165,
+          "pred_cross_pmi": 0.5515,
+          "in_train_deck_rate": 0.4815
+        },
+        "beam8_top1": {
+          "recall_at_k": 0.5475,
+          "exact_set_match": 0.314,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.047,
+          "new_role_collision_rate": 0.0285,
+          "pred_internal_role_collision_rate": 0.0055,
+          "pred_internal_anti_synergy_rate": 0.001,
+          "new_anti_synergy_rate": 0.049,
+          "pred_internal_pmi": 0.7608,
+          "pred_cross_pmi": 0.5586,
+          "in_train_deck_rate": 0.485
+        },
+        "beam8_marg": {
+          "recall_at_k": 0.54867,
+          "exact_set_match": 0.304,
+          "evo_conflict_rate": 0.004,
+          "full_role_collision_rate": 0.0495,
+          "new_role_collision_rate": 0.031,
+          "pred_internal_role_collision_rate": 0.01,
+          "pred_internal_anti_synergy_rate": 0.0185,
+          "new_anti_synergy_rate": 0.0635,
+          "pred_internal_pmi": 0.6828,
+          "pred_cross_pmi": 0.5668,
+          "in_train_deck_rate": 0.464
+        },
+        "mc16_marg": {
+          "recall_at_k": 0.53267,
+          "exact_set_match": 0.2845,
+          "evo_conflict_rate": 0.0195,
+          "full_role_collision_rate": 0.081,
+          "new_role_collision_rate": 0.063,
+          "pred_internal_role_collision_rate": 0.0395,
+          "pred_internal_anti_synergy_rate": 0.07,
+          "new_anti_synergy_rate": 0.1115,
+          "pred_internal_pmi": 0.4063,
+          "pred_cross_pmi": 0.5344,
+          "in_train_deck_rate": 0.4335
+        },
+        "mc64_marg": {
+          "recall_at_k": 0.5475,
+          "exact_set_match": 0.2895,
+          "evo_conflict_rate": 0.015,
+          "full_role_collision_rate": 0.076,
+          "new_role_collision_rate": 0.0585,
+          "pred_internal_role_collision_rate": 0.0385,
+          "pred_internal_anti_synergy_rate": 0.0595,
+          "new_anti_synergy_rate": 0.0975,
+          "pred_internal_pmi": 0.4478,
+          "pred_cross_pmi": 0.5539,
+          "in_train_deck_rate": 0.4475
+        },
+        "mc16_single_sample_avg": {
+          "recall_at_k": 0.41446,
+          "exact_set_match": 0.1895,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0645,
+          "new_role_collision_rate": 0.04625,
+          "pred_internal_role_collision_rate": 0.01087,
+          "pred_internal_anti_synergy_rate": 0.03475,
+          "new_anti_synergy_rate": 0.146,
+          "pred_internal_pmi": 0.33798,
+          "pred_cross_pmi": 0.3489,
+          "in_train_deck_rate": 0.35037
+        }
+      },
+      "4": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0565,
+          "new_role_collision_rate": 0.049,
+          "pred_internal_role_collision_rate": 0.0135,
+          "pred_internal_anti_synergy_rate": 0.039,
+          "new_anti_synergy_rate": 0.116,
+          "pred_internal_pmi": 0.3758,
+          "pred_cross_pmi": 0.3871,
+          "in_train_deck_rate": 0.566
+        },
+        "single_shot": {
+          "recall_at_k": 0.52775,
+          "exact_set_match": 0.205,
+          "evo_conflict_rate": 0.0485,
+          "full_role_collision_rate": 0.0975,
+          "new_role_collision_rate": 0.089,
+          "pred_internal_role_collision_rate": 0.073,
+          "pred_internal_anti_synergy_rate": 0.142,
+          "new_anti_synergy_rate": 0.1675,
+          "pred_internal_pmi": 0.4038,
+          "pred_cross_pmi": 0.5922,
+          "in_train_deck_rate": 0.408
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.5275,
+          "exact_set_match": 0.208,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.09,
+          "new_role_collision_rate": 0.0815,
+          "pred_internal_role_collision_rate": 0.063,
+          "pred_internal_anti_synergy_rate": 0.0985,
+          "new_anti_synergy_rate": 0.125,
+          "pred_internal_pmi": 0.4492,
+          "pred_cross_pmi": 0.5884,
+          "in_train_deck_rate": 0.422
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.52625,
+          "exact_set_match": 0.244,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0405,
+          "new_role_collision_rate": 0.0315,
+          "pred_internal_role_collision_rate": 0.005,
+          "pred_internal_anti_synergy_rate": 0.0015,
+          "new_anti_synergy_rate": 0.0455,
+          "pred_internal_pmi": 0.7552,
+          "pred_cross_pmi": 0.5848,
+          "in_train_deck_rate": 0.511
+        },
+        "beam8_top1": {
+          "recall_at_k": 0.523,
+          "exact_set_match": 0.2465,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0385,
+          "new_role_collision_rate": 0.03,
+          "pred_internal_role_collision_rate": 0.005,
+          "pred_internal_anti_synergy_rate": 0.0005,
+          "new_anti_synergy_rate": 0.05,
+          "pred_internal_pmi": 0.8,
+          "pred_cross_pmi": 0.5884,
+          "in_train_deck_rate": 0.518
+        },
+        "beam8_marg": {
+          "recall_at_k": 0.52775,
+          "exact_set_match": 0.241,
+          "evo_conflict_rate": 0.006,
+          "full_role_collision_rate": 0.0455,
+          "new_role_collision_rate": 0.0365,
+          "pred_internal_role_collision_rate": 0.014,
+          "pred_internal_anti_synergy_rate": 0.018,
+          "new_anti_synergy_rate": 0.067,
+          "pred_internal_pmi": 0.7433,
+          "pred_cross_pmi": 0.5955,
+          "in_train_deck_rate": 0.495
+        },
+        "mc16_marg": {
+          "recall_at_k": 0.52,
+          "exact_set_match": 0.2115,
+          "evo_conflict_rate": 0.029,
+          "full_role_collision_rate": 0.0865,
+          "new_role_collision_rate": 0.0775,
+          "pred_internal_role_collision_rate": 0.0555,
+          "pred_internal_anti_synergy_rate": 0.1005,
+          "new_anti_synergy_rate": 0.1325,
+          "pred_internal_pmi": 0.4473,
+          "pred_cross_pmi": 0.5645,
+          "in_train_deck_rate": 0.4385
+        },
+        "mc64_marg": {
+          "recall_at_k": 0.52975,
+          "exact_set_match": 0.2245,
+          "evo_conflict_rate": 0.024,
+          "full_role_collision_rate": 0.082,
+          "new_role_collision_rate": 0.073,
+          "pred_internal_role_collision_rate": 0.053,
+          "pred_internal_anti_synergy_rate": 0.091,
+          "new_anti_synergy_rate": 0.121,
+          "pred_internal_pmi": 0.4863,
+          "pred_cross_pmi": 0.5846,
+          "in_train_deck_rate": 0.454
+        },
+        "mc16_single_sample_avg": {
+          "recall_at_k": 0.38734,
+          "exact_set_match": 0.13288,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.06575,
+          "new_role_collision_rate": 0.05687,
+          "pred_internal_role_collision_rate": 0.01375,
+          "pred_internal_anti_synergy_rate": 0.06087,
+          "new_anti_synergy_rate": 0.17375,
+          "pred_internal_pmi": 0.33435,
+          "pred_cross_pmi": 0.34585,
+          "in_train_deck_rate": 0.32988
+        }
+      },
+      "5": {
+        "ground_truth": {
+          "recall_at_k": 1.0,
+          "exact_set_match": 1.0,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0565,
+          "new_role_collision_rate": 0.0505,
+          "pred_internal_role_collision_rate": 0.0205,
+          "pred_internal_anti_synergy_rate": 0.07,
+          "new_anti_synergy_rate": 0.1355,
+          "pred_internal_pmi": 0.3936,
+          "pred_cross_pmi": 0.3791,
+          "in_train_deck_rate": 0.566
+        },
+        "single_shot": {
+          "recall_at_k": 0.49,
+          "exact_set_match": 0.1345,
+          "evo_conflict_rate": 0.0675,
+          "full_role_collision_rate": 0.1365,
+          "new_role_collision_rate": 0.1305,
+          "pred_internal_role_collision_rate": 0.1175,
+          "pred_internal_anti_synergy_rate": 0.222,
+          "new_anti_synergy_rate": 0.233,
+          "pred_internal_pmi": 0.4037,
+          "pred_cross_pmi": 0.6203,
+          "in_train_deck_rate": 0.3695
+        },
+        "single_shot_noconflict": {
+          "recall_at_k": 0.4899,
+          "exact_set_match": 0.137,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.124,
+          "new_role_collision_rate": 0.118,
+          "pred_internal_role_collision_rate": 0.103,
+          "pred_internal_anti_synergy_rate": 0.1635,
+          "new_anti_synergy_rate": 0.1765,
+          "pred_internal_pmi": 0.4391,
+          "pred_cross_pmi": 0.6159,
+          "in_train_deck_rate": 0.3935
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.4788,
+          "exact_set_match": 0.179,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.035,
+          "new_role_collision_rate": 0.0285,
+          "pred_internal_role_collision_rate": 0.0085,
+          "pred_internal_anti_synergy_rate": 0.0,
+          "new_anti_synergy_rate": 0.034,
+          "pred_internal_pmi": 0.7934,
+          "pred_cross_pmi": 0.612,
+          "in_train_deck_rate": 0.564
+        },
+        "beam8_top1": {
+          "recall_at_k": 0.4767,
+          "exact_set_match": 0.1825,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0385,
+          "new_role_collision_rate": 0.032,
+          "pred_internal_role_collision_rate": 0.01,
+          "pred_internal_anti_synergy_rate": 0.0,
+          "new_anti_synergy_rate": 0.0375,
+          "pred_internal_pmi": 0.8262,
+          "pred_cross_pmi": 0.6166,
+          "in_train_deck_rate": 0.5835
+        },
+        "beam8_marg": {
+          "recall_at_k": 0.4831,
+          "exact_set_match": 0.176,
+          "evo_conflict_rate": 0.003,
+          "full_role_collision_rate": 0.0465,
+          "new_role_collision_rate": 0.04,
+          "pred_internal_role_collision_rate": 0.017,
+          "pred_internal_anti_synergy_rate": 0.027,
+          "new_anti_synergy_rate": 0.062,
+          "pred_internal_pmi": 0.7837,
+          "pred_cross_pmi": 0.6236,
+          "in_train_deck_rate": 0.545
+        },
+        "mc16_marg": {
+          "recall_at_k": 0.4728,
+          "exact_set_match": 0.1485,
+          "evo_conflict_rate": 0.0385,
+          "full_role_collision_rate": 0.1155,
+          "new_role_collision_rate": 0.11,
+          "pred_internal_role_collision_rate": 0.094,
+          "pred_internal_anti_synergy_rate": 0.173,
+          "new_anti_synergy_rate": 0.189,
+          "pred_internal_pmi": 0.4183,
+          "pred_cross_pmi": 0.5848,
+          "in_train_deck_rate": 0.406
+        },
+        "mc64_marg": {
+          "recall_at_k": 0.4918,
+          "exact_set_match": 0.1545,
+          "evo_conflict_rate": 0.0335,
+          "full_role_collision_rate": 0.126,
+          "new_role_collision_rate": 0.1195,
+          "pred_internal_role_collision_rate": 0.1015,
+          "pred_internal_anti_synergy_rate": 0.153,
+          "new_anti_synergy_rate": 0.166,
+          "pred_internal_pmi": 0.4741,
+          "pred_cross_pmi": 0.6065,
+          "in_train_deck_rate": 0.4375
+        },
+        "mc16_single_sample_avg": {
+          "recall_at_k": 0.33205,
+          "exact_set_match": 0.07537,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.07288,
+          "new_role_collision_rate": 0.06663,
+          "pred_internal_role_collision_rate": 0.02413,
+          "pred_internal_anti_synergy_rate": 0.10562,
+          "new_anti_synergy_rate": 0.20738,
+          "pred_internal_pmi": 0.30197,
+          "pred_cross_pmi": 0.31365,
+          "in_train_deck_rate": 0.28675
+        }
+      }
+    },
+    "qualitative_examples": [
+      {
+        "deck_idx": 11,
+        "revealed": [
+          "Evo Royal Ghost",
+          "Ram Rider",
+          "Spirit Empress",
+          "Evo Furnace",
+          "Boss Bandit"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Arrows",
+          "Skeletons",
+          "Barbarian Barrel"
+        ],
+        "single_shot": [
+          "Barbarian Barrel",
+          "Evo Barbarian Barrel",
+          "Arrows"
+        ],
+        "greedy_unmask": [
+          "Barbarian Barrel",
+          "Skeletons",
+          "Arrows"
+        ],
+        "beam8_top1": [
+          "Arrows",
+          "Barbarian Barrel",
+          "Skeletons"
+        ],
+        "ss_hits": 2,
+        "greedy_hits": 3,
+        "beam8_hits": 3
+      },
+      {
+        "deck_idx": 82,
+        "revealed": [
+          "Royal Ghost",
+          "Electro Wizard",
+          "Zap",
+          "Bandit",
+          "Poison"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Evo P.E.K.K.A",
+          "Evo Battle Ram",
+          "Magic Archer"
+        ],
+        "single_shot": [
+          "Evo Battle Ram",
+          "Evo P.E.K.K.A",
+          "P.E.K.K.A"
+        ],
+        "greedy_unmask": [
+          "Evo Battle Ram",
+          "Evo P.E.K.K.A",
+          "Magic Archer"
+        ],
+        "beam8_top1": [
+          "Evo Battle Ram",
+          "Evo P.E.K.K.A",
+          "Magic Archer"
+        ],
+        "ss_hits": 2,
+        "greedy_hits": 3,
+        "beam8_hits": 3
+      },
+      {
+        "deck_idx": 84,
+        "revealed": [
+          "Berserker",
+          "Ice Spirit",
+          "Electro Spirit",
+          "Elixir Collector",
+          "X-Bow"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Evo Skeleton Army",
+          "Evo Archers",
+          "The Log"
+        ],
+        "single_shot": [
+          "The Log",
+          "Evo Skeletons",
+          "Skeletons"
+        ],
+        "greedy_unmask": [
+          "The Log",
+          "Evo Skeletons",
+          "Archer Queen"
+        ],
+        "beam8_top1": [
+          "Archer Queen",
+          "Evo Skeletons",
+          "The Log"
+        ],
+        "ss_hits": 1,
+        "greedy_hits": 1,
+        "beam8_hits": 1
+      },
+      {
+        "deck_idx": 88,
+        "revealed": [
+          "Phoenix",
+          "Evo Barbarian Barrel",
+          "Bomb Tower",
+          "Golem",
+          "Freeze"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Battle Healer",
+          "Evo Magic Archer",
+          "Void"
+        ],
+        "single_shot": [
+          "Evo Magic Archer",
+          "Evo Knight",
+          "Lumberjack"
+        ],
+        "greedy_unmask": [
+          "Evo Magic Archer",
+          "Battle Healer",
+          "Void"
+        ],
+        "beam8_top1": [
+          "Battle Healer",
+          "Evo Magic Archer",
+          "Void"
+        ],
+        "ss_hits": 1,
+        "greedy_hits": 3,
+        "beam8_hits": 3
+      },
+      {
+        "deck_idx": 129,
+        "revealed": [
+          "Evo Wizard",
+          "Skeleton Army",
+          "Evo Zap",
+          "Tornado",
+          "Sparky"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Electro Wizard",
+          "Giant",
+          "Evo Mini P.E.K.K.A"
+        ],
+        "single_shot": [
+          "Evo Giant",
+          "Evo Mini P.E.K.K.A",
+          "Giant"
+        ],
+        "greedy_unmask": [
+          "Evo Giant",
+          "Evo Mini P.E.K.K.A",
+          "Arrows"
+        ],
+        "beam8_top1": [
+          "Arrows",
+          "Evo Giant",
+          "Evo Mini P.E.K.K.A"
+        ],
+        "ss_hits": 2,
+        "greedy_hits": 1,
+        "beam8_hits": 1
+      },
+      {
+        "deck_idx": 213,
+        "revealed": [
+          "Giant Skeleton",
+          "Skeletons",
+          "Fisherman",
+          "Miner",
+          "Bats"
+        ],
+        "tower": "Tower Princess",
+        "true_hidden": [
+          "Evo Giant Snowball",
+          "Balloon",
+          "Evo Hunter"
+        ],
+        "single_shot": [
+          "Arrows",
+          "Evo Giant Snowball",
+          "Evo Zap"
+        ],
+        "greedy_unmask": [
+          "Arrows",
+          "Evo Furnace",
+          "Evo Skeleton Barrel"
+        ],
+        "beam8_top1": [
+          "Balloon",
+          "Evo Giant Snowball",
+          "Evo Hunter"
+        ],
+        "ss_hits": 1,
+        "greedy_hits": 0,
+        "beam8_hits": 3
+      }
+    ]
+  },
+  "decoding_study_other_e": {
+    "model": "E_orderless_nade_kemb",
+    "full_10k": {
+      "2": {
+        "single_shot": {
+          "recall_at_k": 0.5678,
+          "exact_set_match": 0.3872,
+          "evo_conflict_rate": 0.0164,
+          "full_role_collision_rate": 0.0652,
+          "new_role_collision_rate": 0.0385,
+          "pred_internal_role_collision_rate": 0.0235,
+          "pred_internal_anti_synergy_rate": 0.0448,
+          "new_anti_synergy_rate": 0.0799,
+          "pred_internal_pmi": 0.2831,
+          "pred_cross_pmi": 0.5404,
+          "in_train_deck_rate": 0.4634
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.57255,
+          "exact_set_match": 0.4176,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0457,
+          "new_role_collision_rate": 0.0185,
+          "pred_internal_role_collision_rate": 0.0009,
+          "pred_internal_anti_synergy_rate": 0.0006,
+          "new_anti_synergy_rate": 0.0407,
+          "pred_internal_pmi": 0.7084,
+          "pred_cross_pmi": 0.539,
+          "in_train_deck_rate": 0.4954
+        }
+      },
+      "3": {
+        "single_shot": {
+          "recall_at_k": 0.5546,
+          "exact_set_match": 0.2864,
+          "evo_conflict_rate": 0.0323,
+          "full_role_collision_rate": 0.0919,
+          "new_role_collision_rate": 0.0744,
+          "pred_internal_role_collision_rate": 0.0538,
+          "pred_internal_anti_synergy_rate": 0.0899,
+          "new_anti_synergy_rate": 0.1224,
+          "pred_internal_pmi": 0.371,
+          "pred_cross_pmi": 0.5568,
+          "in_train_deck_rate": 0.442
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.55483,
+          "exact_set_match": 0.3183,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0442,
+          "new_role_collision_rate": 0.0259,
+          "pred_internal_role_collision_rate": 0.0033,
+          "pred_internal_anti_synergy_rate": 0.0012,
+          "new_anti_synergy_rate": 0.0475,
+          "pred_internal_pmi": 0.7272,
+          "pred_cross_pmi": 0.5542,
+          "in_train_deck_rate": 0.5009
+        }
+      },
+      "4": {
+        "single_shot": {
+          "recall_at_k": 0.5349,
+          "exact_set_match": 0.21,
+          "evo_conflict_rate": 0.0511,
+          "full_role_collision_rate": 0.1113,
+          "new_role_collision_rate": 0.0999,
+          "pred_internal_role_collision_rate": 0.0814,
+          "pred_internal_anti_synergy_rate": 0.1433,
+          "new_anti_synergy_rate": 0.1673,
+          "pred_internal_pmi": 0.4048,
+          "pred_cross_pmi": 0.586,
+          "in_train_deck_rate": 0.4166
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.53363,
+          "exact_set_match": 0.2499,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0436,
+          "new_role_collision_rate": 0.0316,
+          "pred_internal_role_collision_rate": 0.0061,
+          "pred_internal_anti_synergy_rate": 0.0019,
+          "new_anti_synergy_rate": 0.0507,
+          "pred_internal_pmi": 0.7509,
+          "pred_cross_pmi": 0.5785,
+          "in_train_deck_rate": 0.5226
+        }
+      },
+      "5": {
+        "single_shot": {
+          "recall_at_k": 0.50184,
+          "exact_set_match": 0.1509,
+          "evo_conflict_rate": 0.0651,
+          "full_role_collision_rate": 0.1439,
+          "new_role_collision_rate": 0.1389,
+          "pred_internal_role_collision_rate": 0.1224,
+          "pred_internal_anti_synergy_rate": 0.2027,
+          "new_anti_synergy_rate": 0.2162,
+          "pred_internal_pmi": 0.4244,
+          "pred_cross_pmi": 0.6243,
+          "in_train_deck_rate": 0.3945
+        },
+        "greedy_unmask": {
+          "recall_at_k": 0.49356,
+          "exact_set_match": 0.1905,
+          "evo_conflict_rate": 0.0,
+          "full_role_collision_rate": 0.0371,
+          "new_role_collision_rate": 0.0317,
+          "pred_internal_role_collision_rate": 0.0104,
+          "pred_internal_anti_synergy_rate": 0.0031,
+          "new_anti_synergy_rate": 0.0426,
+          "pred_internal_pmi": 0.792,
+          "pred_cross_pmi": 0.6199,
+          "in_train_deck_rate": 0.5869
+        }
+      }
+    }
+  },
+  "total_wall_time_s": 174.68
+}

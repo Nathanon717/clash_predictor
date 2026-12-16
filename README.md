@@ -199,6 +199,10 @@ code, pinned vocabulary, manifests and notebook. The archives are optional.
 - [Research notebook](docs/research.md) records the original experiments.
   Historical scores used different splits and vocabularies. Keep them separate
   from new runs in `experiments/local.jsonl`.
+- [Literature knowledge base](literature/README.md) synthesizes cross-domain
+  literature on unordered fixed-size set completion, paywalled references
+  ([paywalled.md](literature/paywalled.md)), and empirical validation suites
+  ([experiments/SUMMARY.md](literature/experiments/SUMMARY.md)).
 - `experiments/historical/` contains CLI logs, CSVs, web experiment records,
   evaluation notes and offline W&B runs. Data, models, logs and credentials
   stay local and are excluded from Git.
