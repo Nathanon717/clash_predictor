@@ -174,3 +174,16 @@ def test_vocabulary_digest_detects_changed_roles():
     meta["mapping"]["playable_tokens"].append(TOWER)
     with pytest.raises(ValueError, match="mapping digest"):
         vocabulary_from_metadata(meta)
+
+
+def test_training_vocabulary_defaults_to_the_dataset_mapping():
+    from clash_predictor.cli import _vocabulary
+    from clash_predictor.vocab import PINNED_VOCAB, Vocabulary
+
+    tokens = ["Archers", "Knight", "Tower Princess"]
+    mapping = Vocabulary({"tokens": tokens, "playable_tokens": tokens[:2],
+                          "tower_troops": tokens[2:]}).export()
+    meta = {"vocab_hash": mapping["vocab_hash"], "mapping": mapping}
+    assert _vocabulary(meta, "auto").tokens == tuple(tokens)
+    assert _vocabulary({}, "auto") is PINNED_VOCAB
+    assert _vocabulary(meta, "pinned") is PINNED_VOCAB

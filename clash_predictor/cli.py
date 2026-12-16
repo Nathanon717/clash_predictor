@@ -83,6 +83,8 @@ def _load(dataset, vocabulary_option):
 
 
 def _vocabulary(meta, vocabulary_option):
+    if vocabulary_option == "auto":
+        vocabulary_option = "dataset" if meta and "mapping" in meta else "pinned"
     if vocabulary_option == "dataset":
         if not meta or "mapping" not in meta:
             raise ValueError("dataset has no embedded vocabulary; supply --vocab PATH or pinned")
@@ -150,6 +152,19 @@ def cmd_sweep(a):
         return 1
 
 
+def _current_vocab_hashes():
+    """The pinned legacy vocabulary and the current catalogue's; catalogue growth makes older runs stale."""
+    from clash_predictor.data.catalogue import CATALOGUE_DIR, load_snapshot
+    from clash_predictor.data.preparation import catalogue_mapping
+    hashes = {vocab_hash}
+    try:
+        current = json.loads((CATALOGUE_DIR / "current.json").read_text(encoding="utf-8"))
+        hashes.add(catalogue_mapping(load_snapshot(current["snapshot_id"]), "levels")["vocab_hash"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return hashes
+
+
 def cmd_list(a):
     rows = read_results()
     for f in ("dataset", "backend", "tag", "evaluated"):
@@ -159,7 +174,8 @@ def cmd_list(a):
     if a.task:
         rows = [r for r in rows if r.get("task", "loo") == a.task]
     if a.stale_ok is False:
-        rows = [r for r in rows if r.get("vocab_hash") == vocab_hash]
+        current = _current_vocab_hashes()
+        rows = [r for r in rows if r.get("vocab_hash") in current]
     if not rows:
         print("No matching results.")
         return
@@ -268,7 +284,7 @@ def cmd_split(a):
     if a.benchmark_out:
         from clash_predictor.experiments.benchmark import freeze
         from clash_predictor.experiments.training import projected_vocabulary
-        vocab = projected_vocabulary(corpus, _vocabulary(corpus.meta, a.vocab or "pinned"))
+        vocab = projected_vocabulary(corpus, _vocabulary(corpus.meta, a.vocab or "auto"))
         report["benchmark_sha256"] = freeze(a.benchmark_out, report, vocab, a.exhaustive)
     if overlap:
         report["overlap"] = overlap
@@ -355,7 +371,9 @@ def _add_partition(sp):
 
 def _add_common(sp):
     sp.add_argument("--dataset", required=True)
-    sp.add_argument("--vocab", default="pinned", help="pinned, dataset, or path to a vocabulary snapshot")
+    sp.add_argument("--vocab", default="auto",
+                    help="auto (the dataset's embedded vocabulary, else pinned), dataset, pinned, "
+                         "or path to a vocabulary snapshot")
     sp.add_argument("--backend", choices=["torch", "transformer"], default="torch")
     sp.add_argument("--task", choices=TASKS, default="loo",
                     help="loo hides one card, multilabel predicts all missing cards (Torch backends)")
@@ -427,7 +445,7 @@ def main():
     sp.add_argument("--compare", help="check for shared observation IDs and players with another gzip")
     sp.add_argument("--train-out", help="write the training rows for retrieval to a new gzip")
     sp.add_argument("--benchmark-out", help="freeze splits, vocabulary and masks in a new JSON manifest")
-    sp.add_argument("--vocab", help="benchmark vocabulary (pinned, dataset or a snapshot path)")
+    sp.add_argument("--vocab", help="benchmark vocabulary (auto by default, pinned, dataset or a snapshot path)")
     sp.add_argument("--exhaustive", action="store_true", help="freeze all 254 masks per deck")
     _add_partition(sp)
     sp.set_defaults(func=cmd_split)
@@ -450,7 +468,7 @@ def main():
     sp.add_argument("--sort", default="mean_recall", choices=["top1", "top3", "top5", "ece", "mean_recall"])
     sp.add_argument("--limit", type=int, default=30)
     sp.add_argument("--stale-ok", dest="stale_ok", action="store_true",
-                    help="include runs from a different vocab_hash")
+                    help="include runs whose vocab_hash is neither pinned nor the current catalogue's")
     sp.set_defaults(func=cmd_list, stale_ok=False)
 
     sp = sub.add_parser("show"); sp.add_argument("id"); sp.set_defaults(func=cmd_show)

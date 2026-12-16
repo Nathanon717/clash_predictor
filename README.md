@@ -41,8 +41,9 @@ by `split --evo ignore --train-out` also matches and returns base names.
 
 ## Train and compare the two tasks
 
-Use a prepared file with an embedded vocabulary. For legacy data omit
-`--vocab dataset` or supply its mapping. Keep validation and test separate.
+Use a prepared file with an embedded vocabulary. Training uses it by default
+and falls back to the pinned vocabulary for legacy files without one; pass
+`--vocab PATH` to choose another. Keep validation and test separate.
 
 ```sh
 python exp.py run --dataset replay.json.gz --vocab dataset --task loo --robustness --evaluate validation --save last.pt
@@ -218,8 +219,12 @@ leaderboard outcomes, and the exhaustion reason. The local pool stores up to
 
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
-keeps its existing JSONL layout and contains rows that project into the pinned
-vocabulary. `--dedupe` collapses identical compositions in the training gzip.
+keeps its existing JSONL layout. Its rows project into a vocabulary built from
+the run's catalogue snapshot, with numeric evolution levels and catalogue names,
+and the gzip header embeds that mapping. Without any catalogue snapshot the run
+falls back to the pinned vocabulary. `--extend` keeps every token of a catalogue
+baseline and adds the current catalogue's new ones, so the vocabulary grows with
+the game; a pinned baseline stays pinned. `--dedupe` collapses identical compositions in the training gzip.
 `--extend` starts a fresh crawl and can revisit previously checked players.
 It skips IDs from the existing training gzip and from earlier source exports,
 including observations omitted by projection or composition deduplication.
@@ -279,8 +284,9 @@ and trophy changes come from battle and participant fields. The result is
 computed from crowns when both counts are available, and any API-supplied
 result is stored separately. Cards and support cards keep their API fields,
 including levels and variant metadata. Missing optional fields are null.
-An explicit empty support list stays empty. The pinned training format maps
-positive evolution levels to `Evo` tokens where those tokens exist.
+An explicit empty support list stays empty. The default training projection
+keeps numeric evolution levels (`Evo Knight`, `Evo[2] Knight`). The legacy
+pinned format maps positive levels to `Evo` tokens where those tokens exist.
 
 Collection checks the catalogue at startup. The final JSON reports added,
 missing, renamed or changed entries by ID. Catalogue checks are separate from
@@ -289,8 +295,8 @@ is incomplete, collection warns and uses the last successful snapshot when
 available. Save `data/raw/catalogue/` with your source files to retain the
 referenced snapshots and their first-seen dates across catalogue changes.
 `refresh_cards.py` now updates this local cache. The committed `cards.json`
-remains the pinned vocabulary for existing datasets and model indices, and its
-ordered token mapping is archived by vocabulary hash before a refresh.
+is the pinned legacy vocabulary for historical datasets, benchmarks and model
+indices. New collections and preparations use the catalogue instead.
 
 ### Population filters
 
@@ -388,29 +394,29 @@ Keep the reports to compare exclusions and usable row counts. Differences
 in the sampled player network can remain even when those settings match.
 Balancing and model experiments are optional steps after preparation.
 
-By default, preparation uses the source's recorded catalogue snapshot, preserves
-observed names, and projects against the committed vocabulary. If a name is
+By default, preparation uses the source's recorded catalogue snapshot and
+projects as collection does: `--vocab catalogue --names catalogue --variants levels`.
+Without a snapshot it falls back to `--vocab pinned --names observed --variants legacy`.
+Any of the three flags overrides its default. If a name is
 missing, the selected catalogue can resolve it by ID. To reprocess with a newer
 cached snapshot, pass its full ID to `--catalogue`. Use `--names catalogue` to
 prefer names from that snapshot for known IDs. Use `--catalogue none` for an
 explicit names-only replay. A missing referenced snapshot is an error.
 
-The default `--variants legacy` matches collection by mapping positive
-evolution levels to `Evo` tokens and counting unfamiliar variant metadata.
+`--variants legacy` maps positive evolution levels to `Evo` tokens and counts
+unfamiliar variant metadata.
 `--variants strict` also excludes rows with unfamiliar variants, and
 `--variants base` applies that validation while emitting base card names.
-For new research, `--vocab catalogue --names catalogue --variants levels`
-builds a mapping from the selected snapshot and preserves numeric variant
-levels. Use `--vocab dataset` when training on this output.
+The default catalogue vocabulary is built from the selected snapshot and
+preserves numeric variant levels. Training uses the embedded mapping.
 Each saved row needs eight distinct base cards and exactly one usable tower
 troop. Repeated compositions count by default, including repeats by the same
 player. `--dedupe` keeps the first row for each unordered card-token set and
 tower pair. The source gzip is preserved, and a prepared output requires
 `--replace` to overwrite an existing file.
 
-`--vocab` accepts a saved ordered mapping from `data/raw/catalogue/vocabularies/`
-or a separate file with the same fields as `cards.json`. Preparation defaults to
-the pinned vocabulary. The gzip header embeds the
+`--vocab` also accepts a saved ordered mapping from `data/raw/catalogue/vocabularies/`
+or a separate file with the same fields as `cards.json`. The gzip header embeds the
 ordered mapping, its role lists and hash, the selected catalogue and variant
 policy, a digest of all input source rows, and counts for selection, conversion,
 exclusions and deduplication. On collection with `--extend`, the source path and digest refer to
@@ -447,10 +453,11 @@ python exp.py datasets
 python exp.py models
 ```
 
-Training defaults to the pinned vocabulary. Pass `--vocab dataset` to `run` or
-`sweep` to use a prepared dataset's embedded mapping, or `--vocab PATH` to choose
-a vocabulary independently of the dataset. Use `list --stale-ok` to include runs
-using another vocabulary hash.
+Training defaults to `--vocab auto`: a prepared dataset's embedded mapping, or
+the pinned vocabulary for a legacy file without one. `--vocab dataset` requires
+the embedded mapping, `--vocab pinned` forces the legacy one and `--vocab PATH`
+chooses a vocabulary independently of the dataset. `list` hides runs whose
+vocabulary is neither pinned nor the current catalogue's; `--stale-ok` includes them.
 
 New PyTorch checkpoints and experiment records store the
 ordered tokens, their playing-card and tower roles, the evolution mode and the
@@ -496,7 +503,7 @@ Card names are the exact API strings (`"P.E.K.K.A"`, `"Mini P.E.K.K.A"`,
 use names such as `"Evo[2] Knight"` for higher API levels.
 
 A model is only valid against the vocabulary that produced it. Its 12-hex-char
-vocabulary hash is stamped into checkpoints and result records, and refreshing
-`cards.json` changes it. Splits are always at deck (or coarser) level: all
+vocabulary hash is stamped into checkpoints and result records. A new
+catalogue card changes the hash of later collections and preparations. Splits are always at deck (or coarser) level: all
 samples from one deck stay on one side of the train/test boundary, never split
 per sample.

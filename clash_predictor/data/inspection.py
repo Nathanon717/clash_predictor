@@ -12,7 +12,8 @@ from clash_predictor.data.dataset import DECK_SCHEMA, dataset_path, is_deck_reco
 from clash_predictor.data.encoding import unsupported_tokens
 from clash_predictor.data.observations import SOURCE_SCHEMA, canonical_source_line, project_observations
 from clash_predictor.data.population import BattleFields, Population, PopulationCoverage
-from clash_predictor.vocab import PINNED_VOCAB, resolve_model_vocabulary, strip_evo
+from clash_predictor.data.preparation import catalogue_mapping, projection_defaults
+from clash_predictor.vocab import PINNED_VOCAB, Vocabulary, resolve_model_vocabulary, strip_evo
 
 
 def _label(value):
@@ -237,7 +238,7 @@ def _snapshot(meta, issues):
     return None
 
 
-def _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo):
+def _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo, policy="legacy", names="observed"):
     coverage, exclusions, unsupported, model_exclusions = (Counter() for _ in range(4))
     unknown, usable_modes = Counter(), Counter()
     usable = model_usable = 0
@@ -246,7 +247,8 @@ def _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo):
         for row in batch:
             audit.record(row)
         if audit.raw:
-            decks, rejected, items = project_observations(batch, snapshot, mapping, unsupported=unknown)
+            decks, rejected, items = project_observations(
+                batch, snapshot, mapping, variant_policy=policy, names=names, unsupported=unknown)
             exclusions.update(rejected)
             coverage.update(items)
         else:
@@ -337,7 +339,11 @@ def inspect_dataset(path, *, model_vocab=None, model_evo="default"):
                 issues.append(f"recorded vocabulary unavailable ({error}); checked against pinned vocabulary")
         audit = Audit(db, raw=kind == "raw", selection=selection)
         snapshot = _snapshot(meta, issues) if audit.raw else None
-        checked = _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo)
+        # Raw sources are checked as default preparation would project them.
+        _, policy, names = projection_defaults(snapshot) if audit.raw else (None, "legacy", "observed")
+        if audit.raw and snapshot:
+            vocabulary = Vocabulary(catalogue_mapping(snapshot, policy))
+        checked = _scan(rows, audit, vocabulary, snapshot, model_vocab, model_evo, policy, names)
         observed = audit.report()
         _count_checks(meta, crawl, audit, observed, kind, issues)
 

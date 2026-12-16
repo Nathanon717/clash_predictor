@@ -28,8 +28,14 @@ from clash_predictor.data.dataset import (
 from clash_predictor.data.observations import (
     SOURCE_SCHEMA, build_observation, canonical_source_line, legacy_deck, project_observations,
 )
-from clash_predictor.data.preparation import TrainingStage, projection_metadata
-from clash_predictor.vocab import vocab_hash
+from clash_predictor.data.preparation import (
+    TrainingStage, catalogue_mapping, merge_mappings, projection_metadata,
+)
+from clash_predictor.vocab import PINNED_MAPPING, vocab_hash, vocabulary_from_metadata
+
+# Training projections a collection can publish or extend: the current catalogue
+# with numeric evolution levels, or the pinned legacy vocabulary without a catalogue.
+PROJECTIONS = {("levels", "catalogue"), ("legacy", "observed")}
 
 BATTLE_TIME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{3}Z")
 EXIT_CODES = {"target_reached": 0, "exhausted": 1, "api_failure": 2, "timeout": 3,
@@ -923,6 +929,7 @@ def _import_baseline(work, path, selection, previous, digest):
     count = 0
     known_filters = False
     baseline = {}
+    projection = {"policy": "legacy", "mapping": None, "snapshot_id": None}
     rows_hash = hashlib.sha256()
     entries = iter_entries(path, strict=True) if digest else ()
     for entry in entries:
@@ -932,16 +939,22 @@ def _import_baseline(work, path, selection, previous, digest):
             baseline = entry
             check_deck_header(entry)
             mapping = entry.get("mapping", {})
-            if (mapping.get("variant_policy", "legacy") != "legacy"
-                    or mapping.get("names", "observed") != "observed"):
+            policy = mapping.get("variant_policy", "legacy")
+            if (policy, mapping.get("names", "observed")) not in PROJECTIONS:
                 raise ValueError("existing dataset uses a different projection policy")
+            if policy == "levels":
+                vocabulary_from_metadata(entry)
+                if not entry.get("catalogue_snapshot_id"):
+                    raise ValueError("existing catalogue dataset has no catalogue snapshot")
+                projection = {"policy": policy, "mapping": mapping,
+                              "snapshot_id": entry["catalogue_snapshot_id"]}
             filters = entry.get("population_filters")
             if filters:
                 compatible = _population_policy(filters) == _population_policy(selection.settings)
                 if not compatible:
                     raise ValueError("existing dataset uses a different population selection")
                 known_filters = True
-            if entry.get("vocab_hash", vocab_hash) != vocab_hash:
+            if policy == "legacy" and entry.get("vocab_hash", vocab_hash) != vocab_hash:
                 raise ValueError("existing dataset uses a different training vocabulary")
             history = entry.get("collection_history") or []
             warnings = entry.get("extension_warnings", [])
@@ -975,7 +988,7 @@ def _import_baseline(work, path, selection, previous, digest):
             for row in iter_entries(source, strict=True):
                 if not row.get("_meta") and isinstance(row.get("id"), str):
                     work.remember_id(row["id"])
-    return count, history, list(dict.fromkeys(warnings))
+    return count, history, list(dict.fromkeys(warnings)), projection if digest else None
 
 
 def _start_run(work, path, args, selection, previous):
@@ -986,20 +999,34 @@ def _start_run(work, path, args, selection, previous):
         raise ValueError("output exists; use --extend or --replace")
     with work.db:
         work.reset()
-        count, history, warnings = (0, [], [])
+        count, history, warnings, projection = (0, [], [], None)
         if args.extend:
-            count, history, warnings = _import_baseline(work, path, selection, previous, digest)
+            count, history, warnings, projection = _import_baseline(
+                work, path, selection, previous, digest)
         config = {
             "run_id": uuid4().hex, "seed": args.seed, "target": 50000 if args.target is None else args.target,
             "workers": args.workers or 8, "dedupe": bool(args.dedupe), "selection": selection.settings,
             "baseline_digest": digest, "existing": count, "history": history, "warnings": warnings,
-            "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA, "vocab_hash": vocab_hash,
+            "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA, "baseline_projection": projection,
         }
         work.put("run", config)
     return config
 
 
-def _stage_projection(work, snapshot, deduplicate):
+def _projection(snapshot, baseline):
+    """Choose the training projection: the current catalogue, grown over any catalogue baseline."""
+    policy = baseline["policy"] if baseline else ("levels" if snapshot else "legacy")
+    if policy == "legacy":
+        return snapshot, PINNED_MAPPING, "legacy", "observed"
+    if snapshot is None:
+        snapshot = load_snapshot(baseline["snapshot_id"])
+    mapping = catalogue_mapping(snapshot, "levels")
+    if baseline:
+        mapping = merge_mappings(baseline["mapping"], mapping)
+    return snapshot, mapping, "levels", "catalogue"
+
+
+def _stage_projection(work, snapshot, deduplicate, mapping, variant_policy, names):
     stage = TrainingStage(work.db, deduplicate)
     digest = hashlib.sha256()
     excluded, coverage = Counter(), Counter()
@@ -1008,7 +1035,8 @@ def _stage_projection(work, snapshot, deduplicate):
     for batch in work.observation_batches():
         for observation in batch:
             digest.update(canonical_source_line(observation))
-        rows, omitted, counts = project_observations(batch, snapshot)
+        rows, omitted, counts = project_observations(
+            batch, snapshot, mapping, variant_policy=variant_policy, names=names)
         projected += len(rows)
         excluded.update(omitted)
         coverage.update(counts)
@@ -1052,7 +1080,11 @@ def _publish(work, path, config, stats, snapshot):
                 return
         stats["source_path"] = str(source)
 
-    stage, digest, projected, excluded, coverage = _stage_projection(work, snapshot, config["dedupe"])
+    # Runs saved before catalogue projections kept their baseline on the pinned vocabulary.
+    legacy = {"policy": "legacy"} if config["existing"] else None
+    snapshot, mapping, policy, names = _projection(snapshot, config.get("baseline_projection", legacy))
+    stage, digest, projected, excluded, coverage = _stage_projection(
+        work, snapshot, config["dedupe"], mapping, policy, names)
     saved = stage.count
     stats.update(projected=projected, projection_exclusions=excluded, catalogue_coverage=coverage,
                  collapsed=config["existing"] + projected - saved)
@@ -1060,7 +1092,8 @@ def _publish(work, path, config, stats, snapshot):
     if status == "target_reached" or (projected and status in {"exhausted", "timeout"}):
         stats["saved"] = saved
         meta = {
-            **run_meta, **projection_metadata(digest, snapshot, deduplicated=config["dedupe"]),
+            **run_meta, **projection_metadata(digest, snapshot, mapping, variant_policy=policy,
+                                              names=names, deduplicated=config["dedupe"]),
             **stage.metadata(), "crawl_stats": stats, "source_path": stats.get("source_path"),
             "collection_history": [*config["history"], _history_entry(config, stats)],
             "extension_warnings": config["warnings"],
@@ -1087,7 +1120,8 @@ def run(args):
             if args.resume:
                 config = previous
                 selection = _resume_options(args, config)
-                if config["source_schema"] != SOURCE_SCHEMA or config["vocab_hash"] != vocab_hash:
+                if (config["source_schema"] != SOURCE_SCHEMA
+                        or config.get("vocab_hash", vocab_hash) != vocab_hash):
                     raise ValueError("saved run uses a different source schema or training vocabulary")
                 _check_destination(path, config)
             else:

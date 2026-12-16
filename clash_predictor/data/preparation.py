@@ -38,6 +38,23 @@ def catalogue_mapping(snapshot, policy):
                        "tower_troops": towers}).export()
 
 
+def merge_mappings(*mappings):
+    """Union vocabularies in catalogue order, so a growing catalogue keeps every earlier token."""
+    vocabularies = [Vocabulary(mapping) for mapping in mappings]
+    playable = sorted(set().union(*(v.playable for v in vocabularies)))
+    towers = sorted(set().union(*(v.towers for v in vocabularies)))
+    return Vocabulary({"tokens": playable + towers, "playable_tokens": playable,
+                       "tower_troops": towers}).export()
+
+
+def projection_defaults(snapshot, vocab=None, variants=None, names=None):
+    """Default to the selected catalogue with numeric levels, or the pinned legacy projection without one."""
+    vocab = vocab or ("catalogue" if snapshot else "pinned")
+    variants = variants or ("levels" if vocab == "catalogue" else "legacy")
+    names = names or ("catalogue" if snapshot and vocab == "catalogue" else "observed")
+    return vocab, variants, names
+
+
 def projection_metadata(source_digest, snapshot, mapping=PINNED_MAPPING, *,
                         variant_policy="legacy", names="observed", deduplicated=False):
     interpretation = {**mapping, "variant_policy": variant_policy, "names": names}
@@ -93,13 +110,16 @@ def add_arguments(parser):
     population.add_arguments(parser)
     parser.add_argument("--catalogue", default="source",
                         help="source, none, or the full ID of a cached catalogue snapshot")
-    parser.add_argument("--vocab", default="pinned",
-                        help="pinned, catalogue, or path to an ordered vocabulary or cards.json file")
-    parser.add_argument("--variants", choices=("legacy", "strict", "base", "levels"), default="legacy",
+    parser.add_argument("--vocab",
+                        help="catalogue (default with a snapshot), pinned (default without one), "
+                             "or path to an ordered vocabulary or cards.json file")
+    parser.add_argument("--variants", choices=("legacy", "strict", "base", "levels"),
                         help="map positive evolution levels to Evo, reject unfamiliar variants "
-                             "with strict, use base tokens, or preserve numeric levels")
-    parser.add_argument("--names", choices=("observed", "catalogue"), default="observed",
-                        help="prefer observed names or names from the selected snapshot")
+                             "with strict, use base tokens, or preserve numeric levels "
+                             "(default levels with the catalogue vocabulary, otherwise legacy)")
+    parser.add_argument("--names", choices=("observed", "catalogue"),
+                        help="prefer observed names or names from the selected snapshot "
+                             "(default catalogue with the catalogue vocabulary, otherwise observed)")
     parser.add_argument("--dedupe", action="store_true", help="collapse identical compositions")
     parser.add_argument("--replace", action="store_true", help="replace an existing output")
 
@@ -127,12 +147,13 @@ def _prepare(args, selection, source, output, meta, observations, db):
         raise ValueError(f"expected source observations with schema {SOURCE_SCHEMA}")
     catalogue_id = meta["catalogue_snapshot_id"] if args.catalogue == "source" else args.catalogue
     snapshot = None if catalogue_id in (None, "none") else load_snapshot(catalogue_id)
-    if args.names == "catalogue" and snapshot is None:
+    vocab, variants, names = projection_defaults(snapshot, args.vocab, args.variants, args.names)
+    if names == "catalogue" and snapshot is None:
         raise ValueError("--names catalogue requires a catalogue snapshot")
-    if args.vocab == "catalogue":
-        mapping = catalogue_mapping(snapshot, args.variants)
+    if vocab == "catalogue":
+        mapping = catalogue_mapping(snapshot, variants)
     else:
-        mapping = PINNED_MAPPING if args.vocab == "pinned" else load_mapping(args.vocab)
+        mapping = PINNED_MAPPING if vocab == "pinned" else load_mapping(vocab)
     stage = TrainingStage(db, args.dedupe)
     db.execute("CREATE TABLE identities (id TEXT PRIMARY KEY)")
     digest = hashlib.sha256()
@@ -157,7 +178,7 @@ def _prepare(args, selection, source, output, meta, observations, db):
                 population_coverage.record(fields)
         selected_count += len(selected)
         decks, omitted, items = project_observations(
-            selected, snapshot, mapping, variant_policy=args.variants, names=args.names)
+            selected, snapshot, mapping, variant_policy=variants, names=names)
         projected += len(decks)
         excluded.update(omitted)
         coverage.update(items)
@@ -173,7 +194,7 @@ def _prepare(args, selection, source, output, meta, observations, db):
               "catalogue_coverage": dict(coverage), "collapsed": projected - stage.count,
               **stage.metadata()}
     provenance = projection_metadata(
-        digest.hexdigest(), snapshot, mapping, variant_policy=args.variants, names=args.names,
+        digest.hexdigest(), snapshot, mapping, variant_policy=variants, names=names,
         deduplicated=args.dedupe)
     save_dataset(stage.rows(), output, meta={**provenance, **report}, replace=args.replace)
     return report, provenance

@@ -45,7 +45,10 @@ The pinned projection lost 18.0% of Ranked and 9.1% of Ladder to unsupported
 tokens. For example, the source contains level 2 Electro Wizard and Ice Wizard,
 and cards missing from the pinned list. All 555 Clan War rows lacked support
 cards. Imputing the popular tower would manufacture a feature. The recovered
-rows improve coverage. Predictive gains require a controlled comparison.
+rows improve coverage. Predictive gains require a controlled comparison. Since
+this audit, collection and preparation default to the catalogue projection with
+numeric levels. A 5-minute broad crawl on December 16 lost 18% of accepted
+rows to unsupported tokens under the pinned vocabulary.
 
 The 80,000 playing-card slots had 54,954 missing `evolutionLevel` fields,
 17,443 level 1 and 7,603 level 2. Legacy projection combines positive levels.
