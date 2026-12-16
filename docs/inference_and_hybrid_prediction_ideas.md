@@ -1,16 +1,5 @@
 # Inference and hybrid prediction research ideas
 
-## Can the neural model identify missing alternatives on retrieval hits?
-
-Exact retrieval gives zero mass to every unobserved completion. On
-out-of-fold hits, measure how much neural inclusion mass lies outside the
-retrieved candidate set. Test whether this predicts missing true cards
-after controlling for reveal count, support and vote concentration. Compare
-reserving one shortlist slot for a neural outsider against pure retrieval,
-pure neural scoring and a fixed mixture. Keep the same H slots and charge
-the displaced candidate against recall. Freeze the rule before testing
-on a later window and report the cost of running both models.
-
 ## Does changing the pool invalidate a fallback calibrator?
 
 Freeze one network and a future query set. Grow the historical pool in
