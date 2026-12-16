@@ -133,8 +133,8 @@ five after `k` reveals, averaged over masks.
 
 ## Setup
 
-Python 3.10 or later with PyTorch. Training uses CUDA when available. Choose
-`--device cpu` to force a CPU run.
+Python 3.10 or later with PyTorch (tested on 3.10.5 with `torch 2.5.1+cu121`).
+Training uses CUDA when available. Choose `--device cpu` to force a CPU run.
 
 ```bash
 pip install -r requirements.txt
@@ -142,6 +142,8 @@ pip install -r requirements.txt
 
 Collection needs a Clash Royale API key — set `CR_API_KEY` in the environment,
 or copy `secret.example.py` to `secret.py` (git-ignored) and fill it in.
+Requests go through the `proxy.royaleapi.dev` proxy, whose IP is whitelisted
+on the developer key, so collection works from any machine.
 Training and evaluation need no key.
 
 Datasets (`data/datasets/*.json.gz`) and trained models (`models/*`) are
@@ -477,3 +479,9 @@ Both `python collect.py` and `python exp.py collect` accept the same options.
 Card names are the exact API strings (`"P.E.K.K.A"`, `"Mini P.E.K.K.A"`,
 `"The Log"`); the evolution prefix is `"Evo "` with a trailing space. Numeric level projections
 use names such as `"Evo[2] Knight"` for higher API levels.
+
+A model is only valid against the vocabulary that produced it. Its 12-hex-char
+vocabulary hash is stamped into checkpoints and result records, and refreshing
+`cards.json` changes it. Splits are always at deck (or coarser) level: all
+samples from one deck stay on one side of the train/test boundary, never split
+per sample.
