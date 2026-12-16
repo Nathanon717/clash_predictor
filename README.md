@@ -51,7 +51,7 @@ python exp.py list --evaluated validation --sort mean_recall --stale-ok
 python exp.py predict --seen Knight Zap --tower "Tower Princess" --model models/partial.pt
 ```
 
-Torch and transformer support both tasks. Sklearn supports LOO. Multilabel
+Both the sum-pooling MLP (`torch`) and `transformer` support both tasks. Multilabel
 scores estimate individual inclusion probabilities. They need not sum to one.
 With fewer than seven reveals, a LOO model only provides ranking weights.
 Both tasks now evaluate all reveal counts by default. `--robustness` remains
@@ -67,6 +67,11 @@ outputs absent from their training decks. Evaluation uses the saved evolution
 mode. Re-evaluate old models before comparing scores. See the
 [task audit and protocol](docs/task_formulation_and_encoding.md) and
 [research ideas](docs/task_formulation_and_encoding_ideas.md).
+
+See the [model implementation audit](docs/model_implementations.md) for
+architecture settings, the optional frozen-embedding training path,
+checkpoint compatibility and local performance measurements.
+[Model research ideas](docs/model_implementations_ideas.md) are separate.
 
 ## Benchmark a change
 
@@ -128,7 +133,8 @@ five after `k` reveals, averaged over masks.
 
 ## Setup
 
-Python 3.10 with a CUDA build of PyTorch:
+Python 3.10 or later with PyTorch. Training uses CUDA when available. Choose
+`--device cpu` to force a CPU run.
 
 ```bash
 pip install -r requirements.txt
@@ -429,7 +435,7 @@ Training defaults to the pinned vocabulary. Pass `--vocab dataset` to `run` or
 a vocabulary independently of the dataset. Use `list --stale-ok` to include runs
 using another vocabulary hash.
 
-New sklearn, Torch and transformer checkpoints and experiment records store the
+New PyTorch checkpoints and experiment records store the
 ordered tokens, their playing-card and tower roles, the evolution mode and the
 mapping hash. For evaluation and prediction, a checkpoint keeps its original
 output labels after catalogue changes. Use the original names when supplying its
@@ -440,9 +446,9 @@ can be scored.
 For older checkpoints with a verifiable vocabulary hash, the loader checks the
 pinned vocabulary and the repository and local vocabulary archives. If you have
 the original ordered mapping or the original `cards.json`, supply its path with
-`--vocab`. Legacy sklearn checkpoints also need their original `.meta.json`
-sidecar containing the hash. If the hash or matching mapping is missing, loading
-fails with an error.
+`--vocab`. If the hash or matching mapping is missing, loading
+fails with an error. Only PyTorch `.pt` models can be trained and loaded now.
+Historical scikit-learn results remain readable in the experiment log.
 
 ```bash
 python exp.py run --dataset replay.json.gz --vocab dataset --save replay.pt
@@ -459,7 +465,7 @@ Run the root scripts from the checkout. The Python package lives in `clash_predi
 | `cli.py` | Commands exposed by `exp.py` |
 | `config.py`, `vocab.py` | Paths, API configuration and vocabulary from the root `cards.json` |
 | `data/` | Collection, validation, deck splitting and encoding |
-| `models/` | Scikit-learn, MLP, Transformer, shared PyTorch code and historical checkpoints |
+| `models/` | Sum-pooling MLP, Transformer, shared training and persistence, historical router |
 | `prediction/` | Exact retrieval and partial-deck inference |
 | `experiments/` | Training runs, results logging and evaluation |
 

@@ -80,12 +80,6 @@ class LabelSpace:
         packed[i, mask.cumsum(axis=1)[i, j] - 1] = extra[i, j]
         return np.column_stack((x, packed))
 
-    def sparse_candidates(self, x):
-        seen = np.zeros((x.shape[0], self.size + 1), dtype=bool)
-        rows, cols = x.nonzero()
-        seen[rows, self.base[cols]] = True
-        return self.eligible & ~seen[:, self.base[:-1]]
-
     def torch_candidates(self, device):
         """Keep lookup tables on the network device across batches."""
         import torch
@@ -95,6 +89,6 @@ class LabelSpace:
         def candidates(x):
             seen = torch.zeros((len(x), self.size + 1), dtype=torch.bool, device=device)
             seen.scatter_(1, base[x], True)
-            return eligible & ~seen[:, base[:-1]]
+            return eligible & ~seen.gather(1, base[:-1].expand(len(x), -1))
 
         return candidates

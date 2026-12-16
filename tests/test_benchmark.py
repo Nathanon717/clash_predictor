@@ -186,13 +186,13 @@ def test_cli_sweep_replay_hybrid_routes_and_incompatible_runs(tmp_path, monkeypa
         return capture.err if fail else capture.out
 
     cmd("split", "--benchmark-out", manifest, "--vocab", "dataset")
-    fit = ["--backend", "sklearn", "--vocab", "dataset", "--hidden", 8, "--max-iter", 1]
+    fit = ["--backend", "torch", "--vocab", "dataset", "--hidden", 8, "--max-iter", 1]
     sweep = ["sweep", *fit, "--evo", "both", "--seed", "1,2"]
-    assert "distinct" in cmd(*sweep, "--save", "m.pkl", fail=True)
-    cmd(*sweep, "--save", "m{seed}.pkl")
-    assert "already exists" in cmd(*sweep, "--save", "m{seed}.pkl", fail=True)
-    base = ["benchmark", "--manifest", manifest, "--model", "net", tmp_path / "m1.pkl"]
-    two = [*base, "--model", "net", tmp_path / "m2.pkl"]
+    assert "distinct" in cmd(*sweep, "--save", "m.pt", fail=True)
+    cmd(*sweep, "--save", "m{seed}.pt")
+    assert "already exists" in cmd(*sweep, "--save", "m{seed}.pt", fail=True)
+    base = ["benchmark", "--manifest", manifest, "--model", "net", tmp_path / "m1.pt"]
+    two = [*base, "--model", "net", tmp_path / "m2.pt"]
     out = tmp_path / "report.json"
     summary = json.loads(cmd(*two, "--compare", "hybrid/net", "net", "--out", out))
     assert "results" not in summary and summary["partition"] == "validation"
@@ -213,9 +213,9 @@ def test_cli_sweep_replay_hybrid_routes_and_incompatible_runs(tmp_path, monkeypa
         assert routed["miss"] == row["miss"]
         assert (row["ece"] is None) == (r != "7")
     assert 0 < retrieval["by_reveal"]["7"]["coverage"] < 1
-    assert "duplicate" in cmd(*base, "--model", "net", tmp_path / "m1.pkl", fail=True)
-    assert "identical" in cmd(*two, "--model", "other", tmp_path / "m1.pkl",
+    assert "duplicate" in cmd(*base, "--model", "net", tmp_path / "m1.pt", fail=True)
+    assert "identical" in cmd(*two, "--model", "other", tmp_path / "m1.pt",
                               "--compare", "net", "other", fail=True)
     for extra in (["--evo", "ignore"], ["--sample", 10], ["--split", "random"]):
-        cmd("run", *fit, *extra, "--save", "bad.pkl", "--evaluate", "validation")
-        assert "differs" in cmd(*base, "--model", "bad", tmp_path / "bad.pkl", fail=True)
+        cmd("run", *fit, *extra, "--save", "bad.pt", "--evaluate", "validation")
+        assert "differs" in cmd(*base, "--model", "bad", tmp_path / "bad.pt", fail=True)

@@ -865,7 +865,7 @@ def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
     assert source.read_bytes() == original
 
     monkeypatch.setattr(training, "RESULTS_LOG", tmp_path / "results.jsonl")
-    assert experiment("run", "--dataset", first, "--backend", "sklearn", "--hidden", "8",
+    assert experiment("run", "--dataset", first, "--backend", "torch", "--hidden", "8",
                       "--batch", "16", "--max-iter", "2")[0] is None
     assert training.read_results()[0]["n_decks"] == 18
     code, output = experiment("predict", "--dataset", first, "--tower", TOWER, "--seen", *names[:7])

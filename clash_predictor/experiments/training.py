@@ -50,8 +50,8 @@ def do_run(decks, p, quiet=False):
                    hidden_weights=p.get("hidden_weights"))
     settings = task_settings(**options)
     multi = options["task"] == "multilabel"
-    if multi and p["backend"] == "sklearn":
-        raise ValueError("--task multilabel requires the torch or transformer backend")
+    if p["backend"] not in ("torch", "transformer"):
+        raise ValueError(f"unknown model backend: {p['backend']}")
     corpus = decks if isinstance(decks, Corpus) else Corpus(decks)
     vocabulary = projected_vocabulary(corpus, p.get("vocabulary", PINNED_VOCAB))
     parts, manifest = corpus.partition(
@@ -72,28 +72,22 @@ def do_run(decks, p, quiet=False):
         if corpus.meta.get("vocab_hash", vocabulary.hash) != vocabulary.hash:
             print("  Warning: training vocabulary differs from dataset. Check coverage or use --vocab dataset.")
 
-    t0 = time.time()
+    t0 = time.perf_counter()
+    common = dict(validation_decks=validation, dropout=p["dropout"], evo_mode=p["evo_mode"],
+                  lr=p["lr"], batch=p["batch"], max_epochs=p["max_iter"], patience=p["patience"],
+                  seed=p["seed"], device=p.get("device"), dataset=p["dataset"], vocabulary=vocabulary,
+                  **options, log=(lambda *_: None) if quiet else print)
     if p["backend"] == "torch":
-        model = models.train_torch(
-            train, validation_decks=validation, embed_dim=p["embed"], hidden=p["hidden"], dropout=p["dropout"],
-            evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
-            max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], vocabulary=vocabulary, **options, log=(lambda *_: None) if quiet else print,
-        )
-    elif p["backend"] == "transformer":
-        model = models.train_transformer(
-            train, validation_decks=validation, d_model=p["embed"], nhead=p["heads"], num_layers=p["layers"],
-            dropout=p["dropout"], evo_mode=p["evo_mode"], lr=p["lr"], batch=p["batch"],
-            max_epochs=p["max_iter"], patience=p["patience"], seed=p["seed"],
-            dataset=p["dataset"], vocabulary=vocabulary, **options, log=(lambda *_: None) if quiet else print,
-        )
+        model = models.train_torch(train, embed_dim=p["embed"], hidden=p["hidden"],
+                                   pretrain_epochs=p.get("pretrain_epochs"), **common)
+        architecture = {"hidden": p["hidden"]}
+        if "pretrain_epochs" in model.meta:
+            architecture["pretrain_epochs"] = model.meta["pretrain_epochs"]
     else:
-        model = models.train_sklearn(
-            train, validation_decks=validation, hidden=p["hidden"], evo_mode=p["evo_mode"], alpha=p["alpha"],
-            lr=p["lr"], batch=p["batch"], max_iter=p["max_iter"],
-            patience=p["patience"], seed=p["seed"], dataset=p["dataset"], vocabulary=vocabulary,
-        )
-    train_time = time.time() - t0
+        model = models.train_transformer(train, d_model=p["embed"], nhead=p["heads"],
+                                         num_layers=p["layers"], dim_ff=p.get("dim_ff"), **common)
+        architecture = {"heads": p["heads"], "layers": p["layers"], "dim_ff": model.meta["dim_ff"]}
+    train_time = time.perf_counter() - t0
 
     if not quiet:
         print(f"  usable train={model.meta['n_train_scored_decks']:,}/{len(train):,} "
@@ -102,11 +96,12 @@ def do_run(decks, p, quiet=False):
             missing = model.meta[f"{split}_unsupported_tokens"]
             if missing:
                 print(f"  unsupported {split} tokens: {', '.join(missing)}")
-    examples = model.meta["n_train_scored_decks"] * (1 if multi else 8)
-    epochs = model.meta.get("epochs", model.meta.get("n_iter"))
-    work = {"epochs": epochs, "examples_per_epoch": examples,
-            "optimizer_steps": epochs * ((examples + p["batch"] - 1) // p["batch"])}
-    model.meta.update(work, partition=manifest, max_iter=p["max_iter"], patience=p["patience"])
+    work = {k: model.meta[k] for k in ("epochs", "examples_per_epoch", "optimizer_steps", "device",
+                                      "best_epoch", "best_val_loss", "n_params", "model_version",
+                                      "n_trainable_params", "torch_version")}
+    if "pretraining" in model.meta:
+        work["pretraining"] = model.meta["pretraining"]
+    model.meta["partition"] = manifest
     metrics = full_report(model, held, p["evo_mode"], robustness=multi or p["robustness"])
 
     model_file = None
@@ -132,11 +127,10 @@ def do_run(decks, p, quiet=False):
         "n_validation": len(validation),
         "n_validation_scored": model.meta["n_validation_scored_decks"],
         "n_test": len(parts["test"]),
-        "params": {k: p[k] for k in ("hidden", "evo_mode", "lr", "batch", "alpha",
-                                     "embed", "heads", "layers", "dropout", "max_iter",
-                                     "patience", "seed", "sample", "dedupe")},
+        "params": {**architecture, **{k: p[k] for k in ("evo_mode", "lr", "batch", "embed", "dropout",
+                                                        "max_iter", "patience", "seed", "sample", "dedupe")}},
         "metrics": metrics,
-        "train_time_s": round(train_time, 1),
+        "train_time_s": round(train_time, 3),
         "stop_reason": model.meta.get("stop_reason"),
         "model_file": model_file,
         "tag": p.get("tag"),

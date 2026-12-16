@@ -1,180 +1,126 @@
-import json
-import time
-from pathlib import Path
+"""Common prediction contract for both learned deck completion models."""
 
 import numpy as np
+import torch
 
-from clash_predictor.vocab import resolve_model_vocabulary
 from clash_predictor.data.encoding import pad_contexts
-from clash_predictor.data.task import EVAL_SEED, LabelSpace, model_mode, task_settings
-from clash_predictor.prediction.inference import score_loo
+from clash_predictor.data.task import LabelSpace, model_mode, task_settings
+from clash_predictor.prediction.inference import score_loo, score_partial
+from clash_predictor.vocab import resolve_model_vocabulary
+
+MODEL_VERSION = 2
 
 
-def _torch():
-    import torch
-    return torch
+def positive_int(name, value):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+
+
+def check_dropout(value):
+    if type(value) not in (int, float) or not 0 <= value < 1:
+        raise ValueError("dropout must be in [0, 1)")
+
+
+def _check_ids(ids, size, name):
+    ids = np.asarray(ids)
+    if (ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer)
+            or np.any((ids < 0) | (ids >= size)) or len(np.unique(ids)) != len(ids)):
+        raise ValueError(f"invalid training {name} IDs for checkpoint vocabulary")
+    return ids
 
 
 def _target_support(labels, ids):
     # Old models did not record target coverage. Preserve their legal output space.
     if ids is None:
         return labels.eligible
-    ids = np.asarray(ids)
-    if (ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer)
-            or np.any((ids < 0) | (ids >= labels.size)) or not labels.eligible[ids].all()
-            or np.unique(labels.base[ids]).size < 8):
+    ids = _check_ids(ids, labels.size, "target")
+    if not labels.eligible[ids].all() or np.unique(labels.base[ids]).size < 8:
         raise ValueError("invalid training target IDs for checkpoint vocabulary")
     support = np.zeros(labels.size, dtype=bool)
     support[ids] = True
     return support
 
 
-class _TorchBase:
-    """Shared inference + persistence for the torch-family backends."""
+def token_layout(meta):
+    if meta.get("model_version", 1) == 1:
+        return None
+    vocab = resolve_model_vocabulary(meta)
+    labels = LabelSpace(vocab, model_mode(meta))
+    outputs = np.flatnonzero(labels.eligible).tolist()
+    inputs = sorted(outputs + [vocab.indices[t] for t in vocab.towers])
+    return inputs, outputs
+
+
+class DeckModel:
+    """An evaluation-mode network and the token and label contract it learned."""
 
     def __init__(self, net, meta):
-        self.net = net
         self.vocabulary = resolve_model_vocabulary(meta)
         self.meta = meta
-        self.net.eval()
         self.labels = LabelSpace(self.vocabulary, model_mode(meta))
         self.support = _target_support(self.labels, meta.get("train_target_ids"))
+        if "train_input_ids" in meta:
+            inputs = _check_ids(meta["train_input_ids"], self.labels.size, "input")
+            if "train_target_ids" in meta:
+                required = set(meta["train_target_ids"])
+                if self.labels.extra is not None:
+                    required.update(self.labels.base[list(required)].tolist())
+                towers = {self.vocabulary.indices[t] for t in self.vocabulary.towers}
+                if set(inputs) - towers != required or not towers.intersection(inputs):
+                    raise ValueError("training input IDs disagree with targets or lack a tower")
         self.task = task_settings(meta.get("task", "loo"), meta.get("mask_seed"),
                                   meta.get("hidden_weights"))["task"]
+        self.net = net.eval()
+        self._device = None
 
     def proba(self, decks, evo_mode=None):
+        """Exhaustive last-card scores and labels for complete decks."""
         return score_loo(self, decks, evo_mode)
 
+    def score_partial(self, decks, evo_mode=None, *, notice=None):
+        """Score records containing one to seven reveals and a tower."""
+        return score_partial(self, decks, evo_mode, notice=notice)
+
     def score_contexts(self, seqs):
-        torch = _torch()
+        """Score already encoded contexts, including any extra base features."""
+        batch = 4096
         size = self.vocabulary.size
-        scores = np.empty((len(seqs), size), dtype=np.float32)
+        if not len(seqs):
+            return np.empty((0, size), dtype=np.float32)
         dev = next(self.net.parameters()).device
-        candidates = self.labels.torch_candidates(dev)
-        support = torch.as_tensor(self.support, device=dev)
+        if dev != self._device:
+            self._candidates = self.labels.torch_candidates(dev)
+            self._support = torch.as_tensor(self.support, device=dev)
+            self._device = dev
+        if self.net.training:
+            self.net.eval()
         with torch.inference_mode():
-            for i in range(0, len(seqs), 4096):
-                x = torch.from_numpy(pad_contexts(seqs[i:i + 4096], size)).to(dev)
-                logits = self.net(x).masked_fill(~(candidates(x) & support), -torch.inf)
-                p = logits.sigmoid() if self.task == "multilabel" else logits.softmax(1)
-                scores[i:i + len(x)] = p.cpu().numpy()
-        return scores
+            if len(seqs) <= batch:
+                return self._score_batch(seqs)
+            scores = np.empty((len(seqs), size), dtype=np.float32)
+            for i in range(0, len(seqs), batch):
+                scores[i:i + batch] = self._score_batch(seqs[i:i + batch])
+            return scores
+
+    def _score_batch(self, seqs):
+        size = self.vocabulary.size
+        array = pad_contexts(seqs, size)
+        if not array.size or array.min() < 0 or array.max() > size:
+            raise ValueError("invalid encoded context IDs")
+        x = torch.from_numpy(np.ascontiguousarray(array)).to(self._device)
+        allowed = self._candidates(x) & self._support
+        logits = self.net(x).float().masked_fill_(~allowed, -torch.inf)
+        p = logits.sigmoid() if self.task == "multilabel" else logits.softmax(1)
+        result = p.cpu().numpy()
+        if not np.isfinite(result).all():
+            raise ValueError("nonfinite model scores or no legal candidates")
+        return result
 
     def save(self, path):
-        torch = _torch()
-        path = Path(path)
-        torch.save({"state_dict": self.net.state_dict(), "meta": self.meta}, path)
-        path.with_suffix(".meta.json").write_text(json.dumps(self.meta, indent=2))
-        return path
+        from .checkpoint import save_checkpoint
+        return save_checkpoint(self, path)
 
     @classmethod
     def load(cls, path, device=None, *, snapshot=None):
-        torch = _torch()
-        ckpt = torch.load(Path(path), map_location=device or "cpu", weights_only=False)
-        if "meta" not in ckpt or "state_dict" not in ckpt:
-            raise ValueError("checkpoint has no model metadata with a verifiable vocabulary")
-        m = ckpt["meta"]
-        vocab = resolve_model_vocabulary(m, snapshot)
-        m = {**m, **vocab.metadata()}
-        from .mlp import TorchModel
-        from .transformer import TransformerModel
-        target = {"torch": TorchModel, "transformer": TransformerModel}.get(m.get("kind"))
-        if target is None:
-            raise ValueError(f"unknown Torch checkpoint kind: {m.get('kind')}")
-        net = target._build_from_meta(m, vocab.size)
-        net.load_state_dict(ckpt["state_dict"])
-        if device:
-            net.to(device)
-        return target(net, m)
-
-
-# --- shared training loop -------------------------------------------------- #
-
-def _loss(logits, candidates, y):
-    """Mean over contexts. BCE includes eligible negatives and all hidden positives."""
-    import torch
-    from torch.nn import functional as F
-
-    if y.ndim == 1:
-        return F.cross_entropy(logits.masked_fill(~candidates, -torch.inf), y)
-    # Padded target IDs scatter into a disposable sentinel column.
-    targets = logits.new_zeros((len(y), logits.shape[1] + 1))
-    targets.scatter_(1, y, 1)
-    losses = F.binary_cross_entropy_with_logits(logits, targets[:, :-1], reduction="none")
-    return ((losses * candidates).sum(1) / candidates.sum(1)).mean()
-
-
-def _fit_torch(net, train, val, *, lr, batch, max_epochs, patience, seed, log, settings):
-    import torch
-
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    rng = np.random.default_rng(seed)
-    if batch < 1 or max_epochs < 1:
-        raise ValueError("batch and max_epochs must be positive")
-
-    net = net.to(dev)
-    opt = torch.optim.Adam(net.parameters(), lr=lr)
-    candidates = train.labels.torch_candidates(dev)
-    support = torch.as_tensor(_target_support(train.labels, train.target_ids), device=dev)
-    multi = settings["task"] == "multilabel"
-
-    def training_batches(epoch):
-        if not multi:
-            return train.batches(batch, rng)
-        # Separate from initialization, dropout and validation. Resample each epoch.
-        masks, shuffle = np.random.SeedSequence([settings["mask_seed"], epoch]).spawn(2)
-        return train.masked_batches(batch, np.random.default_rng(masks),
-                                    hidden_weights=settings["hidden_weights"],
-                                    shuffle=np.random.default_rng(shuffle))
-
-    def validation_batches():
-        if not multi:
-            yield from val.batches(8192)
-        else:
-            # One fixed context per deck at each hidden count, independent of training weights.
-            for h in range(1, 8):
-                weights = [int(i == h) for i in range(1, 8)]
-                yield from val.masked_batches(4096, np.random.default_rng([EVAL_SEED, h]),
-                                              hidden_weights=weights)
-
-    best_loss, best_state, no_improve = float("inf"), None, 0
-    stop_reason = "max_epochs"
-    t0 = time.time()
-    epoch = 0
-    for epoch in range(1, max_epochs + 1):
-        net.train()
-        for xb, yb in training_batches(epoch):
-            xb, yb = torch.from_numpy(xb).to(dev), torch.from_numpy(yb).to(dev)
-            opt.zero_grad()
-            loss = _loss(net(xb), candidates(xb), yb)
-            loss.backward()
-            opt.step()
-        net.eval()
-        vl, correct, n = 0.0, 0, 0
-        with torch.no_grad():
-            for xb, yb in validation_batches():
-                xb, yb = torch.from_numpy(xb).to(dev), torch.from_numpy(yb).to(dev)
-                out = net(xb)
-                allowed = candidates(xb)
-                vl += _loss(out, allowed, yb).item() * len(yb)
-                top = out.masked_fill(~(allowed & support), -torch.inf).argmax(1)
-                correct += (top[:, None] == yb.reshape(len(yb), -1)).any(1).sum().item()
-                n += len(yb)
-        vl /= max(n, 1)
-        log(f"epoch {epoch:3d}  val_loss={vl:.4f}  val_precision1={correct / max(n,1):.4f}  "
-            f"({time.time() - t0:.0f}s)")
-        if not np.isfinite(vl):
-            raise ValueError("nonfinite validation loss")
-        if vl < best_loss - 1e-5:
-            best_loss, no_improve = vl, 0
-            best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
-        else:
-            no_improve += 1
-            if no_improve >= patience:
-                stop_reason = "early_stopping"
-                break
-
-    if best_state:
-        net.load_state_dict(best_state)
-    return net.cpu(), {"epochs": epoch, "stop_reason": stop_reason,
-                       "device": str(dev), "train_time_s": round(time.time() - t0, 1)}
+        from .checkpoint import load_checkpoint
+        return load_checkpoint(path, device=device, snapshot=snapshot)

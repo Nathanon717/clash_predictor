@@ -4,6 +4,7 @@ from itertools import combinations
 
 import numpy as np
 import pytest
+import torch
 
 from clash_predictor import models
 from clash_predictor.data import encoding as enc
@@ -42,7 +43,7 @@ def test_all_254_nontrivial_masks_partition_card_families(mode):
         x, y = packed.masked(np.repeat(packed.rows, len(draws), axis=0), draws, h)
         assert y.shape == (len(subsets), h)
         assert x.dtype == y.dtype == np.int64
-        valid = packed.labels.sparse_candidates(enc.sparse_contexts(x, VOCAB.size))
+        valid = packed.labels.torch_candidates("cpu")(torch.from_numpy(x)).numpy()
         for ctx, labels, allowed, subset in zip(x, y, valid, subsets):
             hidden = {cards[i] for i in subset}
             shown = set(cards) - hidden
@@ -68,11 +69,6 @@ def test_packed_matches_reference_and_partial_inputs(mode):
     shuffled = [(x[x != packed.size].tolist(), y)
                 for xs, ys in packed.batches(7, np.random.default_rng(42)) for x, y in zip(xs, ys)]
     assert sorted(shuffled) == sorted(expected)
-    sparse, targets = enc.encode_sparse(iter(data), mode, VOCAB)
-    assert sparse.has_canonical_format and (sparse.data == 1).all()
-    for i, (ctx, target) in enumerate(expected):
-        assert sorted(ctx) == sparse[i].indices.tolist() and target == targets[i]
-
     class Capture:
         vocabulary, meta, kind = VOCAB, {"evo_mode": mode}, "torch"
 
@@ -113,7 +109,6 @@ def test_roles_coverage_and_padding_boundary():
     packed = enc.PackedDecks(data, "default", wide)
     assert packed.rows.dtype == np.uint16 and packed.rows[0, 8] == 255
     assert packed.unsupported == {"2"}
-    assert enc.encode_sparse([], vocabulary=wide)[0].shape == (0, 256)
     for bad in ["Evo[0] A", "Evo[1] A", "Evo[02] A", "Evo Evo A", "East"]:
         assert enc.unsupported_tokens([bad], "West", "ignore", VOCAB)
     assert not enc.unsupported_tokens(["Evo[10] A"], "West", "ignore", VOCAB)
@@ -145,7 +140,7 @@ class Oracle:
     meta, vocabulary, kind = {"evo_mode": "both"}, VOCAB, "torch"
 
     def score_contexts(self, x):
-        allowed = LabelSpace(VOCAB, "both").sparse_candidates(enc.sparse_contexts(x, VOCAB.size))
+        allowed = LabelSpace(VOCAB, "both").torch_candidates("cpu")(torch.from_numpy(x)).numpy()
         return allowed * np.array([float(c in CARDS) for c in VOCAB.tokens])
 
 
@@ -185,7 +180,7 @@ def test_projection_disagreement_cannot_silently_change_labels():
 
 def test_bce_and_ce_gradients_exclude_illegal_logits():
     torch = pytest.importorskip("torch")
-    from clash_predictor.models.base import _loss
+    from clash_predictor.models.training import _loss
 
     # Last column is not eligible. The second BCE row has one sentinel pad.
     allowed = torch.tensor([[True, True, True, False], [True, False, True, False]])
@@ -202,18 +197,14 @@ def test_bce_and_ce_gradients_exclude_illegal_logits():
 
 
 @pytest.mark.parametrize("kind,task", [("torch", "multilabel"), ("transformer", "multilabel"),
-                                       ("torch", "loo"), ("sklearn", "loo")])
+                                       ("torch", "loo"), ("transformer", "loo")])
 def test_scores_round_trip_and_match_live_prediction(tmp_path, kind, task):
     decks = [DECK, partial(["A", "B", *CARDS[2:]]), partial(["Evo A", "B", *CARDS[2:]])] * 6
     kwargs = dict(evo_mode="both", vocabulary=VOCAB, batch=7, validation_decks=decks[:2])
-    if kind == "sklearn":
-        model = models.train_sklearn(decks, **kwargs, max_iter=1, hidden=(8,))
-    else:
-        pytest.importorskip("torch")
-        opts = (dict(embed_dim=8, hidden=(8,)) if kind == "torch"
-                else dict(d_model=8, nhead=2, num_layers=1))
-        model = getattr(models, "train_" + kind)(decks, **kwargs, **opts, task=task, max_epochs=1)
-    path = model.save(tmp_path / ("m.pkl" if kind == "sklearn" else "m.pt"))
+    opts = (dict(embed_dim=8, hidden=(8,)) if kind == "torch"
+            else dict(d_model=8, nhead=2, num_layers=1))
+    model = getattr(models, "train_" + kind)(decks, **kwargs, **opts, task=task, max_epochs=1)
+    path = model.save(tmp_path / "m.pt")
     restored = models.load_model(path)
     assert restored.meta["task"] == task
     p, y = restored.proba([DECK])
@@ -302,7 +293,6 @@ def test_cli_multilabel_training_eval_and_predict(tmp_path, monkeypatch, capsys)
     assert "mean_recall" in invoke("eval", "--dataset", path, "--model", model, "--partition", "validation")
     assert "multilabel" in invoke("list", "--task", "multilabel", "--sort", "mean_recall", "--stale-ok")
     assert invoke("predict", "--model", model, "--seen", *CARDS[:7], "--tower", "West").endswith("  H\n")
-    assert "requires" in invoke("run", *options, "--backend", "sklearn", expected=1)
     sweep = invoke("sweep", *options, "--evo", "both,ignore")
     assert sweep.count("Ranked by mean_recall") == 2
     assert "base targets" in sweep and "exact targets" in sweep

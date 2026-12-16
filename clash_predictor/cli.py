@@ -24,36 +24,45 @@ from clash_predictor.vocab import PINNED_VOCAB, Vocabulary, vocab_hash, vocabula
 from clash_predictor.experiments.training import do_run, model_path, read_results
 
 
-def _parse_layers(s):
-    s = str(s).replace("|", ";").split(";")[0]
-    return tuple(int(x) for x in s.replace(" ", "").split(",") if x)
+def _parse_layers(value):
+    if value == "linear":
+        return ()
+    return tuple(int(x) for x in value.split(","))
 
 
-# --------------------------------------------------------------------------- #
-# param assembly
-# --------------------------------------------------------------------------- #
-
-def base_params(a):
+def _axes(a):
     if a.task == "multilabel" and not a.robustness:
         raise ValueError("--last-only is limited to the loo task")
+    if a.pretrain_epochs is not None and (a.task != "multilabel" or a.backend != "torch"):
+        raise ValueError("--pretrain-epochs requires --backend torch --task multilabel")
+    if a.save and Path(a.save).suffix.lower() != ".pt":
+        raise ValueError("use a .pt file for --save")
+    axes = {"evo_mode": a.evo.split(",")}
+    if a.backend == "torch":
+        if any(value is not None for value in (a.heads, a.layers, a.dim_ff)):
+            raise ValueError("--heads, --layers and --dim-ff apply only to transformer")
+        hidden = a.hidden if a.hidden is not None else "512,256"
+        axes["hidden"] = [_parse_layers(x) for x in hidden.replace("|", ";").split(";")]
+    else:
+        if a.hidden is not None:
+            raise ValueError("--hidden applies only to torch, use --dim-ff for transformer")
+        axes["heads"] = list(map(int, (a.heads or "4").split(",")))
+        axes["layers"] = list(map(int, (a.layers or "3").split(",")))
+        axes["dim_ff"] = [None] if a.dim_ff is None else list(map(int, a.dim_ff.split(",")))
+    for key, cast in (("lr", float), ("batch", int), ("embed", int), ("dropout", float), ("seed", int)):
+        axes[key] = list(map(cast, getattr(a, key).split(",")))
+    return axes
+
+
+def base_params(a):
     return {
-        "backend": a.backend, "dataset": a.dataset,
-        "task": a.task, "mask_seed": a.mask_seed,
+        "backend": a.backend, "dataset": a.dataset, "device": a.device,
+        "task": a.task, "mask_seed": a.mask_seed, "pretrain_epochs": a.pretrain_epochs,
         "hidden_weights": None if a.hidden_weights is None else list(map(float, a.hidden_weights.split(","))),
-        "evo_mode": a.evo if isinstance(a.evo, str) and "," not in a.evo else "default",
-        "hidden": _parse_layers(a.hidden),
-        "lr": float(str(a.lr).split(",")[0]),
-        "alpha": float(str(a.alpha).split(",")[0]),
-        "batch": int(str(a.batch).split(",")[0]),
-        "embed": int(str(a.embed).split(",")[0]),
-        "heads": int(str(a.heads).split(",")[0]),
-        "layers": int(str(a.layers).split(",")[0]),
-        "dropout": float(str(a.dropout).split(",")[0]),
         "max_iter": a.max_iter, "patience": a.patience,
         "test_frac": a.test_frac, "val_frac": a.val_frac, "split": a.split,
         "battle_type": a.battle_type, "val_from": a.val_from, "test_from": a.test_from,
         "split_seed": a.split_seed, "weighting": a.weighting, "evaluate": a.evaluate,
-        "seed": int(str(a.seed).split(",")[0]),
         "sample": a.sample, "dedupe": a.dedupe, "robustness": a.robustness,
         "save": a.save, "tag": a.tag,
     }
@@ -83,28 +92,17 @@ def _vocabulary(meta, vocabulary_option):
 # --------------------------------------------------------------------------- #
 
 def cmd_run(a):
-    if "," in a.evo:
-        raise ValueError("use sweep for multiple evolution modes")
-    if "," in a.seed:
-        raise ValueError("use sweep for multiple seeds")
+    axes = _axes(a)
+    if any(len(values) != 1 for values in axes.values()):
+        raise ValueError("use sweep for multiple parameter values")
+    params = {name: values[0] for name, values in axes.items()}
     decks, vocabulary = _load(a.dataset, a.vocab)
-    do_run(decks, {**base_params(a), "vocabulary": vocabulary})
+    do_run(decks, {**base_params(a), **params, "vocabulary": vocabulary})
 
 
 def cmd_sweep(a):
+    axes = _axes(a)
     decks, vocabulary = _load(a.dataset, a.vocab)
-    axes = {
-        "hidden": [_parse_layers(x) for x in str(a.hidden).replace("|", ";").split(";")],
-        "evo_mode": a.evo.split(","),
-        "lr": [float(x) for x in str(a.lr).split(",")],
-        "alpha": [float(x) for x in str(a.alpha).split(",")],
-        "batch": [int(x) for x in str(a.batch).split(",")],
-        "embed": [int(x) for x in str(a.embed).split(",")],
-        "heads": [int(x) for x in str(a.heads).split(",")],
-        "layers": [int(x) for x in str(a.layers).split(",")],
-        "dropout": [float(x) for x in str(a.dropout).split(",")],
-        "seed": [int(x) for x in str(a.seed).split(",")],
-    }
     keys = list(axes)
     combos = list(itertools.product(*(axes[k] for k in keys)))
     saves = [None] * len(combos)
@@ -283,12 +281,14 @@ def cmd_datasets(a):
 
 def cmd_models(a):
     for p in sorted(Path(MODEL_DIR).glob("*")):
-        if p.suffix in (".pkl", ".pt"):
+        if p.suffix.lower() == ".pt":
             meta = p.with_suffix(".meta.json")
             info = ""
             if meta.exists():
                 m = json.loads(meta.read_text())
-                info = f"  {m.get('kind')}  hidden={m.get('hidden')}  evo={m.get('evo_mode')}"
+                arch = (f"d={m.get('d_model')} heads={m.get('nhead')} layers={m.get('num_layers')}"
+                        if m.get("kind") == "transformer" else f"hidden={m.get('hidden')}")
+                info = f"  {m.get('kind')}  {arch}  evo={m.get('evo_mode')}"
                 info += f"  task={m.get('task', 'loo')}"
             print(f"  {p.name}{info}")
 
@@ -306,7 +306,7 @@ def _metric_text(metrics, name):
 
 
 def _table(records):
-    hdr = ["id", "backend", "dataset", "hidden", "evo", "task", "ver", "scored",
+    hdr = ["id", "backend", "dataset", "architecture", "evo", "task", "ver", "scored",
            "top1", "top3", "top5", "ece", "mean_R", "when"]
     w = [9, 11, 24, 14, 8, 10, 3, 10, 7, 7, 7, 6, 7, 16]
     fmt = "  ".join(f"{{:<{x}}}" for x in w)
@@ -348,19 +348,22 @@ def _add_partition(sp):
 def _add_common(sp):
     sp.add_argument("--dataset", required=True)
     sp.add_argument("--vocab", default="pinned", help="pinned, dataset, or path to a vocabulary snapshot")
-    sp.add_argument("--backend", choices=["sklearn", "torch", "transformer"], default="torch")
+    sp.add_argument("--backend", choices=["torch", "transformer"], default="torch")
     sp.add_argument("--task", choices=TASKS, default="loo",
                     help="loo hides one card, multilabel predicts all missing cards (Torch backends)")
     sp.add_argument("--mask-seed", type=int, help="multilabel training masks and shuffle (default 0)")
     sp.add_argument("--hidden-weights", help="seven comma-separated training weights for 1..7 hidden cards")
-    sp.add_argument("--hidden", default="512,256")
+    sp.add_argument("--hidden", help="MLP widths (default 512,256), or linear for no hidden layers")
+    sp.add_argument("--pretrain-epochs", type=int,
+                    help="fit LOO on the same split, then freeze its embeddings for the multilabel MLP")
+    sp.add_argument("--device", choices=("cpu", "cuda"), help="training device (default CUDA if available)")
     sp.add_argument("--evo", default="default", help="default|ignore|both (sweep: comma list)")
     sp.add_argument("--lr", default="0.001")
-    sp.add_argument("--alpha", default="0.0001")
     sp.add_argument("--batch", default="1024")
     sp.add_argument("--embed", default="64", help="MLP embed dim / transformer d_model")
-    sp.add_argument("--heads", default="4", help="transformer attention heads")
-    sp.add_argument("--layers", default="3", help="transformer encoder layers")
+    sp.add_argument("--heads", help="transformer attention heads (default 4)")
+    sp.add_argument("--layers", help="transformer encoder layers (default 3)")
+    sp.add_argument("--dim-ff", help="transformer feedforward width (default 4 x embed)")
     sp.add_argument("--dropout", default="0.2")
     sp.add_argument("--max-iter", dest="max_iter", type=int, default=60)
     sp.add_argument("--patience", type=int, default=6)

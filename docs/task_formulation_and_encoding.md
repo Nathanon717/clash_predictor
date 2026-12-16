@@ -45,7 +45,7 @@ representations.
 | `--evo ignore` | Base only | Base only |
 
 - Hide whole cards before creating any extra features. The tower is always
-  present once. It has its own token and never becomes a label. CSR, sum
+  present once. It has its own token and never becomes a label. Sum
   pooling and attention without position embeddings treat reveals as a set.
   In `both`, a variant contributes two embeddings. This changes sum magnitude
   and the number of attention tokens. Counting tokens would miscount reveals.
@@ -74,9 +74,7 @@ representations.
 
 `--task loo` is the compatibility default for all backends. Each deck gives
 eight rows in original card order before shuffling. Each row has one integer
-label. Torch uses cross entropy over legal candidates. Sklearn's incremental
-classifier learns its observed classes with its native objective and applies
-the context mask and renormalization for validation and prediction.
+label. Both models use cross entropy over legal candidates.
 
 `--task multilabel` works with Torch and transformer. Each epoch draws one
 context per deck. First draw h from 1 through 7, uniformly by default, then
@@ -94,7 +92,8 @@ python exp.py list --evaluated validation --task multilabel --sort mean_recall -
 
 Weights run from **one hidden** to **seven hidden**. The example uses the
 historical run 17 weighting and trains from scratch. It does not import the
-historical frozen embeddings. Zeros omit individual counts from training.
+historical frozen embeddings. To pretrain on the same partitions, see
+[the model guide](model_implementations.md). Zeros omit individual counts from training.
 `--mask-seed` defaults to 0 and controls separate epoch shuffle and mask
 streams. `--seed` controls network initialization and `--split-seed` controls
 the corpus split. Early stopping uses one fixed validation mask per deck per
@@ -178,7 +177,8 @@ playing labels appeared in training. One-epoch smoke runs of both Torch tasks
 scored all validation decks. These runs verified plumbing and do not estimate
 a quality gain.
 
-I compared `encode_sparse` with commit `c42baa1` on that training view.
+The following measurements cover the retired sparse encoder. They compare
+`encode_sparse` at `df25b2b` with commit `c42baa1` on that training view.
 All 52,896 target IDs and every sparse feature agreed in each mode. Numbers
 below are median elapsed milliseconds over five warm calls on this PC,
 with a separate peak allocation measurement using Python `tracemalloc`.
@@ -193,10 +193,10 @@ They exclude corpus loading, splitting and model work.
 Packed rows use the smallest unsigned dtype that also fits the padding ID.
 The nine-ID array took 59,508 bytes here, down from 238,032. This excludes
 lookup tables, coverage indices, shuffle order and working buffers. Use
-`PackedDecks.batches`, `sparse_batches` or `masked_batches` for large inputs.
+`PackedDecks.batches` or `masked_batches` for large inputs.
 Dense multi-label targets exist only on the training device for one batch.
 `full_report` bounds model inputs and scores to batches. Compatibility APIs
-`encode_sequences`, `encode_sparse` and `proba` still materialize their
+`encode_sequences` and `proba` still materialize their
 requested results. At one million decks and 210 tokens the LOO probability
 array alone takes about 6.26 GiB.
 

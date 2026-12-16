@@ -5,7 +5,6 @@ from copy import deepcopy
 
 import numpy as np
 import pytest
-from scipy.sparse import vstack
 
 from clash_predictor import cli
 from clash_predictor.data import dataset, encoding, inspection, preparation
@@ -221,10 +220,6 @@ def test_batch_encoding_matches_reference_including_padding(mode):
     actual = [(row[row != packed.size].tolist(), y) for x, targets in packed.batches(13)
               for row, y in zip(x, targets)]
     assert actual == encoding.encode_sequences(decks, mode)
-    x, y = zip(*packed.sparse_batches(13))
-    expected, labels = encoding.encode_sparse(decks, mode)
-    assert (vstack(x) != expected).nnz == 0
-    np.testing.assert_array_equal(np.concatenate(y), labels)
 
 
 def test_batch_metrics_use_global_calibration_bins():
@@ -245,10 +240,10 @@ def test_batch_metrics_use_global_calibration_bins():
 
 
 def test_sweep_validation_and_checkpoint_replay(command, tmp_path):
-    path, model = tmp_path / "data.gz", tmp_path / "fit.pkl"
+    path, model = tmp_path / "data.gz", tmp_path / "fit.pt"
     data = rows()
     dataset.save_dataset(data, path)
-    options = ("--dataset", path, "--backend", "sklearn", "--hidden", 8,
+    options = ("--dataset", path, "--backend", "torch", "--hidden", 8,
                "--batch", 13, "--max-iter", 1, "--sample", 12, "--split-seed", 19)
     command("sweep", *options, "--seed", "1,2")
     first, second = training.read_results()
@@ -339,10 +334,10 @@ def test_retrieval_counts_replays_once_and_checks_digest(tmp_path, command):
 
 
 def test_one_shot_stream_and_model_coverage(tmp_path):
-    from clash_predictor.models import train_sklearn
+    from clash_predictor.models import train_torch
 
     data = rows()
-    model = train_sklearn(data, hidden=(8,), max_iter=1, evo_mode="ignore")
+    model = train_torch(data, hidden=(8,), max_epochs=1, evo_mode="ignore")
     data[0]["cards"][2] = "Evo[2] P.E.K.K.A"
     path = tmp_path / "decks.gz"
     dataset.save_dataset(data, path)

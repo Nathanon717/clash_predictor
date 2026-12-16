@@ -1,13 +1,10 @@
-from pathlib import Path
+"""Set-based predictors for last-card and partial deck completion."""
 
+from .base import DeckModel
 from .mlp import TorchModel, train_torch
-from .sklearn import SklearnModel, train_sklearn
 from .transformer import TransformerModel, train_transformer
 
 
-def load_model(path, *, snapshot=None):
-    """Dispatch on extension."""
-    path = Path(path)
-    if path.suffix == ".pt":
-        return TorchModel.load(path, snapshot=snapshot)
-    return SklearnModel.load(path, snapshot=snapshot)
+def load_model(path, *, snapshot=None, device="cpu"):
+    """Restore a self-describing PyTorch checkpoint on the requested device."""
+    return DeckModel.load(path, snapshot=snapshot, device=device)

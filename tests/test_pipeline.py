@@ -1,7 +1,6 @@
 import random
 
 import numpy as np
-import pytest
 
 from clash_predictor.vocab import full_vocab, vocab_size, token_to_idx, idx_to_token, vocab_hash, strip_evo
 from clash_predictor.data import encoding as encode
@@ -42,11 +41,9 @@ def test_strip_evo():
 
 def test_leave_one_out_shapes():
     decks = make_decks(20)
-    X, y = encode.encode_sparse(decks)
-    assert X.shape == (20 * 8, vocab_size)
-    assert len(y) == 20 * 8
-    # each row: 7 remaining cards + 1 tower = 8 set bits
-    assert X.getnnz(axis=1).min() == 8 and X.getnnz(axis=1).max() == 8
+    x, y = next(encode.PackedDecks(decks, "default", encode.PINNED_VOCAB).batches(160))
+    assert x.shape == (20 * 8, 8)
+    assert y.shape == (20 * 8,)
 
 
 def test_target_not_in_context():
@@ -91,34 +88,6 @@ def test_clean_drops_bad_decks():
         {"cards": CARDS[:8], "tower_troop": "Nope"},                     # bad tower
     ]
     assert len(datamod.clean(decks)) == 5
-
-
-# --- model + eval (sklearn, tiny) ----------------------------------------- -
-
-def test_sklearn_train_eval_smoke():
-    from clash_predictor import models
-    decks = make_decks(120, seed=3)
-    train, test = datamod.deck_split(decks, 0.2, 3)
-    model = models.train_sklearn(train, hidden=(32,), max_iter=8, dataset="synthetic")
-    probs, y = model.proba(test)
-    assert probs.shape == (len(test) * 8, vocab_size)
-    assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-3)
-    rep = evalmod.full_report(model, test, robustness=True)
-    for k in ("top1", "top3", "top5", "ece", "robust@k4"):
-        assert 0.0 <= rep[k] <= 1.0
-
-
-def test_sklearn_save_load(tmp_path):
-    from clash_predictor import models
-    decks = make_decks(80, seed=4)
-    model = models.train_sklearn(decks, hidden=(16,), max_iter=5, dataset="synthetic")
-    f = tmp_path / "m.pkl"
-    model.save(f)
-    back = models.SklearnModel.load(f)
-    assert back.meta["vocab_hash"] == vocab_hash
-    p1, _ = model.proba(decks[:5])
-    p2, _ = back.proba(decks[:5])
-    assert np.allclose(p1, p2)
 
 
 def test_report_reuses_predictions():

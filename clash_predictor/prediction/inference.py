@@ -3,7 +3,7 @@
 import numpy as np
 
 from clash_predictor.data.encoding import (
-    PackedDecks, primary_indices, pad_contexts, sparse_contexts, validate_partial,
+    PackedDecks, primary_indices, pad_contexts, validate_partial,
 )
 from clash_predictor.data.task import LabelSpace, model_mode
 
@@ -32,8 +32,6 @@ def score_partial(model, decks, evo_mode=None, *, notice=None):
 def score_encoded_contexts(model, contexts):
     size = model.vocabulary.size
     x = pad_contexts(contexts, size)
-    if model.kind == "sklearn":
-        x = sparse_contexts(x, size)
     return model.score_contexts(x)
 
 

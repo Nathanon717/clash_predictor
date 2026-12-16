@@ -209,7 +209,7 @@ catalogue-style exports. For research retain the original observations.
   test once. Match the partition, vocabulary, targets, coverage and reveal
   protocol before ranking results. Use `list --evaluated validation --stale-ok`
   for validation runs across vocabulary versions. Early stopping uses
-  validation loss for Torch and validation accuracy for sklearn.
+  validation loss for both PyTorch architectures.
 - Each new runner checkpoint and result embeds the partition version, ordered
   canonical row digest, available provenance, selection settings and per-fold
   SHA-256 of sorted zero-based original row numbers as little-endian int64.

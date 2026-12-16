@@ -20,28 +20,31 @@ TOWER = "Tower Princess"
 
 
 def _legacy(model, path, vocab_hash):
-    meta = {k: v for k, v in model.meta.items() if k not in ("mapping", "mapping_sha256")}
+    meta = {k: v for k, v in model.meta.items() if k not in ("mapping", "mapping_sha256", "model_version")}
     meta["vocab_hash"] = vocab_hash
-    if model.kind == "sklearn":
-        import joblib
+    import torch
 
-        joblib.dump(model.clf, path)
-        path.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    else:
-        import torch
+    state = model.net.state_dict()
+    # The original heads also had rows for towers, even at arbitrary IDs.
+    head = "head" if model.kind == "transformer" else "mlp.3"
+    vocab = model.vocabulary
+    playing = [i for i, t in enumerate(vocab.tokens) if t in vocab.playable]
+    for suffix in ("weight", "bias"):
+        key = f"{head}.{suffix}"
+        compact = state[key]
+        state[key] = compact.new_zeros((vocab.size, *compact.shape[1:]))
+        state[key][playing] = compact
+    if model.kind == "transformer":
+        state["type_embed.weight"] = torch.zeros(2, meta["d_model"])
+    torch.save({"state_dict": state, "meta": meta}, path)
 
-        torch.save({"state_dict": model.net.state_dict(), "meta": meta}, path)
 
-
-@pytest.mark.parametrize("kind", ["sklearn", "torch", "transformer"])
+@pytest.mark.parametrize("kind", ["torch", "transformer"])
 def test_snapshot_bound_models_across_catalogue_changes(tmp_path, kind):
-    if kind == "sklearn":
-        train_args = {"hidden": (8,), "max_iter": 2}
-    else:
-        pytest.importorskip("torch")
-        train_args = {"max_epochs": 1, "log": lambda *_: None}
-        train_args.update({"embed_dim": 8, "hidden": (8,)} if kind == "torch"
-                          else {"d_model": 8, "nhead": 2, "num_layers": 1})
+    pytest.importorskip("torch")
+    train_args = {"max_epochs": 1, "log": lambda *_: None}
+    train_args.update({"embed_dim": 8, "hidden": (8,)} if kind == "torch"
+                      else {"d_model": 8, "nhead": 2, "num_layers": 1})
     train = getattr(models, f"train_{kind}")
     baseline = json.loads((ROOT / "cards.json").read_text(encoding="utf-8"))
     renamed = next(c for c in sorted(baseline["cards"]) if c not in baseline["evolutions"])
@@ -56,10 +59,9 @@ def test_snapshot_bound_models_across_catalogue_changes(tmp_path, kind):
     reordered = tmp_path / "reordered.json"
     reordered.write_text(json.dumps(old_vocab.export()), encoding="utf-8")
     model = train(decks, vocabulary=old_vocab, evo_mode="both", batch=32, **train_args)
-    ext = "pkl" if kind == "sklearn" else "pt"
-    path = model.save(tmp_path / f"model.{ext}")
+    path = model.save(tmp_path / "model.pt")
     path.with_suffix(".meta.json").unlink()
-    legacy = tmp_path / f"legacy.{ext}"
+    legacy = tmp_path / "legacy.pt"
     _legacy(model, legacy, old_vocab.hash)
     with pytest.raises(ValueError, match="unknown checkpoint vocabulary"):
         models.load_model(legacy)
@@ -156,7 +158,7 @@ def test_cli_uses_prepared_mapping_for_retrieval_and_opt_in_training(tmp_path, m
     records = []
     monkeypatch.setattr(training, "log_result", records.append)
     monkeypatch.setattr(sys, "argv", ["exp.py", "run", "--dataset", str(path), "--vocab", "dataset",
-                                    "--backend", "sklearn", "--hidden", "8", "--max-iter", "1"])
+                                    "--backend", "torch", "--hidden", "8", "--max-iter", "1"])
     assert cli.main() is None
     assert len(records) == 1
     assert records[0]["mapping"] == vocabulary.export()

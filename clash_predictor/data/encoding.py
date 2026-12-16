@@ -3,7 +3,6 @@
 from functools import cached_property
 
 import numpy as np
-from scipy.sparse import csr_matrix
 
 from clash_predictor.data.dataset import distinct_cards, is_deck_record
 from clash_predictor.data.splitting import Corpus, DeckView
@@ -64,50 +63,18 @@ def encode_sequences(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
 
 
 def pad_contexts(contexts, size):
-    if isinstance(contexts, np.ndarray) and contexts.ndim == 2:
+    if isinstance(contexts, np.ndarray):
+        if contexts.ndim != 2 or not np.issubdtype(contexts.dtype, np.integer):
+            raise ValueError("expected a matrix of integer context IDs")
         return contexts.astype(np.int64, copy=False)
+    if any(not isinstance(row, (list, tuple, np.ndarray)) or np.ndim(row) != 1
+           or not np.issubdtype(np.asarray(row).dtype, np.integer) for row in contexts):
+        raise ValueError("expected sequences of integer context IDs")
     width = max((len(row) for row in contexts), default=0)
     x = np.full((len(contexts), width), size, dtype=np.int64)
     for i, row in enumerate(contexts):
         x[i, :len(row)] = row
     return x
-
-
-def sparse_contexts(x, size):
-    """Build CSR directly. Valid contexts have unique IDs apart from padding."""
-    valid = x != size
-    cols = x[valid].astype(np.int32)
-    ptr = np.empty(len(x) + 1, dtype=np.int32)
-    ptr[0] = 0
-    np.cumsum(valid.sum(axis=1), out=ptr[1:])
-    matrix = csr_matrix((np.ones(len(cols), np.float32), cols, ptr), shape=(len(x), size))
-    matrix.sort_indices()
-    return matrix
-
-
-def encode_sparse(decks, evo_mode="default", vocabulary=PINNED_VOCAB):
-    """Materialize legacy LOO features without Python coordinate lists."""
-    packed = PackedDecks(decks, evo_mode, vocabulary, allow_empty=True)
-    n = 8 * len(packed.rows)
-    # Seven visible cards and one tower per row. An evolved feature is
-    # repeated in exactly seven of its deck's eight contexts.
-    nnz = 8 * n
-    if packed.labels.extra is not None:
-        has_extra = packed.labels.extra != packed.size
-        for start in range(0, len(packed.rows), 8192):
-            nnz += 7 * np.count_nonzero(has_extra[packed.rows[start:start + 8192, :8]])
-    dtype = np.int32 if nnz < 2**31 else np.int64
-    cols, ptr = np.empty(nnz, dtype=dtype), np.empty(n + 1, dtype=dtype)
-    ptr[0] = 0
-    targets = np.empty(n, dtype=np.int64)
-    offset = start = 0
-    for x, y in packed.sparse_batches(8192):
-        end = start + len(y)
-        cols[offset:offset + x.nnz] = x.indices
-        ptr[start + 1:end + 1] = offset + x.indptr[1:].astype(dtype, copy=False)
-        targets[start:end] = y
-        start, offset = end, offset + x.nnz
-    return csr_matrix((np.ones(nnz, np.float32), cols, ptr), shape=(n, packed.size)), targets
 
 
 # Column indices for the eight leave-one-out contexts, including the tower.
@@ -212,10 +179,6 @@ class PackedDecks:
             row, hidden = np.divmod(ids, 8)
             x = self.rows[row[:, None], _CONTEXT[hidden]].astype(np.int64)
             yield self.labels.add_extras(x), self.rows[row, hidden].astype(np.int64)
-
-    def sparse_batches(self, batch, rng=None):
-        for x, y in self.batches(batch, rng):
-            yield sparse_contexts(x, self.size), y
 
     def masked_batches(self, batch, rng, *, hidden_weights=None, shuffle=None):
         """One random subset per deck. Targets are padded IDs, never extra base bits."""

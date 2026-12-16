@@ -12,7 +12,6 @@ from clash_predictor.data.task import EVAL_SEED, TASK_VERSION
 from clash_predictor.experiments.comparison import comparison_seeds, paired, summarize
 from clash_predictor.experiments.evaluation import DRAWS, EVALUATION_VERSION, REVEALS, Masks, RevealMetrics
 from clash_predictor.experiments.references import References
-from clash_predictor.models import load_model
 from clash_predictor.prediction.inference import score_encoded_contexts
 from clash_predictor.vocab import mapping_digest, vocabulary_from_metadata
 
@@ -48,8 +47,8 @@ def replay(path, corpus):
 
 def _configuration(meta):
     keys = ("kind", "task", "evo_mode", "hidden", "embed_dim", "d_model", "nhead", "num_layers",
-            "dim_ff", "dropout", "lr", "batch", "alpha", "mask_seed", "hidden_weights",
-            "max_iter", "patience")
+            "dim_ff", "dropout", "lr", "batch", "model_version", "mask_seed", "hidden_weights",
+            "max_iter", "patience", "pretrain_epochs")
     return {k: meta[k] for k in keys if k in meta}
 
 
@@ -58,6 +57,7 @@ def _load_models(paths, partition, train, vocabulary):
     for label, path in paths:
         if not label or label in BASELINES or label.startswith("hybrid/"):
             raise ValueError("choose a unique method name outside popular, tower, retrieval and hybrid/")
+        from clash_predictor.models import load_model
         model = load_model(path)
         meta = model.meta
         mode = meta.get("evo_mode", "default")
@@ -85,7 +85,9 @@ def _load_models(paths, partition, train, vocabulary):
         checkpoints.append(dict(method=label, seed=seed, sha256=digest.hexdigest(),
                                 path=str(path), configuration=config,
                                 training={k: meta[k] for k in ("epochs", "examples_per_epoch",
-                                          "optimizer_steps", "train_time_s", "stop_reason") if k in meta}))
+                                          "optimizer_steps", "train_time_s", "stop_reason",
+                                          "best_epoch", "best_val_loss", "n_params", "device",
+                                          "n_trainable_params", "pretraining", "torch_version") if k in meta}))
     return models, checkpoints
 
 
