@@ -22,12 +22,3 @@ observed reversal rate with predictions from owner-clustered intervals and
 a time-block analysis. Vary window count while keeping the number of scored
 battles approximately constant. This could identify when another collection
 date buys more evidence than more battles from the same afternoon.
-
-## What is the cost of showing an extra guess?
-
-Give consenting players randomized, blinded shortlists of different lengths
-on the same partial decks. Measure successful identification of a relevant
-hidden threat, false alarms and time to decide. Estimate the marginal value
-of each extra slot by reveal count on one panel. On a separate panel, test
-whether a metric weighted by those estimates predicts decisions better than
-mean recall. Keep deck-completion accuracy available as a separate outcome.

@@ -243,5 +243,4 @@ Run `python -m pytest` for the offline suite. Training tests cover numerical
 loss behavior, unequal slices, validation parity, stopping, optimizer state,
 two-stage interruptions, atomic failures and CUDA autocast where available.
 Separate deterministic CUDA interruption checks on this machine reproduced
-uninterrupted weights for both models and tasks. See the
-[open training studies](training_infrastructure_ideas.md) for future work.
+uninterrupted weights for both models and tasks.

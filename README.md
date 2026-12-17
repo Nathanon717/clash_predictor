@@ -121,8 +121,7 @@ checkpoint compatibility and local performance measurements.
 
 See the [training audit and runbook](docs/training_infrastructure.md) for
 measured update budgets, optimizer settings, GPU memory, reproducibility
-and interruption recovery. [Training research ideas](docs/training_infrastructure_ideas.md)
-are separate. A multilabel epoch defaults to one context per deck. Use
+and interruption recovery. A multilabel epoch defaults to one context per deck. Use
 `--masks-per-deck 8` to match LOO's example count and compare actual updates.
 
 ```sh

@@ -111,5 +111,3 @@ warm-up, the median of five runs of 20 calls was about 0.25 ms for one
 query and 1.65 ms for 128 identical queries in one batch. These timings
 exclude startup, file loading and index construction. Measure real traffic
 and tail latency separately.
-
-See [future studies](inference_and_hybrid_prediction_ideas.md).

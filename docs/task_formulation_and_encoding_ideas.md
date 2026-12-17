@@ -25,24 +25,3 @@ Measure how much one additional confirmed variant changes recall and log
 loss for *other* cards. Compare to revealing the state of a randomly chosen
 card of similar frequency. This measures the value of the information
 without assuming a replay tells us when it becomes visible.
-
-## Check probability consistency as evidence accumulates
-
-For a fixed context with h hidden cards, reveal one more uniformly chosen
-hidden card. For each candidate, average its updated inclusion estimate
-over possible reveals, counting a direct reveal of that candidate as
-certainty. Under the uniform mask process this average should recover the
-earlier estimate. Estimate the discrepancy on held-out nested masks,
-separating errors in predicted total count from errors in individual
-cards. If large discrepancies persist after calibration, test a consistency
-penalty on paired training masks and check whether it improves log loss
-without reducing recall.
-
-## Price collisions between alternative variants
-
-Compare an exact-token shortlist with a list restricted to one guess per
-base family and a third list that displays one base plus conditional variant
-probabilities. Fix the number of display slots. Measure exact hits, distinct
-base hits and the fraction of slots spent on alternative variants. Report
-the trade-off separately for one, three and seven reveals. This tests whether
-a user-facing shortlist should optimize token coverage or distinct threats.

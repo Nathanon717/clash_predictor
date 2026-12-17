@@ -4,15 +4,6 @@ These hypotheses are separate from the [exact baseline](retrieval.md).
 Select settings on rolling validation windows and reserve a later untouched
 time window for the chosen policy. Keep masks paired across methods.
 
-## Does tower information survive sparse evidence?
-
-Estimate how strongly to shrink same-tower frequencies toward the pooled
-distribution using earlier windows, separately by reveal count. Compare
-against both fixed policies and a simple pooled fallback on tower misses.
-Separate the effect on contexts where both answer from recovered coverage.
-Check rare towers individually. A win confined to one dominant tower may
-disappear when the tower mix changes.
-
 ## How many independent examples support a confident prediction?
 
 Compare raw match count with effective support computed from the concentration

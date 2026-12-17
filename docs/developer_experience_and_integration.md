@@ -98,5 +98,3 @@ saved partitions for compatibility. Run and benchmark default to validation.
 | Missing credentials | Set `CR_API_KEY` or configure the ignored `secret.py`. An explicit blank environment value disables fallback. Only live commands need credentials. |
 | Pytest cannot write temp files | Set `TMPDIR` on Unix or `TEMP` and `TMP` on Windows to a writable private directory. Use `-p no:cacheprovider` if only the checkout cache is read-only. |
 | Replay refuses a changed runtime | Recover the recorded environment and source or start a new study. Even an unrelated source edit can change the fingerprint. |
-
-[Open research questions](developer_experience_and_integration_ideas.md)
