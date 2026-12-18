@@ -68,12 +68,63 @@ Validation Mean Recall@H %, seed 11. Repeated seeds differed by about 0.02.
    batch 1,024 (38.307 against 38.311) with 30% less time. Batch 4,096
    cost about 0.04.
 
+## With retrieval first
+
+Exact pooled retrieval ranks the cards in every training observation that
+contains all revealed cards. The hybrid uses it when at least k observations
+match and otherwise uses the model. Model recall averages the three seeds.
+Routes were chosen per reveal count on validation, from the model alone
+(k = 0) and k of 1, 2, 3, 5, 10, 20 and 50. Both pools end before validation.
+The intervals are paired and clustered by owner. They omit training and
+retrieval-pool variation.
+
+| Test, Mean Recall@H % | Mean | Change | 95% interval |
+| --- | ---: | ---: | ---: |
+| Baseline v1 alone | 38.444 | 0 | |
+| Retrieval first at every count, model's 553,654 training decks | 40.633 | +2.189 | [+2.060, +2.318] |
+| Validation route, same pool | 40.960 | +2.516 | [+2.393, +2.638] |
+| Retrieval first at every count, all 2,301,117 training-period decks | 43.322 | +4.878 | [+4.731, +5.025] |
+| **Validation route, all decks** | **43.684** | **+5.240** | [+5.099, +5.380] |
+
+Validation chose the same route for both pools: the model alone for one to
+three reveals and retrieval on any single match from four reveals onwards.
+The routed hybrid scored 40.897 and 43.667 on validation.
+
+Test recall by revealed cards, with the 2.3M pool:
+
+| Revealed | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Contexts with a match % | 100.0 | 100.0 | 99.9 | 96.2 | 82.2 | 66.0 | 56.4 |
+| Model alone | 26.32 | 34.93 | 39.71 | 41.57 | 42.21 | 42.29 | 42.07 |
+| Model, matched contexts | 26.32 | 34.93 | 39.73 | 42.42 | 46.63 | 52.66 | 57.43 |
+| Retrieval, matched contexts | 25.21 | 33.74 | 39.50 | 43.92 | 55.05 | 71.72 | 85.31 |
+| Validation route | 26.32 | 34.93 | 39.71 | 43.02 | 49.13 | 54.87 | 57.79 |
+
+- With three or fewer reveals nearly every context matches, and the model
+  ranks better than raw co-occurrence.
+- From four reveals onwards retrieval wins clearly where it matches. At seven
+  it recovers 85% of last cards, against 57% for the model on the same
+  contexts.
+- Requiring more support only lowered recall. Retrieval on a single matching
+  observation beat the model on average. At seven reveals k = 2 dropped from
+  57.82 to 49.57 on validation.
+- A larger pool raised hybrid recall by about 2.7 points. The model had
+  stopped improving with more data, but retrieval still benefits.
+- Model recall stays near 42% from four to seven reveals, so it does not
+  exploit more evidence the way retrieval does. This is the main target for
+  model work.
+
+Reproduce with `python -m experiments.baseline_hybrid` after the baseline
+fits exist. `python -m experiments.baseline_hybrid report` reprints the tables.
+
 ## Open questions
 
 - The widest model and the 128 embedding were both at the edge of the grid.
   The next capacity step, for example 4096/2048 or three layers, may still gain.
 - Every tuned fit was best at its last epoch. A cosine run to twice the
   budget would show whether longer training helps.
+- Retrieval routing ignores tower and recency. Weighting by
+  recency, or blending retrieval and model scores, may beat a hard switch.
 - The Transformer was not tuned. Compare it with this baseline after its
   own learning-rate search.
 

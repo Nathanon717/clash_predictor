@@ -121,6 +121,7 @@ checkpoint compatibility and local performance measurements.
 
 Start new multilabel comparisons from [baseline v1](docs/baseline.md), a tuned
 sum MLP that gains 1.5 points of test Mean Recall@H over the CLI defaults.
+Using retrieval first from four reveals adds another 5.2 points.
 
 See the [training audit and runbook](docs/training_infrastructure.md) for
 measured update budgets, optimizer settings, GPU memory, reproducibility
