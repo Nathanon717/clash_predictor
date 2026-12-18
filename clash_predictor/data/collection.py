@@ -279,6 +279,19 @@ def _battle_timestamp(value):
     return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _log_span(battles):
+    """Size of a fetched battle log and the times of its oldest and newest battles."""
+    times = []
+    for battle in battles or ():
+        try:
+            times.append(_battle_timestamp(battle.get("battleTime") if isinstance(battle, dict)
+                                           else None))
+        except ValueError:
+            pass
+    return {"size": len(battles or ()), "oldest": min(times, default=None),
+            "newest": max(times, default=None)}
+
+
 def _identity(battle):
     if not isinstance(battle, dict) or not isinstance(battle.get("type"), str):
         raise ValueError("invalid battle")
@@ -527,6 +540,7 @@ class CrawlProgress:
         latest_activity = ""
         eligible_ids = set()
         rejection_counts = Counter()
+        log = _log_span(battles)
         for battle in battles or ():
             try:
                 identity = _identity(battle)
@@ -559,7 +573,7 @@ class CrawlProgress:
                 self.duplicates += 1
             try:
                 observation = build_observation(
-                    battle, observation_id, tag, opposing_tag, battle_time, collected_at
+                    battle, observation_id, tag, opposing_tag, battle_time, collected_at, log
                 )
             except ValueError as error:
                 if not full and not duplicate:

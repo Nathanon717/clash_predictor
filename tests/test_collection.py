@@ -650,6 +650,9 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     good = rows[0]
     assert good["battle_time"] == "2026-12-15T00:00:00.000Z"
     assert good["collected_at"] == day_two
+    assert good["log"] == {"size": 4, "oldest": "2026-12-15T00:00:00.000Z",
+                           "newest": "2026-12-15T00:00:00.000Z"}
+    assert all(row["log"] == good["log"] for row in rows)
     assert good["opponent"]["tag"] == "#AAA"
     assert good["player"]["startingTrophies"] == 6000
     assert good["opponent"]["startingTrophies"] is None

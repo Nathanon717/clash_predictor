@@ -53,7 +53,8 @@ def _result(player, opponent):
     return "win" if crowns > opposing_crowns else "loss"
 
 
-def build_observation(battle, observation_id, player_tag, opponent_tag, battle_time, collected_at):
+def build_observation(battle, observation_id, player_tag, opponent_tag, battle_time, collected_at,
+                      log=None):
     player, opponent = battle["opponent"][0], battle["team"][0]
     arena = _optional_object(battle.get("arena"), "malformed_arena")
     if arena["name"] is not None and not isinstance(arena["name"], str):
@@ -78,6 +79,9 @@ def build_observation(battle, observation_id, player_tag, opponent_tag, battle_t
         "reported_result": battle.get("result"),
         "cards": cards,
         "support_cards": _items(support, "malformed_support") if support is not None else None,
+        # The fetched log this battle came from: how many battles it held and the
+        # times they spanned, so inclusion in a log can be modelled later.
+        **({"log": log} if log is not None else {}),
     }
 
 
