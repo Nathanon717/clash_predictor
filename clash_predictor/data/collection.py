@@ -45,6 +45,7 @@ DISCOVERY_REQUESTS = 24
 STARTING_PLAYERS = 3
 RESEED_INTERVAL = 8
 DRY_LIMIT = 80
+LEADERBOARD_SCOPES = ("global", "countries")
 
 
 def _retry_after(response):
@@ -228,6 +229,47 @@ def _battle_logs(frontier, client, max_workers, refill):
         client.stop()
         for _ in workers:
             jobs.put(None)
+
+
+def leaderboard_players(scope, headers, attempts=5):
+    """Tags on the global Path of Legends leaderboard, plus every country's with "countries"."""
+    with requests.Session() as session:
+        def get(path):
+            for attempt in range(attempts):
+                try:
+                    response = session.get(f"{API_BASE}{path}", headers=headers, timeout=30)
+                except requests.RequestException:
+                    response = None
+                if response is not None:
+                    if response.status_code == 200:
+                        try:
+                            items = response.json().get("items")
+                        except (ValueError, AttributeError):
+                            items = None
+                        if isinstance(items, list):
+                            return items
+                    elif response.status_code in (401, 403):
+                        raise ValueError("API key rejected while reading leaderboards")
+                    elif response.status_code == 404:
+                        return []
+                if attempt + 1 < attempts:
+                    time.sleep(2.0 * (attempt + 1))
+            raise ValueError(f"could not read {path.split('?')[0]}")
+
+        paths = ["/locations/global/pathoflegend/players"]
+        if scope == "countries":
+            paths += [f"/locations/{item['id']}/pathoflegend/players" for item in get("/locations")
+                      if isinstance(item, dict) and item.get("isCountry") and "id" in item]
+        tags = {}
+        for done, path in enumerate(paths, 1):
+            for item in get(f"{path}?limit=1000"):
+                tag = seeds.player_tag(item.get("tag")) if isinstance(item, dict) else None
+                if tag:
+                    tags.setdefault(tag, None)
+            if done % 25 == 0 or done == len(paths):
+                print(f"Leaderboards: {done}/{len(paths)} read, {len(tags):,} players",
+                      file=sys.stderr, flush=True)
+    return list(tags)
 
 
 def _battle_timestamp(value):
@@ -455,8 +497,9 @@ class SeedDiscovery:
 
 
 class CrawlProgress:
-    def __init__(self, selection, pool, frontier, target, automatic, saved):
+    def __init__(self, selection, pool, frontier, target, automatic, saved, expand=True):
         self.selection = selection
+        self.expand = expand
         self.pool = pool
         self.frontier = frontier
         self.target = target
@@ -509,7 +552,7 @@ class CrawlProgress:
             coverage.record(own_fields)
             sample += 1
             full = self.work.accepted >= self.target
-            if not full and not diagnostic:
+            if not full and not diagnostic and self.expand:
                 self.frontier.discover(tag, relevant=not self.automatic)
             duplicate = self.work.has_id(observation_id)
             if duplicate and not full:
@@ -535,7 +578,8 @@ class CrawlProgress:
                 eligible += 1
             if full or diagnostic:
                 continue
-            self.frontier.discover(tag, relevant=True)
+            if self.expand:
+                self.frontier.discover(tag, relevant=True)
             if not duplicate:
                 self.work.append(observation)
                 self.coverage.record(fields)
@@ -631,15 +675,18 @@ def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
         return list(work.observations()), stats, snapshot
 
 
-def _crawl(work, seed, target, max_workers, max_time, print_every, selection, diagnostic=False):
+def _crawl(work, seed, target, max_workers, max_time, print_every, selection, diagnostic=False,
+           leaderboard=None):
     started = time.monotonic()
     deadline = None if max_time is None else started + max_time
     supplied = [seed] if isinstance(seed, str) else list(seed or ())
     tags = list(dict.fromkeys(seeds.player_tag(tag) for tag in supplied))
-    automatic = not supplied
+    # A leaderboard crawl reads only the listed players' logs and never follows opponents.
+    fixed = leaderboard is not None
+    automatic = not supplied and not fixed
     saved = work.get("checkpoint") or {}
     starting_tags = saved.get("starting_tags", [tag for tag in tags if tag])
-    frontier = Frontier(work, () if saved else starting_tags)
+    frontier = Frontier(work, () if saved else (leaderboard if fixed else starting_tags))
     pool = seeds.SeedPool(selection, saved.get("pool_now") or utc_now())
     if saved:
         entries = work.seed_entries()
@@ -650,7 +697,8 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         pool.dirty = saved["pool_dirty"]
     else:
         pool.changed.update(pool.entries)
-    progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}))
+    progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}),
+                             expand=not fixed)
     client = discovery = snapshot = None
     committed_counts = Counter(saved.get("counts"))
     committed_outcomes = Counter(saved.get("player_outcomes"))
@@ -709,7 +757,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
 
             player_outcomes.update(client.player_outcomes)
             api_errors = dict(client.errors)
-            healthy = {"fetched", "empty_log"} | ({"bad_tag"} if automatic else set())
+            healthy = {"fetched", "empty_log"} | ({"bad_tag"} if automatic or fixed else set())
             if client.authentication_failed.is_set():
                 status = "api_failure"
             elif work.accepted == target or (diagnostic and any(
@@ -744,7 +792,8 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
     ):
         credentials = "accepted"
     seed_report = {
-        "mode": "automatic" if automatic else "manual",
+        "mode": "leaderboard" if fixed else "automatic" if automatic else "manual",
+        "leaderboard_players": len(leaderboard) if fixed else None,
         "starting_tags": starting_tags if automatic else [
             tag for tag in starting_tags if frontier.attempted(tag)
         ],
@@ -827,6 +876,9 @@ def add_arguments(ap):
     mode.add_argument("--resume", action="store_true", help="continue saved work for --out")
     mode.add_argument("--replace", action="store_true", help="allow replacing an existing --out")
     ap.add_argument("--workers", type=_positive_int, help="parallel log requests (default: 8)")
+    ap.add_argument("--leaderboard", choices=LEADERBOARD_SCOPES,
+                    help="read only Path of Legends leaderboard players' logs, never their opponents': "
+                         "the global top 1000, or that plus every country's top 1000")
     ap.add_argument("--dedupe", action="store_true", default=None, help="collapse identical decks before saving")
 
 
@@ -887,6 +939,8 @@ def _resume_options(args, config):
         supplied = getattr(args, option)
         if supplied is not None and supplied != config[option]:
             raise ValueError(f"--{option} differs from the saved run")
+    if args.leaderboard is not None and args.leaderboard != (config.get("leaderboard") or {}).get("scope"):
+        raise ValueError("--leaderboard differs from the saved run")
     if args.seed is not None and list(map(seeds.player_tag, args.seed)) != list(
         map(seeds.player_tag, config["seed"] or ())
     ):
@@ -997,6 +1051,18 @@ def _start_run(work, path, args, selection, previous):
         raise ValueError("unfinished collection exists; use --resume or --replace")
     if digest and not (args.extend or args.replace):
         raise ValueError("output exists; use --extend or --replace")
+    leaderboard = None
+    if args.leaderboard:
+        if args.seed:
+            raise ValueError("--leaderboard cannot be combined with --seed")
+        try:
+            headers = {"Authorization": f"Bearer {get_api_key()}"}
+        except RuntimeError as error:
+            raise ValueError(str(error)) from None
+        leaderboard = {"scope": args.leaderboard, "fetched_at": utc_now(),
+                       "tags": leaderboard_players(args.leaderboard, headers)}
+        if not leaderboard["tags"]:
+            raise ValueError("the leaderboards listed no players")
     with work.db:
         work.reset()
         count, history, warnings, projection = (0, [], [], None)
@@ -1008,6 +1074,7 @@ def _start_run(work, path, args, selection, previous):
             "workers": args.workers or 8, "dedupe": bool(args.dedupe), "selection": selection.settings,
             "baseline_digest": digest, "existing": count, "history": history, "warnings": warnings,
             "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA, "baseline_projection": projection,
+            "leaderboard": leaderboard,
         }
         work.put("run", config)
     return config
@@ -1096,6 +1163,10 @@ def _publish(work, path, config, stats, snapshot):
         "catalogue_snapshot_id": stats["catalogue"]["snapshot_id"],
         "population_filters": selection, "population_coverage": stats["population_coverage"],
     }
+    if config.get("leaderboard"):
+        board = config["leaderboard"]
+        run_meta["leaderboard"] = {"scope": board["scope"], "fetched_at": board["fetched_at"],
+                                   "players": len(board["tags"])}
     elapsed = stats["elapsed_s"]
     stats.update(existing=config["existing"], requested=config["target"], saved=0, path=str(path),
                  remaining=config["target"] - work.accepted, extension_warnings=config["warnings"],
@@ -1181,7 +1252,8 @@ def _finish_run(work, path, config, selection, max_time):
     finished = work.get("finished_crawl")
     if finished is None:
         stats, snapshot = _crawl(work, config["seed"], config["target"], config["workers"],
-                                 max_time, 500, selection)
+                                 max_time, 500, selection,
+                                 leaderboard=(config.get("leaderboard") or {}).get("tags"))
         if stats["status"] in {"target_reached", "exhausted"}:
             with db:
                 work.put("finished_crawl", stats)

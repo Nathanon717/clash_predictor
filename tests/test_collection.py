@@ -280,6 +280,35 @@ def rankings(*tags):
     return Response(payload={"items": [{"tag": tag} for tag in tags]})
 
 
+def test_leaderboard_crawl_reads_only_listed_players(cli, api, tmp_path):
+    install, calls = api
+    country = "/locations/57000001/pathoflegend/players"
+    install({
+        "/locations": Response(payload={"items": [
+            {"id": 57000001, "isCountry": True}, {"id": 57000000, "isCountry": False},
+        ]}),
+        RANKED_BOARD: rankings("#ONE", "#TWO"),
+        country: rankings("#TWO", "#THREE"),
+        "#ONE": Response(payload=[battle("#OPP1"), battle("#TWO", stamp="20261215T010000.000Z")]),
+        "#TWO": Response(payload=[battle("#OPP2")]),
+        "#THREE": Response(status=404),
+    })
+    path = tmp_path / "top.gz"
+    code, stats = cli(path, "--leaderboard", "countries", "--workers", "1", automatic=True)
+    assert code == collection.EXIT_CODES["exhausted"]
+    assert stats["status"] == "exhausted"
+    assert stats["accepted"] == 3
+    assert stats["seed_discovery"]["mode"] == "leaderboard"
+    assert stats["seed_discovery"]["leaderboard_players"] == 3
+    # Opponents, #OPP1, #OPP2 and #TWO's second appearance, are never queued.
+    logs = [tag for tag, _, _ in calls if tag.startswith("#")]
+    assert sorted(logs) == ["#ONE", "#THREE", "#TWO"]
+    rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
+    assert {row["player"]["tag"] for row in rows} == {"#OPP1", "#OPP2", "#TWO"}
+    assert meta["leaderboard"]["scope"] == "countries"
+    assert meta["leaderboard"]["players"] == 3
+
+
 def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, monkeypatch):
     install, calls = api
     monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-15T12:00:00.000Z")
