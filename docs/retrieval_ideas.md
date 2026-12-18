@@ -6,11 +6,17 @@ time window for the chosen policy. Keep masks paired across methods.
 
 ## Can an opponent's player tag improve live predictions?
 
-Look up the deck owner's tag from the collector ID and take their latest
-recorded deck in the current mode. If it contains every reveal, suggest its
-remaining cards. Otherwise keep the usual pooled retrieval and fallback.
-Check compatibility again after each reveal. This is an offline experiment.
-Live use depends on obtaining the correct tag during the match.
+Look up the deck owner's tag from the collector ID. Compare two rules using
+only that player's history in the current mode.
+
+- **Latest** checks only the most recent deck. Use it if it contains every reveal.
+- **Frequency** considers every deck containing all reveals. Pick the most
+  frequently played one, breaking ties by most recent use. Each distinct
+  battle counts once. Card order and tower choice do not distinguish decks.
+
+Suggest the chosen deck's remaining cards. If no deck qualifies, keep the
+usual pooled retrieval and fallback. Check compatibility after each reveal.
+This is an offline experiment. Live use depends on obtaining the correct tag.
 
 Run `python -m experiments.opponent_history` with the local December crawls.
 The history and pooled index both use `broad_20261216.json.gz`, completed
@@ -20,15 +26,37 @@ adding any of them to history. Both methods pool towers and match variants
 exactly. A compatible prior deck guarantees a pooled hit, so only those
 queries need rescoring. All other queries contribute zero change.
 
-| Mode | Battles | Same-mode history | Repeated all eight given history | Mean Recall@H gain (points, 95% interval) |
-| --- | ---: | ---: | ---: | ---: |
-| Trophy Road | 43,243 | 9,493 (22.0%) | 72.0% | +5.05 [4.87, 5.24] |
-| Ranked | 41,279 | 17,561 (42.5%) | 62.5% | +12.55 [12.28, 12.82] |
+Mean Recall@H gains in percentage points over pooled retrieval, with
+approximate paired 95% intervals clustered by owner for the direct comparison.
 
-Gains cover **all battles** with the standard paired reveal masks and
-approximate intervals clustered by owner. With one reveal, the gains were
-13.07 and 21.85 points respectively. At seven reveals they fell to 0.38
-and 1.74 points. The masks simulate reveals because logs lack play order.
+| Mode | Battles | Same-mode history | Latest | Frequency | Frequency minus latest |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trophy Road | 43,243 | 9,493 (22.0%) | +5.0504 | +5.0592 | +0.0088 [0.0026, 0.0151] |
+| Ranked | 41,279 | 17,561 (42.5%) | +12.5476 | +12.8619 | +0.3143 [0.2609, 0.3677] |
+
+Gains cover **all battles** using the same standard reveal masks. The masks
+simulate reveals because logs lack play order. Among players with history,
+the latest deck matched all eight cards in 72.0% of Trophy Road battles
+and 62.5% of Ranked battles.
+
+| Frequency minus latest (points) | 1 reveal | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Trophy Road | +0.024 | +0.022 | +0.007 | +0.004 | +0.004 | 0.000 | +0.001 |
+| Ranked | +0.442 | +0.498 | +0.494 | +0.402 | +0.219 | +0.098 | +0.048 |
+
+The gain came from finding older decks when a reveal ruled out the latest
+deck. Overriding a compatible latest deck cost accuracy. Each contribution
+below uses the full evaluation denominator, with zero change outside its
+subset. Values are rounded independently.
+
+| Mode | Latest ruled out | Latest still compatible |
+| --- | ---: | ---: |
+| Trophy Road | +0.0096 | −0.0007 |
+| Ranked | +0.3548 | −0.0404 |
+
+This suggests keeping the latest deck when compatible and using frequency
+only when it fails. The first contribution above measures that rule's gain
+over latest on this window. Validate it on a fresh window before adoption.
 
 These crawls may revisit the same player networks. Measure tag availability
 and coverage on independent live opponents before projecting the gains.

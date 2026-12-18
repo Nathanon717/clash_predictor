@@ -22,27 +22,45 @@ def pack(corpus, indices, vocab):
     return decks
 
 
-def latest_rows(pool, mode, owners):
-    """Map each query to its owner's latest battle in this mode, or -1."""
-    latest = dict.fromkeys(owners.tolist(), -1)
+def histories(pool, mode, owners, index):
+    """Keep the latest row and the distinct decks ordered by frequency, then recency."""
+    tags = owners.tolist()
+    counts = {tag: {} for tag in tags}
     times = pool.data["time"]
     for i in np.flatnonzero(pool.data["battle_type"] == pool.types.index(mode)):
-        owner = pool.data["owner"][i].tobytes()
-        previous = latest.get(owner)
-        if previous is not None and (previous == -1 or times[i] > times[previous]):
-            latest[owner] = i
-    return np.array([latest[tag] for tag in owners.tolist()])
+        builds = counts.get(pool.data["owner"][i].tobytes())
+        if builds is None:
+            continue
+        cards = frozenset(index.rows[i, :8].tolist())
+        count, last = builds.get(cards, (0, i))
+        builds[cards] = count + 1, i if times[i] > times[last] else last
+
+    ordered = {}
+    latest = {}
+    for tag, builds in counts.items():
+        latest[tag] = max((i for _, i in builds.values()), key=times.__getitem__, default=-1)
+        ordered[tag] = sorted(((cards, i) for cards, (_, i) in builds.items()),
+                              key=lambda item: (builds[item[0]][0], times[item[1]]), reverse=True)
+    return np.array([latest[tag] for tag in tags]), [ordered[tag] for tag in tags]
 
 
-def compare(index, decks, previous):
-    """Paired recall change per battle and reveal count. Unchanged queries contribute zero."""
-    delta = np.zeros((len(previous), 7))
+def compare(index, decks, previous, histories):
+    """Recall gains over pooled retrieval, plus the contribution from newly covered masks."""
+    latest = np.zeros((len(previous), 7))
+    frequent = np.zeros_like(latest)
+    recovered = np.zeros_like(latest)
     for r, x, y in Masks().contexts(decks):
-        prior = np.repeat(previous, len(x) // len(previous))
+        draws = len(x) // len(previous)
+        prior = np.repeat(previous, draws)
         known = np.flatnonzero(prior >= 0)
-        cards = index.rows[prior[known], :8]
-        compatible = (cards[:, :, None] == x[known, None, :r]).any(axis=1).all(axis=1)
-        selected = known[compatible]
+        chosen = np.full(len(x), -1)
+        for j in known:
+            seen = set(x[j, :r].tolist())
+            for cards, i in histories[j // draws]:
+                if seen <= cards:
+                    chosen[j] = i
+                    break
+        selected = np.flatnonzero(chosen >= 0)
         if not len(selected):
             continue
         # A compatible prior deck is itself in the pool, so fallback never changes.
@@ -50,12 +68,20 @@ def compare(index, decks, previous):
         assert np.all(support > 0)
         ranked = rank_scores(scores, 8 - r, index.vocabulary)
         hidden = y[selected, :, None]
-        pooled = (hidden == ranked[:, None, :]).any(axis=2)
-        personal = (hidden == cards[compatible, None, :]).any(axis=2)
-        change = np.zeros(len(x))
-        change[selected] = personal.mean(axis=1) - pooled.mean(axis=1)
-        delta[:, r - 1] = change.reshape(len(previous), -1).mean(axis=1)
-    return delta
+
+        def recall(cards):
+            return (hidden == cards[:, None, :]).any(axis=2).mean(axis=1)
+
+        pooled = recall(ranked)
+        last = index.rows[prior[selected], :8]
+        compatible = (last[:, :, None] == x[selected, None, :r]).any(axis=1).all(axis=1)
+        gain = recall(index.rows[chosen[selected], :8]) - pooled
+        for result, values in ((latest, np.where(compatible, recall(last) - pooled, 0)),
+                               (frequent, gain), (recovered, np.where(compatible, 0, gain))):
+            change = np.zeros(len(x))
+            change[selected] = values
+            result[:, r - 1] = change.reshape(len(previous), draws).mean(axis=1)
+    return latest, frequent, recovered
 
 
 def main():
@@ -71,16 +97,21 @@ def main():
                                  & (corpus.data["battle_type"] == corpus.types.index(mode)))
         decks = pack(corpus, indices, vocab)
         owners = corpus.data["owner"][indices]
-        previous = latest_rows(pool, mode, owners)
+        previous, ordered = histories(pool, mode, owners, index)
         known = previous >= 0
         repeats = (np.sort(index.rows[previous[known], :8]) ==
                    np.sort(decks.rows[known, :8])).all(axis=1)
         print(name, len(indices), "battles,", known.sum(), "with history,", repeats.sum(),
               "exact repeats", flush=True)
-        delta = 100 * compare(index, decks, previous)
+        latest, frequent, recovered = compare(index, decks, previous, ordered)
         groups = np.unique(owners, return_inverse=True)[1]
-        print("Gain by reveal (points)", delta.mean(axis=0).round(3))
-        print("Mean gain and owner-clustered 95% interval", np.round(paired(delta.mean(axis=1), groups), 3))
+        difference = frequent - latest
+        for label, delta in (("Latest vs pooled", latest), ("Frequency vs pooled", frequent),
+                             ("Frequency vs latest", difference), ("Latest incompatible", recovered),
+                             ("Latest compatible", difference - recovered)):
+            print(label, "by reveal (points)", (100 * delta.mean(axis=0)).round(4))
+            print("Mean and owner-clustered 95% interval",
+                  np.round(paired(100 * delta.mean(axis=1), groups), 4), flush=True)
 
 
 if __name__ == "__main__":
