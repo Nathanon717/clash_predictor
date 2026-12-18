@@ -119,6 +119,9 @@ architecture settings, the optional frozen-embedding training path,
 checkpoint compatibility and local performance measurements.
 [Model research ideas](docs/model_implementations_ideas.md) are separate.
 
+Start new multilabel comparisons from [baseline v1](docs/baseline.md), a tuned
+sum MLP that gains 1.5 points of test Mean Recall@H over the CLI defaults.
+
 See the [training audit and runbook](docs/training_infrastructure.md) for
 measured update budgets, optimizer settings, GPU memory, reproducibility
 and interruption recovery. A multilabel epoch defaults to one context per deck. Use
