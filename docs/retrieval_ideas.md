@@ -63,6 +63,46 @@ and coverage on independent live opponents before projecting the gains.
 Repeat with older snapshots and compare the latest deck with votes from
 several recent decks, especially for players who switch builds often.
 
+## How often does a returning player reuse an entire deck?
+
+Before any reveals, 67.3% of the average returning player's battles used
+a deck we had seen them play. The latest deck alone matched 65.9%. These
+are exact eight-card matches, including variants, ignoring order and tower.
+The favourite is the most frequently observed deck with ties broken by
+recency. **Any** measures whether the answer was in the player's history.
+It gives an upper bound for a predictor that must choose one recorded deck.
+
+Run `python -m experiments.deck_reuse` to reproduce the [full results](deck_reuse.csv)
+with the same frozen pool and five-hour validation window as above. Exclude
+battles without same-mode history. Even in the combined results, only decks
+from the current mode can match. Player weighting averages each player's
+hit rate within the group, giving every player equal weight. Battle weighting
+counts each match equally. One player qualified in both modes.
+
+| Mode | Weight | Sample size | Latest | Favourite | Any |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Both | Player | 20,665 | 65.9% | 65.1% | 67.3% |
+| Ranked | Player | 14,882 | 63.9% | 62.9% | 65.7% |
+| Trophy Road | Player | 5,784 | 71.1% | 70.8% | 71.3% |
+| Both | Battle | 27,054 | 65.9% | 65.2% | 67.2% |
+| Ranked | Battle | 17,561 | 62.5% | 61.7% | 64.5% |
+| Trophy Road | Battle | 9,493 | 72.0% | 71.7% | 72.2% |
+
+The CSV gives percentages for both weightings by number of prior battles,
+hours since the last recorded battle and number of distinct prior decks.
+Each breakdown groups the same sample separately. Hour ranges include
+the lower endpoint and exclude the upper one. A player's validation battles
+can span multiple age groups. The shortest possible gap in these files is
+just over three hours. The Trophy Road group with 10+ prior battles has
+only three players, too few for a useful estimate.
+
+Recency and diversity look different by mode. Among Ranked players with
+one distinct prior deck, 71.2% reused it. With four or more decks, 30.6%
+reused any of them (565 players). Trophy Road went the other way, from
+67.8% to 91.5% (129 players in the latter group). These groups can also
+differ in recency, activity and how the crawl found them. Treat these
+comparisons as descriptive until repeated on independent samples.
+
 ## How many independent examples support a confident prediction?
 
 Compare raw match count with effective support computed from the concentration

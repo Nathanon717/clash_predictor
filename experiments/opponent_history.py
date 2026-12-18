@@ -22,10 +22,9 @@ def pack(corpus, indices, vocab):
     return decks
 
 
-def histories(pool, mode, owners, index):
-    """Keep the latest row and the distinct decks ordered by frequency, then recency."""
-    tags = owners.tolist()
-    counts = {tag: {} for tag in tags}
+def history_counts(pool, mode, owners, index):
+    """Map each requested owner and unordered deck to (battle count, latest row)."""
+    counts = {tag: {} for tag in owners.tolist()}
     times = pool.data["time"]
     for i in np.flatnonzero(pool.data["battle_type"] == pool.types.index(mode)):
         builds = counts.get(pool.data["owner"][i].tobytes())
@@ -34,7 +33,14 @@ def histories(pool, mode, owners, index):
         cards = frozenset(index.rows[i, :8].tolist())
         count, last = builds.get(cards, (0, i))
         builds[cards] = count + 1, i if times[i] > times[last] else last
+    return counts
 
+
+def histories(pool, mode, owners, index):
+    """Keep the latest row and the distinct decks ordered by frequency, then recency."""
+    tags = owners.tolist()
+    counts = history_counts(pool, mode, owners, index)
+    times = pool.data["time"]
     ordered = {}
     latest = {}
     for tag, builds in counts.items():
@@ -84,24 +90,34 @@ def compare(index, decks, previous, histories):
     return latest, frequent, recovered
 
 
-def main():
+def frozen_pool():
     pool = Corpus.read("broad_20261216.json.gz")
     if pool.data["time"].astype("datetime64[ms]").max() >= START:
         raise ValueError("history overlaps validation")
     vocab = vocabulary_from_metadata(pool.meta)
-    index = RetrievalIndex(pack(pool, np.arange(len(pool.data)), vocab))
+    return pool, pack(pool, np.arange(len(pool.data)), vocab)
+
+
+def validation(vocab):
     for name, mode in (("ladder", "PvP"), ("ranked", "pathOfLegend")):
         corpus = Corpus.read(f"{name}_20261217.json.gz")
         times = corpus.data["time"].astype("datetime64[ms]")
         indices = np.flatnonzero((times >= START) & (times < END)
                                  & (corpus.data["battle_type"] == corpus.types.index(mode)))
         decks = pack(corpus, indices, vocab)
-        owners = corpus.data["owner"][indices]
+        yield name, mode, corpus.data[indices], decks
+
+
+def main():
+    pool, packed = frozen_pool()
+    index = RetrievalIndex(packed)
+    for name, mode, rows, decks in validation(index.vocabulary):
+        owners = rows["owner"]
         previous, ordered = histories(pool, mode, owners, index)
         known = previous >= 0
         repeats = (np.sort(index.rows[previous[known], :8]) ==
                    np.sort(decks.rows[known, :8])).all(axis=1)
-        print(name, len(indices), "battles,", known.sum(), "with history,", repeats.sum(),
+        print(name, len(rows), "battles,", known.sum(), "with history,", repeats.sum(),
               "exact repeats", flush=True)
         latest, frequent, recovered = compare(index, decks, previous, ordered)
         groups = np.unique(owners, return_inverse=True)[1]
