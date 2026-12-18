@@ -3,7 +3,7 @@
 import numpy as np
 
 from clash_predictor.data.encoding import (
-    PackedDecks, primary_indices, pad_contexts, unsupported_tokens, validate_partial,
+    PackedDecks, game_mode_id, primary_indices, pad_contexts, unsupported_tokens, validate_partial,
 )
 from clash_predictor.data.task import LabelSpace, model_mode
 from clash_predictor.vocab import Vocabulary
@@ -58,11 +58,15 @@ def unseen_notice(vocab, x, inputs):
 
 def score_partial(model, decks, evo_mode=None, *, notice=None):
     """Score one to seven distinct reveals per row. Reject unsupported inputs."""
+    if model.meta.get("game_mode"):
+        decks = list(decks)
     x = encode_partial(model, decks, evo_mode)
     if notice and "train_input_ids" in model.meta:
         message = unseen_notice(model.vocabulary, x, set(model.meta["train_input_ids"]))
         if message:
             notice(message)
+    if model.meta.get("game_mode"):
+        return model.score_contexts(x, game_modes=[game_mode_id(d.get("type")) for d in decks])
     return model.score_contexts(x)
 
 

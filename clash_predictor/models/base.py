@@ -81,10 +81,16 @@ class DeckModel:
         """Score records containing one to seven reveals and a tower."""
         return score_partial(self, decks, evo_mode, notice=notice)
 
-    def score_contexts(self, seqs):
-        """Score already encoded contexts, including any extra base features."""
+    def score_contexts(self, seqs, *, game_modes=None):
+        """Score encoded contexts. Mode-aware MLPs require 0 (ladder) or 1 (ranked) per row."""
         batch = 4096
         size = self.vocabulary.size
+        if (game_modes is None) != (self.meta.get("game_mode") is None):
+            raise ValueError("game mode inputs must match the model configuration")
+        if game_modes is not None:
+            game_modes = np.asarray(game_modes)
+            if game_modes.shape != (len(seqs),) or not np.isin(game_modes, [0, 1]).all():
+                raise ValueError("expected one game mode per context, 0 for ladder or 1 for ranked")
         if not len(seqs):
             return np.empty((0, size), dtype=np.float32)
         dev = next(self.net.parameters()).device
@@ -96,20 +102,22 @@ class DeckModel:
             self.net.eval()
         with torch.inference_mode():
             if len(seqs) <= batch:
-                return self._score_batch(seqs)
+                return self._score_batch(seqs, game_modes)
             scores = np.empty((len(seqs), size), dtype=np.float32)
             for i in range(0, len(seqs), batch):
-                scores[i:i + batch] = self._score_batch(seqs[i:i + batch])
+                modes = None if game_modes is None else game_modes[i:i + batch]
+                scores[i:i + batch] = self._score_batch(seqs[i:i + batch], modes)
             return scores
 
-    def _score_batch(self, seqs):
+    def _score_batch(self, seqs, modes):
         size = self.vocabulary.size
         array = pad_contexts(seqs, size)
         if not array.size or array.min() < 0 or array.max() > size:
             raise ValueError("invalid encoded context IDs")
         x = torch.from_numpy(np.ascontiguousarray(array)).to(self._device)
         allowed = self._candidates(x) & self._support
-        logits = self.net(x).float().masked_fill_(~allowed, -torch.inf)
+        out = self.net(x) if modes is None else self.net(x, torch.as_tensor(modes, dtype=torch.long, device=self._device))
+        logits = out.float().masked_fill_(~allowed, -torch.inf)
         p = logits.sigmoid() if self.task == "multilabel" else logits.softmax(1)
         result = p.cpu().numpy()
         if not np.isfinite(result).all():

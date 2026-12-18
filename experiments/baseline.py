@@ -108,15 +108,20 @@ class Data:
         return self.masks[split]
 
 
-def score(data, model, split, out):
+def score(data, model, split, out, *, game_modes=None):
     """Per-deck recall at each reveal count, as in mode_scale.score."""
     from clash_predictor.experiments.evaluation import RevealMetrics
     view = getattr(data, split)
     by_reveal, report = [], {}
     for r, x, y in data.contexts(split):
         metrics = RevealMetrics(r)
-        recalls = [metrics.add(model.score_contexts(x[s:s + 8192]), y[s:s + 8192], data.vocab, calibrate=True)
-                   for s in range(0, len(x), 8192)]
+        # Masks keeps every deck's draws contiguous, including all eight LOO cases.
+        modes = None if game_modes is None else np.repeat(game_modes, len(x) // len(view))
+        recalls = []
+        for s in range(0, len(x), 8192):
+            batch = slice(s, s + 8192)
+            p = model.score_contexts(x[batch], game_modes=None if modes is None else modes[batch])
+            recalls.append(metrics.add(p, y[batch], data.vocab, calibrate=True))
         by_reveal.append(np.concatenate(recalls).reshape(len(view), -1).mean(1))
         report[r] = metrics.report()
     recall = np.stack(by_reveal, axis=1)
@@ -126,26 +131,31 @@ def score(data, model, split, out):
     return recall
 
 
-def fit(data, cfg, seed, stage):
+def train(data, cfg, seed, path, *, game_mode=None, device=None):
     from clash_predictor.models.mlp import train_torch
     from clash_predictor.models.optimization import TrainingOptions
-    name = f"{key(cfg)}_s{seed}"
-    if any(r["key"] == key(cfg) and r["seed"] == seed for r in results()):
-        return
-    path = OUT / "models" / f"{name}.pt"
     state = path.with_suffix(".train")
     path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[{stage}] {name}", flush=True)
-    started = time.time()
     options = TrainingOptions(masks_per_deck=MASKS, optimizer=cfg["optimizer"], weight_decay=cfg["weight_decay"],
                               schedule=cfg["schedule"], warmup_steps=cfg["warmup"])
     model = train_torch(data.train, validation_decks=data.val, vocabulary=data.vocab, task="multilabel",
                         embed_dim=cfg["embed"], hidden=tuple(cfg["hidden"]), dropout=cfg["dropout"],
                         lr=cfg["lr"], batch=cfg["batch"], seed=seed, max_epochs=EPOCHS, patience=EPOCHS + 1,
-                        training=options, state_path=state, resume=state.exists(),
+                        training=options, state_path=state, resume=state.exists(), game_mode=game_mode, device=device,
                         log=lambda line: print(f"  {line}", flush=True))
     model.save(path)
     state.unlink(missing_ok=True)
+    return model
+
+
+def fit(data, cfg, seed, stage):
+    name = f"{key(cfg)}_s{seed}"
+    if any(r["key"] == key(cfg) and r["seed"] == seed for r in results()):
+        return
+    path = OUT / "models" / f"{name}.pt"
+    print(f"[{stage}] {name}", flush=True)
+    started = time.time()
+    model = train(data, cfg, seed, path)
     recall = score(data, model, "val", path.with_suffix(".val.npz"))
     meta = model.meta
     row = dict(stage=stage, key=key(cfg), seed=seed, config=cfg, val_recall=100 * recall.mean(),

@@ -10,6 +10,14 @@ def on_device(array, device):
     return torch.from_numpy(array).to(device, non_blocking=True)
 
 
+def forward_batch(net, x, candidates):
+    """The optional final column is context metadata, never a card to exclude."""
+    if getattr(net, "game_mode", None):
+        x, modes = x[:, :-1], x[:, -1]
+        return net(x, modes), candidates(x)
+    return net(x), candidates(x)
+
+
 def training_batches(train, settings, batch, rng, epoch, passes, device):
     if settings["task"] == "loo":
         batches = train.batches(batch, rng)
@@ -77,8 +85,8 @@ class Validation:
         counts = [0] * 7
         batches = self.cache if self.cache is not None else self._batches()
         for h, x, y in batches:
-            out = net(x).float()
-            allowed = candidates(x)
+            out, allowed = forward_batch(net, x, candidates)
+            out = out.float()
             row = totals[h - 1]
             if self.multi or h == 1:
                 row[0] += loss_fn(out, allowed, y).double() * len(y)

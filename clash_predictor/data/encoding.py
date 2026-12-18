@@ -84,6 +84,20 @@ def pad_contexts(contexts, size):
 _CONTEXT = np.array([[j for j in range(9) if i != j] for i in range(8)])
 
 
+def game_mode_id(name):
+    if name in ("ranked", "pathOfLegend"):
+        return 1
+    if name in ("ladder", "PvP"):
+        return 0
+    raise ValueError(f"expected ranked or ladder game mode, got {name!r}")
+
+
+def game_mode_ids(view):
+    codes = view.corpus.data["battle_type"][view.indices]
+    unique, inverse = np.unique(codes, return_inverse=True)
+    return np.array([game_mode_id(view.corpus.types[i]) for i in unique], dtype=np.int64)[inverse]
+
+
 def _check_projection(decks, vocab, mode):
     if mode == "ignore" or not isinstance(decks, DeckView):
         return
@@ -169,6 +183,14 @@ class PackedDecks:
         seen[self.rows[:, :8]] = True
         return np.flatnonzero(seen).tolist()
 
+    def attach_game_modes(self, view):
+        # Keep mode on the row through shuffling and repeated mask draws.
+        # Append it to contexts only after all card and variant lookups.
+        modes = game_mode_ids(view)
+        if self.positions is not None:
+            modes = modes[self.positions]
+        self.rows = np.column_stack((self.rows, modes.astype(self.rows.dtype)))
+
     def batches(self, batch, rng=None):
         """Exhaustive single-label LOO, in deck and slot order unless shuffled."""
         if batch < 1:
@@ -183,7 +205,10 @@ class PackedDecks:
                    else order[start:start + batch])
             row, hidden = np.divmod(ids, 8)
             x = self.rows[row[:, None], _CONTEXT[hidden]].astype(np.int64)
-            yield self.labels.add_extras(x), self.rows[row, hidden].astype(np.int64)
+            x = self.labels.add_extras(x)
+            if self.rows.shape[1] == 10:
+                x = np.column_stack((x, self.rows[row, 9]))
+            yield x, self.rows[row, hidden].astype(np.int64)
 
     def masked_batches(self, batch, rng, *, hidden_weights=None, shuffle=None):
         """One random subset per deck. Targets are padded IDs, never extra base bits."""
@@ -217,7 +242,10 @@ class PackedDecks:
         # Remaining suffix in reverse order. No revealed token enters the target.
         width = hidden.max()
         y = np.where(np.arange(width) < hidden[:, None], cards[:, ::-1][:, :width], self.size)
-        return self.labels.add_extras(x), y
+        x = self.labels.add_extras(x)
+        if rows.shape[1] == 10:
+            x = np.column_stack((x, rows[:, 9]))
+        return x, y
 
     def sampled_batches(self, batch, rng, reveals, draws):
         """Fixed evaluation stream, consuming draws even for unsupported decks."""
@@ -234,7 +262,14 @@ class PackedDecks:
                 yield self.masked(np.repeat(rows, draws, axis=0), ranks.reshape(-1, 8), 8 - reveals)
 
 
-def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
+def view_digest(view):
+    """Bind recovery to observation identity and order even for identical compositions."""
+    digest = hashlib.sha256(view.corpus.sha256.encode("ascii"))
+    digest.update(np.ascontiguousarray(view.indices, dtype="<i8"))
+    return digest.hexdigest()
+
+
+def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed, *, game_mode=False):
     if validation is None:
         # Direct model API. The experiment runner supplies its own fixed partitions.
         corpus = Corpus(decks)
@@ -274,9 +309,9 @@ def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed):
     if train.labels.extra is not None:
         inputs[train.labels.extra[train.target_ids]] = True
     counts["train_input_ids"] = np.flatnonzero(inputs[:-1]).tolist()
-    # Bind recovery to observation identity and order even for identical compositions.
+    if game_mode:
+        train.attach_game_modes(decks)
+        val.attach_game_modes(validation)
     for name, view in (("train", decks), ("validation", validation)):
-        digest = hashlib.sha256(view.corpus.sha256.encode("ascii"))
-        digest.update(np.ascontiguousarray(view.indices, dtype="<i8"))
-        counts[f"{name}_sha256"] = digest.hexdigest()
+        counts[f"{name}_sha256"] = view_digest(view)
     return train, val, counts

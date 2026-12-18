@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from clash_predictor.data.encoding import training_inputs
 from clash_predictor.data.task import EVAL_DRAWS, EVAL_SEED, task_settings
 from .base import MODEL_VERSION, _target_support, positive_int
-from .batches import Validation, training_batches
+from .batches import Validation, forward_batch, training_batches
 from .optimization import TrainingOptions, seed_stage, training_runtime
 from .recovery import Recovery
 
@@ -51,7 +51,8 @@ def fit_model(model_type, architecture, decks, validation, vocabulary, *, evo_mo
         meta["deterministic_mode"] = torch.get_deterministic_debug_mode()
         seed_stage(seed, dev)
         net = model_type._build_from_meta(meta, vocabulary.size)
-        train, val, counts = training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed)
+        train, val, counts = training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed,
+                                            game_mode="game_mode" in architecture)
         meta.update(counts)
         recovery = Recovery(state_path, resume, meta, dev)
         common = dict(train=train, val=val, batch=batch, lr=lr, patience=patience, dev=dev,
@@ -114,8 +115,8 @@ def _train_epoch(net, optimizer, batches, candidates, options, lr, step, steps, 
         chunks = [(x, y)] if micro >= len(y) else zip(x.split(micro), y.split(micro))
         for inputs, labels in chunks:
             with amp:
-                out = net(inputs)
-            loss = _loss(out.float(), candidates(inputs), labels)
+                out, allowed = forward_batch(net, inputs, candidates)
+            loss = _loss(out.float(), allowed, labels)
             loss_sum += loss.detach().double() * len(labels)
             # Weight the short final slice by examples, including in a short last update.
             if len(labels) != len(y):

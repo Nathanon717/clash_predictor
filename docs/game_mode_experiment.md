@@ -97,3 +97,41 @@ The study was repeated with 554,000 training decks per mix, about 14 times more 
 The saved scores were reused to route each test deck to the model trained on its own mode. Ranked decks went to the Ranked-only fits and Trophy Road decks to the Trophy Road-only fits. The pair scored 36.430 on Ranked and 38.783 on Trophy Road, a mean of 37.606. That beats the single 50/50 model by +0.642 points (95% interval +0.601 to +0.683, validation +0.630). Allowing 5 to 15% of the other mode inside each dedicated model changed nothing, at 37.618. Routing a 75/25 model and a 35/65 model gained only +0.383. Each dedicated model does badly on the other mode: the Ranked-only model scored 29.813 on Trophy Road. The gain at 40,000 decks was about 1.4 points, so it shrank with scale.
 
 This comparison is not yet fair. The two dedicated models trained on twice the decks and twice the compute of one model. The missing control is a single 50/50 model trained on 1.1 million decks, or one given a mode token as input. Routing also requires the game mode at prediction time.
+
+## Known game mode as an input
+
+Run from the repository root with CUDA, the local scale study pool and the
+saved [Baseline v1](baseline.md) metadata and scores.
+
+```powershell
+python -m experiments.mode_input --state experiments/local/mode_input
+```
+
+Add `--check` to verify the split, vocabulary and baseline artifacts without
+training. The state directory holds one checkpoint per fit and an epoch
+recovery file during training. Stop with Ctrl+C and repeat the same command
+to resume. Completed fits are reused and scored again.
+
+Both variants train on the same 553,654 observations with the same masks and
+46-epoch schedule as v1. The embedding variant adds a learned 128-dimensional
+mode vector to the sum of card and tower embeddings. The binary variant
+appends +1 for Ranked or -1 for Ladder to the sum. The mode stays visible
+for every draw and never enters the candidate list.
+
+Each variant screens peak learning rates 0.0015, 0.003 and 0.006 with seed
+11. The highest validation Mean Recall@H selects the rate for seeds 22
+and 33. Test scoring starts after both selections. The flipped diagnostic
+swaps modes at inference while keeping the cards, tower and true mode
+groups fixed. A drop shows how much predictions depend on accurate mode
+information. Compare correct-mode scores with v1 to measure the benefit.
+
+The runner prints the comparison and writes `summary.json` in the state
+directory. Scores and top suggestion ECE are percentages. Paired differences
+are percentage points with approximate 95% intervals clustered by owner
+after averaging seeds. They describe this previously studied time window
+and these fits. They omit variation across future weeks and training draws.
+
+The experiment uses the Python model API. For a saved mode-aware MLP,
+pass `type="ranked"` or `type="ladder"` on each record to `model.score_partial`.
+The original API types `pathOfLegend` and `PvP` also work. The standard
+prediction CLI has no mode argument.
