@@ -38,8 +38,10 @@ def _optional_object(value, reason):
 
 
 def _participant(payload, tag):
-    fields = ("startingTrophies", "trophyChange", "league", "leagueNumber", "crowns")
-    return {"tag": tag, **{field: payload.get(field) for field in fields}}
+    fields = ("name", "startingTrophies", "trophyChange", "league", "leagueNumber", "crowns")
+    clan = payload.get("clan")
+    clan = {"tag": clan.get("tag"), "name": clan.get("name")} if isinstance(clan, dict) else None
+    return {"tag": tag, **{field: payload.get(field) for field in fields}, "clan": clan}
 
 
 def _result(player, opponent):

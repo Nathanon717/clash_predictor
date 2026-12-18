@@ -581,6 +581,7 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
                    for card, level in zip(cards, [1, 2, 0, 0, 0, 0, 0, 0])],
             supportCards=[{"id": 10, "name": TOWER, "level": 14}],
             startingTrophies=6000, trophyChange=30, leagueNumber=2, crowns=2,
+            name=f"Name{tag}", clan={"tag": "#CLAN", "name": "Clan", "badgeId": 1},
         )
         return row
 
@@ -624,6 +625,9 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert good["player"]["startingTrophies"] == 6000
     assert good["opponent"]["startingTrophies"] is None
     assert good["player"]["leagueNumber"] == 2
+    assert good["player"]["name"] == "Name#BBB"
+    assert good["player"]["clan"] == {"tag": "#CLAN", "name": "Clan"}
+    assert good["opponent"]["name"] is None and good["opponent"]["clan"] is None
     assert good["result"] == "win"
     assert good["battle_type"] == "PvP"
     assert good["deck_selection"] == "collection"
