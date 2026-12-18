@@ -88,6 +88,7 @@ def grid(stage):
 class Data:
     def __init__(self):
         self.corpus, pools = mode_scale.load()
+        self.pools = pools
         self.train = mode_scale.sample(self.corpus, pools, ARM, DATA_SEED)
         self.val = mode_scale.holdout(self.corpus, pools, "val")
         self.test = mode_scale.holdout(self.corpus, pools, "test")

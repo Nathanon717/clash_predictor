@@ -112,7 +112,6 @@ if __name__ == "__main__":
     if args.action == "all":
         OUT.mkdir(parents=True, exist_ok=True)
         data = b.Data()
-        data.pools = mode_scale.load()[1]
         for split in ("val", "test"):
             for pool in POOLS:
                 score(data, split, pool)
