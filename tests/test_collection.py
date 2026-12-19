@@ -312,9 +312,7 @@ def test_leaderboard_crawl_reads_only_listed_players(cli, api, tmp_path):
 def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, monkeypatch):
     install, calls = api
     monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-15T12:00:00.000Z")
-    bootstrap = seeds.DEFAULT_SEED_TAG
     install({
-        bootstrap: Response(payload=[]),
         LADDER_BOARD: rankings("#ONE", "#TWO", "#THREE", "#ONE"),
         "#ONE": Response(payload=[battle("#TWO"), battle("#WRONG", arena="Other")]),
         "#TWO": Response(payload=[battle("#TWO"), battle("#THREE")]),
@@ -328,8 +326,7 @@ def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, m
     assert stats["seed_discovery"]["starting_tags"] == ["#ONE", "#TWO", "#THREE"]
     assert stats["battles_skipped_dup"] == 1
     assert stats["selection_rejections"] == {"arena": 1}
-    assert [tag for tag, _, _ in calls] == [bootstrap, LADDER_BOARD, "#ONE", "#TWO",
-                                           "#THREE", "#FOUR"]
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#TWO", "#THREE", "#FOUR"]
     rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
     assert {row["player"]["tag"] for row in rows} == {"#TWO", "#THREE", "#FOUR", "#FIVE"}
     assert {row["arena"]["name"] for row in rows} == {"Selected"}
@@ -352,15 +349,13 @@ def test_changed_arena_discovery_survives_stale_hints(cli, api, tmp_path, monkey
     install({
         "#STALE": Response(payload=[]),
         "#MOVE": Response(payload=[battle("#BRIDGE", arena="Other")]),
-        seeds.DEFAULT_SEED_TAG: Response(payload=[]),
         LADDER_BOARD: Response(status=404),
         "#BRIDGE": Response(payload=[battle("#FOUND")]),
     })
     code, stats = cli(tmp_path / "arena.gz", "--mode", "ladder", "--arena", "Selected",
                       "--target", "1", "--workers", "1", automatic=True)
     assert code == 0
-    assert [tag for tag, _, _ in calls] == ["#STALE", "#MOVE", seeds.DEFAULT_SEED_TAG,
-                                           LADDER_BOARD, "#BRIDGE"]
+    assert [tag for tag, _, _ in calls] == ["#STALE", "#MOVE", LADDER_BOARD, "#BRIDGE"]
     assert stats["selection_rejections"] == {"arena": 1}
     assert stats["seed_discovery"]["probes"][1]["owner_coverage"]["arenas"] == {"Other": 1}
     assert json.loads(seeds.POOL_PATH.read_text())["players"]["#STALE"]["outcome"] == "empty_log"
@@ -404,7 +399,8 @@ def test_automatic_exhaustion_respects_request_budget(cli, api, tmp_path):
 def test_automatic_dry_limit_stops_a_live_but_irrelevant_branch(api, monkeypatch):
     install, calls = api
     monkeypatch.setattr(collection, "DRY_LIMIT", 4)
-    start = seeds.DEFAULT_SEED_TAG
+    start = "#START"
+    seeds.HINTS_PATH.write_text(json.dumps({"Selected": [start]}), encoding="utf-8")
     install({
         start: Response(payload=[battle("#P0", arena="Other")]),
         **{f"#P{i}": Response(payload=[battle(f"#P{i + 1}", arena="Other")]) for i in range(4)},
@@ -415,6 +411,20 @@ def test_automatic_dry_limit_stops_a_live_but_irrelevant_branch(api, monkeypatch
     assert stats["seed_discovery"]["exhaustion_reason"] == "dry_log_limit"
     assert stats["players_queued"] == 1
     assert [tag for tag, _, _ in calls] == [start, "#P0", "#P1", "#P2", "#P3"]
+
+
+def test_excluded_tags_are_never_fetched(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    monkeypatch.setattr(collection, "EXCLUDED_TAGS", frozenset({"#MINE"}))
+    install({
+        "#AAA": Response(payload=[battle("#MINE"), battle("#BBB")]),
+        "#MINE": Response(payload=[battle("#CCC")]),
+        "#BBB": Response(payload=[]),
+    })
+    code, stats = cli(tmp_path / "excluded.gz", "--seed", "#MINE", "--seed", "#AAA",
+                      "--target", "3", "--workers", "1")
+    assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB"]
+    assert stats["players_discovered"] == 2
 
 
 def test_manual_seeds_preserve_order_and_disable_fallbacks(cli, api, tmp_path):
@@ -440,7 +450,8 @@ def test_diagnose_reports_credentials_and_suitability_without_dataset(
 ):
     install, calls = api
     board = response if code else rankings()
-    install({seeds.DEFAULT_SEED_TAG: response, LADDER_BOARD: board, RANKED_BOARD: board})
+    seeds.HINTS_PATH.write_text(json.dumps({"Selected": ["#START"]}), encoding="utf-8")
+    install({"#START": response, LADDER_BOARD: board, RANKED_BOARD: board})
     exit_code, stats = cli(None, "--arena", "Selected", automatic=True)
     assert exit_code == code
     assert stats["credentials"] == credentials
@@ -469,7 +480,8 @@ def test_seed_pool_bounds_entries_and_retries_old_candidates(monkeypatch):
     stored = json.loads(seeds.POOL_PATH.read_text())
     assert len(stored["players"]) == 4
     early = seeds.SeedPool(selection, "2026-12-02T00:00:00.000Z")
-    assert early.choose(set(), explore=True) == seeds.DEFAULT_SEED_TAG
+    # Before the retry interval, exploring ranks candidates as usual.
+    assert early.choose(set(), explore=True) == early.choose(set())
     later = seeds.SeedPool(selection, "2026-12-15T00:00:00.000Z")
     assert later.choose(set(), explore=True) == "#OLD"
 
@@ -1063,10 +1075,8 @@ def test_cold_audit_workflow(cli, api, experiment, monkeypatch, tmp_path):
         return row
 
     install, calls = api
-    bootstrap = seeds.DEFAULT_SEED_TAG
     assert not seeds.POOL_PATH.exists()
     install({
-        bootstrap: Response(payload=[]),
         LADDER_BOARD: rankings("#ONE"),
         "#ONE": Response(payload=[fight("#TWO"), fight("#OTHER", arena="Other")]),
         "#TWO": Response(payload=[fight("#THREE"), fight("#FOUR", unknown=True)]),
@@ -1087,7 +1097,7 @@ def test_cold_audit_workflow(cli, api, experiment, monkeypatch, tmp_path):
                             "--trophies", "6500:6500", "--max-battle-age", "1",
                             "--workers", "1", automatic=True)
     assert code == 130 and stopped["status"] == "interrupted" and not output.exists()
-    assert [tag for tag, _, _ in calls] == [bootstrap, LADDER_BOARD, "#ONE", "#TWO"]
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#TWO"]
     calls.clear()
     monkeypatch.setattr(population, "utc_now", lambda: "2026-12-20T12:00:00Z")
     code, resumed = cli(output, "--resume", automatic=True)
@@ -1260,9 +1270,7 @@ def test_resume_timeout_reuses_partial_export_and_baseline(cli, api, monkeypatch
 
 def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, tmp_path):
     install, calls = api
-    bootstrap = seeds.DEFAULT_SEED_TAG
     install({
-        bootstrap: Response(payload=[]),
         LADDER_BOARD: rankings("#ONE"),
         "#ONE": Response(payload=[battle("#TWO"), battle("#THREE")]),
     })
@@ -1280,9 +1288,9 @@ def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, 
     assert code == 130 and result["accepted"] == 0
     seeds.HINTS_PATH.write_text(json.dumps({"Selected": ["#NEW"]}), encoding="utf-8")
     code, resumed = cli(path, "--resume", automatic=True)
-    assert code == 0 and resumed["seed_discovery"]["discovery_requests"] == 3
+    assert code == 0 and resumed["seed_discovery"]["discovery_requests"] == 2
     assert resumed["seed_discovery"]["starting_tags"] == ["#ONE"]
-    assert [tag for tag, _, _ in calls] == [bootstrap, LADDER_BOARD, "#ONE", "#ONE"]
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#ONE"]
 
 
 def test_extension_retains_ids_from_raw_only_exhaustion(cli, api, tmp_path):

@@ -5,7 +5,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from clash_predictor.config import DATA_DIR, DEFAULT_SEED_TAG
+from clash_predictor.config import DATA_DIR
 from clash_predictor.data.catalogue import _read, _write
 
 POOL_PATH = Path(DATA_DIR) / "raw" / "seed_pool.json"
@@ -81,7 +81,6 @@ class SeedPool:
             if player_tag(tag) == tag and isinstance(row, dict)
         } if stored.get("version") == 1 and isinstance(entries, dict) else {}
         self.sources = dict.fromkeys(self.entries, "pool")
-        self.sources.setdefault(DEFAULT_SEED_TAG, "bootstrap")
         self.hints = {}
         for arena, tags in _read_object(HINTS_PATH, self.warnings).items():
             if isinstance(tags, list):

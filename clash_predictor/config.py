@@ -11,8 +11,10 @@ MODEL_DIR = "models"
 LEGACY_RESULTS_LOG = "experiments/results.jsonl"
 RESULTS_LOG = "experiments/local.jsonl"
 
-# BFS crawl seed (any player tag, including the leading '#').
-DEFAULT_SEED_TAG = "#Q2J09JUCC"
+# The project owner's tag. Its battles are the real-opponent test set, so the
+# crawl never reads its log and never starts from it.
+OWN_TAG = "#Q2J09JUCC"
+EXCLUDED_TAGS = frozenset({OWN_TAG})
 
 # Clash Royale API, routed through the RoyaleAPI proxy. The proxy's own IP is
 # whitelisted on the developer account, so collection works from any machine.

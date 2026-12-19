@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import requests
 
-from clash_predictor.config import API_BASE, get_api_key
+from clash_predictor.config import API_BASE, EXCLUDED_TAGS, get_api_key
 from clash_predictor.data import population, seeds
 from clash_predictor.data.catalogue import load_snapshot, refresh_catalogue, utc_now
 from clash_predictor.data.collection_state import Work, output_lock
@@ -328,6 +328,10 @@ class Frontier:
     def __init__(self, work, tags):
         self.work = work
         self.db = work.db
+        # An excluded player is never queued or probed, including one an older run queued.
+        for tag in EXCLUDED_TAGS:
+            self.db.execute("INSERT INTO players (tag, state) VALUES (?, 'excluded') "
+                            "ON CONFLICT (tag) DO UPDATE SET state = 'excluded'", (tag,))
         for tag in tags:
             self.discover(tag, relevant=True)
 
@@ -354,7 +358,7 @@ class Frontier:
 
     def attempted(self, tag):
         row = self.db.execute("SELECT state FROM players WHERE tag = ?", (tag,)).fetchone()
-        return row is not None and row[0] in {"pending", "probe", "done"}
+        return row is not None and row[0] in {"pending", "probe", "done", "excluded"}
 
     def complete(self, tag):
         self.db.execute("UPDATE players SET state = 'done' WHERE tag = ?", (tag,))
@@ -366,7 +370,9 @@ class Frontier:
 
     def count(self, *states):
         if not states:
-            return self.db.execute("SELECT count(*) FROM players").fetchone()[0]
+            return self.db.execute(
+                "SELECT count(*) FROM players WHERE state != 'excluded'"
+            ).fetchone()[0]
         placeholders = ",".join("?" for _ in states)
         return self.db.execute(
             f"SELECT count(*) FROM players WHERE state IN ({placeholders})", states

@@ -231,9 +231,12 @@ The broad example omits population filters and accepts eligible single-player
 collection-deck battles across the supported modes.
 
 Collection chooses starting players automatically when you omit `--seed`.
-It uses the bundled starter tag, recent evidence in `data/raw/seed_pool.json`,
-and the optional historical arena candidates in `data/raw/arena_seeds.json`.
-When applicable, it also tries global Ladder or Ranked leaderboards. A
+It uses recent evidence in `data/raw/seed_pool.json`, the optional historical
+arena candidates in `data/raw/arena_seeds.json`, and, when applicable, global
+Ladder or Ranked leaderboards. The crawl never reads the logs of the tags in
+`EXCLUDED_TAGS` (`clash_predictor/config.py`), even as a seed or a discovered
+opponent. Those tags are the owner's own battles, kept as a real-opponent test
+set. A
 candidate's arena label or leaderboard position guides discovery. Only the
 battle log determines whether a deck qualifies. The seed sources, reachable
 opponents and available recent logs all shape the sample. Frequencies describe
