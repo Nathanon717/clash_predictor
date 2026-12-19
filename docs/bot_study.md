@@ -35,6 +35,15 @@ The page reported 72% wins against bots and 54% against people, trophies within 
 in 86% of bot matches and 18% of human ones, and about +15 trophies per bot match
 against +3. Our numbers line up closely.
 
+The +0.6 for in-log matches is not an edge for either side. Both sides of each
+of these 27,737 matches are in the data, so the win rate is 50% by construction.
+Trophies are not zero-sum: in 3.8% of matches the loser sat on a trophy floor
+(866 at 13,500) and lost nothing, and the API then omits their trophy change.
+Each match adds 1.24 ± 0.08 trophies net, which is 0.62 per player-game. In the
+same matches, the side with more trophies won 50.4% ± 0.6. The side with higher
+mean card level won 50.6% ± 0.7, and 51.0% ± 0.8 when the gap was at least 0.25.
+The side with more evolutions won 50.1% ± 0.8.
+
 - **Share:** 22.4% (1,484 sampled battles) of our Trophy Road deck observations come
   from accounts the profile rule flags. Bot tags recur, so only 5.6% of distinct
   unfetched owners are flagged. On average, one bot tag was faced 14.5 times with
@@ -68,6 +77,13 @@ queries recovers the hidden cards at these rates:
 | 2 | 71.9 | 31.6 | 41.0 |
 | 4 | 97.7 | 40.2 | 47.6 |
 | 6 | 99.2 | 47.8 | 47.0 |
+
+This is mean recall over the 8 − k hidden cards with 8 − k guesses, the same metric
+as recall@H. A query with no matching pool deck scores zero. The vote is crude and
+the pool is small (274,601 ladder decks from one week), but the human figure is close
+to the project's real numbers. At four reveals, the [baseline](baseline.md) test fold
+gives 41.6 for the model, 43.9 for retrieval where a deck matches and 43.0 for the
+routed hybrid. That fold is half Trophy Road, so its bots inflate those figures too.
 
 ## Implications
 
