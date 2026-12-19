@@ -159,6 +159,25 @@ datasets, population slices, paired uncertainty, limitations and the final
 test procedure. [Research ideas](docs/evaluation_and_benchmarking_ideas.md)
 are separate.
 
+### Sealed test windows and real opponents
+
+The Dec 17 05:00–12:35 test fold has been scored by several studies and now
+works as a second validation set. [Sealed test windows](docs/sealed_test.md)
+lists the windows frozen for confirmation, their decision rules and every look.
+
+The owner's own battles are the real target distribution: crawl test players
+recur in the retrieval pool more than a random opponent does. Log them and
+score them with a pool frozen before each battle:
+
+```sh
+python -m experiments.own_opponents log
+python -m experiments.own_opponents score --model PATH
+```
+
+The battle log keeps only recent battles, so run `log` at least every few
+hours of play. `score` reads every observation file once into a cached pool
+under `experiments/local/own/`. Rows read from the owner's log are left out.
+
 ## Local research files
 
 These directories describe the original research machine. Git contains the
