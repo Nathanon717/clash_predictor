@@ -1,0 +1,33 @@
+{
+ "pool": 274601,
+ "queries": {
+  "bot_like": 21046,
+  "human": 20040,
+  "all": 196313
+ },
+ "recall": {
+  "2": {
+   "bot_like": 71.9,
+   "human": 31.6,
+   "all": 41.0
+  },
+  "4": {
+   "bot_like": 97.7,
+   "human": 40.2,
+   "all": 47.6
+  },
+  "6": {
+   "bot_like": 99.2,
+   "human": 47.8,
+   "all": 47.0
+  }
+ },
+ "bot_deck_pool": {
+  "battles": 59261,
+  "distinct": 1694,
+  "top10_cover": 19.7,
+  "top50_cover": 63.2,
+  "top100_cover": 85.7,
+  "top200_cover": 95.7
+ }
+}

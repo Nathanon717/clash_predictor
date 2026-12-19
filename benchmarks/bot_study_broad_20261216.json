@@ -1,0 +1,233 @@
+{
+ "source": "broad_20261216.json.gz",
+ "observations": 2000000,
+ "types": [
+  [
+   "pathOfLegend",
+   1813290
+  ],
+  [
+   "riverRacePvP",
+   94020
+  ],
+  [
+   "PvP",
+   92690
+  ]
+ ],
+ "ladder_strata": {
+  "in_log": {
+   "battles": 3958,
+   "log_owner_win": [
+    50.0,
+    3958
+   ],
+   "trophies_within_5": [
+    17.5,
+    3958
+   ],
+   "log_owner_trophy_change": 0.57,
+   "median_trophies": 13714
+  },
+  "not_in_log_le3": {
+   "battles": 1328,
+   "log_owner_win": [
+    72.6,
+    1328
+   ],
+   "trophies_within_5": [
+    80.6,
+    1328
+   ],
+   "log_owner_trophy_change": 14.0,
+   "median_trophies": 13730
+  },
+  "not_in_log_4_10": {
+   "battles": 341,
+   "log_owner_win": [
+    64.5,
+    341
+   ],
+   "trophies_within_5": [
+    74.2,
+    341
+   ],
+   "log_owner_trophy_change": 10.15,
+   "median_trophies": 13663
+  },
+  "not_in_log_gt10": {
+   "battles": 830,
+   "log_owner_win": [
+    58.3,
+    830
+   ],
+   "trophies_within_5": [
+    22.0,
+    830
+   ],
+   "log_owner_trophy_change": 5.77,
+   "median_trophies": 13592
+  },
+  "unfetched": {
+   "battles": 86233,
+   "log_owner_win": [
+    56.9,
+    86231
+   ],
+   "trophies_within_5": [
+    33.6,
+    86233
+   ],
+   "log_owner_trophy_change": 5.12,
+   "median_trophies": 13563
+  }
+ },
+ "other_types_not_in_log_le3": {
+  "pathOfLegend": [
+   1.2,
+   271264
+  ],
+  "riverRacePvP": [
+   3.8,
+   8386
+  ],
+  "PvP": [
+   20.6,
+   6457
+  ]
+ },
+ "proxy_bot_share_of_fetched_owner_ladder": [
+  20.6,
+  6457
+ ],
+ "proxy_bot_share_by_trophies": {
+  "8000": [
+   0.0,
+   4
+  ],
+  "10000": [
+   21.4,
+   224
+  ],
+  "12000": [
+   20.5,
+   6229
+  ]
+ },
+ "decks": {
+  "bot_proxy": {
+   "mean_level": 15.6,
+   "evos": 2.41,
+   "towers": [
+    [
+     "Tower Princess",
+     1102
+    ],
+    [
+     "Dagger Duchess",
+     136
+    ],
+    [
+     "Cannoneer",
+     62
+    ],
+    [
+     "Royal Chef",
+     28
+    ]
+   ]
+  },
+  "human": {
+   "mean_level": 15.62,
+   "evos": 2.54,
+   "towers": [
+    [
+     "Tower Princess",
+     3607
+    ],
+    [
+     "Dagger Duchess",
+     165
+    ],
+    [
+     "Cannoneer",
+     94
+    ],
+    [
+     "Royal Chef",
+     92
+    ]
+   ]
+  }
+ },
+ "card_shift_bot_minus_human": {
+  "over": [
+   [
+    "Tornado",
+    6.8
+   ],
+   [
+    "Mother Witch",
+    6.5
+   ],
+   [
+    "Giant Snowball",
+    6.3
+   ],
+   [
+    "Elixir Collector",
+    6.3
+   ],
+   [
+    "Three Musketeers",
+    6.2
+   ],
+   [
+    "Sparky",
+    6.1
+   ],
+   [
+    "Poison",
+    6.0
+   ],
+   [
+    "Rage",
+    5.9
+   ]
+  ],
+  "under": [
+   [
+    "The Log",
+    -21.8
+   ],
+   [
+    "Hog Rider",
+    -20.1
+   ],
+   [
+    "Valkyrie",
+    -19.0
+   ],
+   [
+    "Firecracker",
+    -17.3
+   ],
+   [
+    "Witch",
+    -17.0
+   ],
+   [
+    "Goblin Barrel",
+    -15.5
+   ],
+   [
+    "Mega Knight",
+    -13.3
+   ],
+   [
+    "Arrows",
+    -12.3
+   ]
+  ]
+ }
+}

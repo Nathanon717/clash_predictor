@@ -1,0 +1,383 @@
+{
+ "source": "ladder_20261217.json.gz",
+ "observations": 600000,
+ "types": [
+  [
+   "PvP",
+   600000
+  ]
+ ],
+ "ladder_strata": {
+  "in_log": {
+   "battles": 55474,
+   "log_owner_win": [
+    50.0,
+    55474
+   ],
+   "trophies_within_5": [
+    21.2,
+    55474
+   ],
+   "log_owner_trophy_change": 0.63,
+   "median_trophies": 13708
+  },
+  "not_in_log_le3": {
+   "battles": 59261,
+   "log_owner_win": [
+    73.0,
+    59258
+   ],
+   "trophies_within_5": [
+    88.4,
+    59261
+   ],
+   "log_owner_trophy_change": 14.28,
+   "median_trophies": 13667
+  },
+  "not_in_log_4_10": {
+   "battles": 11846,
+   "log_owner_win": [
+    69.3,
+    11844
+   ],
+   "trophies_within_5": [
+    83.8,
+    11846
+   ],
+   "log_owner_trophy_change": 12.72,
+   "median_trophies": 13622
+  },
+  "not_in_log_gt10": {
+   "battles": 13331,
+   "log_owner_win": [
+    58.3,
+    13331
+   ],
+   "trophies_within_5": [
+    26.8,
+    13331
+   ],
+   "log_owner_trophy_change": 6.29,
+   "median_trophies": 13645
+  },
+  "unfetched": {
+   "battles": 460088,
+   "log_owner_win": [
+    53.0,
+    460069
+   ],
+   "trophies_within_5": [
+    28.0,
+    460088
+   ],
+   "log_owner_trophy_change": 2.57,
+   "median_trophies": 13647
+  }
+ },
+ "other_types_not_in_log_le3": {
+  "PvP": [
+   42.4,
+   139912
+  ]
+ },
+ "proxy_bot_share_of_fetched_owner_ladder": [
+  42.4,
+  139912
+ ],
+ "proxy_bot_share_by_trophies": {
+  "4000": [
+   32.5,
+   40
+  ],
+  "6000": [
+   17.0,
+   342
+  ],
+  "8000": [
+   6.7,
+   356
+  ],
+  "10000": [
+   20.8,
+   1344
+  ],
+  "12000": [
+   42.7,
+   137830
+  ]
+ },
+ "decks": {
+  "bot_proxy": {
+   "mean_level": 15.64,
+   "evos": 2.43,
+   "towers": [
+    [
+     "Tower Princess",
+     50036
+    ],
+    [
+     "Dagger Duchess",
+     5183
+    ],
+    [
+     "Royal Chef",
+     2173
+    ],
+    [
+     "Cannoneer",
+     1869
+    ]
+   ]
+  },
+  "human": {
+   "mean_level": 15.67,
+   "evos": 2.55,
+   "towers": [
+    [
+     "Tower Princess",
+     49629
+    ],
+    [
+     "Dagger Duchess",
+     3103
+    ],
+    [
+     "Royal Chef",
+     1665
+    ],
+    [
+     "Cannoneer",
+     1077
+    ]
+   ]
+  }
+ },
+ "card_shift_bot_minus_human": {
+  "over": [
+   [
+    "Tornado",
+    7.4
+   ],
+   [
+    "Elixir Collector",
+    7.3
+   ],
+   [
+    "Battle Healer",
+    7.3
+   ],
+   [
+    "Mother Witch",
+    7.2
+   ],
+   [
+    "Graveyard",
+    6.7
+   ],
+   [
+    "Vines",
+    6.6
+   ],
+   [
+    "Zappies",
+    6.3
+   ],
+   [
+    "Rage",
+    6.3
+   ]
+  ],
+  "under": [
+   [
+    "Hog Rider",
+    -21.8
+   ],
+   [
+    "Valkyrie",
+    -21.4
+   ],
+   [
+    "The Log",
+    -19.2
+   ],
+   [
+    "Witch",
+    -18.4
+   ],
+   [
+    "Goblin Barrel",
+    -16.6
+   ],
+   [
+    "Firecracker",
+    -16.1
+   ],
+   [
+    "Mega Knight",
+    -14.4
+   ],
+   [
+    "Arrows",
+    -12.6
+   ]
+  ]
+ },
+ "profile_rule_by_group": {
+  "random": {
+   "profile_bot": [
+    22.4,
+    1484
+   ],
+   "no_star_points": [
+    22.4,
+    1484
+   ],
+   "zero_total_exp": [
+    22.8,
+    1484
+   ],
+   "no_clan": [
+    36.2,
+    1484
+   ],
+   "median_battles": 9200,
+   "missing": 16
+  },
+  "in_log": {
+   "profile_bot": [
+    3.0,
+    400
+   ],
+   "no_star_points": [
+    3.0,
+    400
+   ],
+   "zero_total_exp": [
+    3.0,
+    400
+   ],
+   "no_clan": [
+    19.2,
+    400
+   ],
+   "median_battles": 7354,
+   "missing": 0
+  },
+  "not_in_log_4_10": {
+   "profile_bot": [
+    62.0,
+    400
+   ],
+   "no_star_points": [
+    62.0,
+    400
+   ],
+   "zero_total_exp": [
+    62.2,
+    400
+   ],
+   "no_clan": [
+    67.0,
+    400
+   ],
+   "median_battles": 19387,
+   "missing": 0
+  },
+  "not_in_log_gt10": {
+   "profile_bot": [
+    3.2,
+    400
+   ],
+   "no_star_points": [
+    3.2,
+    400
+   ],
+   "zero_total_exp": [
+    3.8,
+    400
+   ],
+   "no_clan": [
+    18.0,
+    400
+   ],
+   "median_battles": 8545,
+   "missing": 0
+  },
+  "not_in_log_le3": {
+   "profile_bot": [
+    78.5,
+    377
+   ],
+   "no_star_points": [
+    78.5,
+    377
+   ],
+   "zero_total_exp": [
+    78.5,
+    377
+   ],
+   "no_clan": [
+    83.8,
+    377
+   ],
+   "median_battles": 22734,
+   "missing": 23
+  },
+  "unfetched": {
+   "profile_bot": [
+    5.6,
+    392
+   ],
+   "no_star_points": [
+    5.6,
+    392
+   ],
+   "zero_total_exp": [
+    5.6,
+    392
+   ],
+   "no_clan": [
+    19.6,
+    392
+   ],
+   "median_battles": 7429,
+   "missing": 8
+  }
+ },
+ "agreement_in_log_vs_not_in_log_le3": [
+  88.0,
+  777
+ ],
+ "random_ladder_sample": {
+  "profile_bot_share": [
+   22.4,
+   1484
+  ],
+  "bot": {
+   "battles": 332,
+   "log_owner_win": [
+    78.6,
+    332
+   ],
+   "trophies_within_5": [
+    93.7,
+    332
+   ],
+   "log_owner_trophy_change": 18.15,
+   "median_trophies": 13616
+  },
+  "human": {
+   "battles": 1152,
+   "log_owner_win": [
+    47.7,
+    1152
+   ],
+   "trophies_within_5": [
+    18.7,
+    1152
+   ],
+   "log_owner_trophy_change": -0.66,
+   "median_trophies": 13680
+  }
+ }
+}
