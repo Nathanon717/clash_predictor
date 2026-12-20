@@ -907,8 +907,10 @@ def test_collect_and_prepare_select_the_same_battle_populations(
     cases = [
         ([], [ladder, ranked, rows[4], rows[7], rows[8], via],
          {"arena": 1, "battle_time": 2, "missing_trophies": 1, "trophies": 1, "mode": 1}),
-        (["--league", "2", "--league", "3", "--battle-to", "2026-12-15T00:00:00Z"], [ranked],
-         {"arena": 1, "ranked_league": 5, "missing_ranked_league": 1,
+        # #NOLEAGUE has no owner league, so its battle's league 2 decides.
+        (["--league", "2", "--league", "3", "--battle-to", "2026-12-15T00:00:00Z"],
+         [ranked, rows[4]],
+         {"arena": 1, "ranked_league": 5,
           "missing_trophies": 1, "trophies": 1, "mode": 1, "battle_time": 1}),
     ]
     for i, (extra, expected, rejected) in enumerate(cases):

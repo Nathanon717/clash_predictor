@@ -138,7 +138,7 @@ class SeedPool:
         report = row.get("coverage")
         report = report if isinstance(report, dict) else {}
         modes, arenas = report.get("modes"), report.get("arenas")
-        leagues = report.get("ranked_leagues")
+        leagues = report.get("ranked_leagues") or report.get("ranked_battle_leagues")
         relevant = bool(report) and activity_suitable and (
             not self.selection.modes
             or isinstance(modes, dict) and set(self.selection.modes).intersection(modes)
@@ -169,7 +169,8 @@ class SeedPool:
                 name: {str(value): 1} if value is not None else {}
                 for name, value in (("modes", fields.mode), ("arenas", fields.arena),
                                     ("starting_trophies", fields.trophies),
-                                    ("ranked_leagues", fields.league))
+                                    ("ranked_leagues", fields.league if fields.league is not None
+                                     else fields.battle_league))
             }
         row["activity"] = battle_time
         if fields.battle_league is not None:

@@ -161,9 +161,11 @@ class Population:
         if self.leagues:
             if fields.mode != "ranked":
                 return "missing_mode" if fields.mode is None else "ranked_league"
-            if fields.league is None:
+            # The API no longer always sends the owner's league; the battle's league stands in.
+            league = fields.league if fields.league is not None else fields.battle_league
+            if league is None:
                 return "missing_ranked_league"
-            if fields.league not in self.leagues:
+            if league not in self.leagues:
                 return "ranked_league"
         if self.start is not None or self.end is not None:
             if fields.battle_time is None:
