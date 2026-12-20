@@ -505,6 +505,19 @@ def test_frontier_rotates_pops_across_ranked_league_lanes():
     assert frontier.pop() is None
 
 
+def test_frontier_focus_pops_only_selected_leagues_until_they_drain():
+    frontier = _frontier()
+    frontier.focus = frozenset({7})
+    frontier.discover("#UN", relevant=True)
+    frontier.discover("#L1", relevant=True, league=1)
+    frontier.discover("#L7A", relevant=True, league=7)
+    frontier.discover("#L7B", relevant=True, league=7)
+    assert [frontier.pop(), frontier.pop()] == ["#L7A", "#L7B"]
+    # With league 7 drained, the other lanes keep the crawl going.
+    assert {frontier.pop(), frontier.pop()} == {"#UN", "#L1"}
+    assert frontier.pop() is None
+
+
 def test_frontier_moves_player_to_latest_league_and_refills_from_reserve():
     frontier = _frontier()
     frontier.discover("#A", relevant=True, league=3)

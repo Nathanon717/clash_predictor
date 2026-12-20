@@ -291,6 +291,8 @@ many logs as a crowded low one. A lane refills itself from opponents found in
 its league's battles. When a lane drains, an automatic crawl refills it from
 that league's seed pool bucket, which keeps the 100 most recently active
 players of each league even when the main 500 are crowded out.
+A crawl filtered with `--league` pops only those leagues' lanes, and falls
+back to the other lanes only while every selected lane and its reserve is empty.
 
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip

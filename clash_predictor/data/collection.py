@@ -331,12 +331,15 @@ class Frontier:
     waiting behind a crowded one. Lane None holds players never seen in a Ranked
     battle with a league. A league lane refills itself from opponents found in that
     league's battles and, once drained, from ``reserve(league)`` when one is set.
+    With ``focus`` set, pops take turns across those leagues' lanes only and fall
+    back to the other lanes while every focused lane and its reserve is empty.
     """
 
     def __init__(self, work, tags):
         self.work = work
         self.db = work.db
         self.reserve = None
+        self.focus = frozenset()
         self.lanes = {None, *(work.get("lanes") or ())}
         # An excluded player is never queued or probed, including one an older run queued.
         for tag in EXCLUDED_TAGS:
@@ -412,20 +415,25 @@ class Frontier:
         pops = (self.work.get("pops") or 0) + 1
         preferred = "other" if pops % 4 == 0 else "relevant"
         states = (preferred, "other" if preferred == "relevant" else "relevant")
-        lanes = sorted(self.lanes, key=lambda lane: (lane is not None, lane or 0))
+        lanes = sorted(self.lanes | self.focus, key=lambda lane: (lane is not None, lane or 0))
+        groups = [lanes]
+        if self.focus:
+            groups = [[lane for lane in lanes if lane in self.focus],
+                      [lane for lane in lanes if lane not in self.focus]]
         turn = self.work.get("lane_pops") or 0
-        for offset in range(len(lanes)):
-            lane = lanes[(turn + offset) % len(lanes)]
-            tag = self._lane_head(lane, states)
-            if tag is None and lane is not None and self.reserve is not None:
-                for candidate in self.reserve(lane):
-                    self.discover(candidate, relevant=True, league=lane)
+        for group in groups:
+            for offset in range(len(group)):
+                lane = group[(turn + offset) % len(group)]
                 tag = self._lane_head(lane, states)
-            if tag:
-                self.work.put("pops", pops)
-                self.work.put("lane_pops", turn + offset + 1)
-                self.move(tag, "pending")
-                return tag
+                if tag is None and lane is not None and self.reserve is not None:
+                    for candidate in self.reserve(lane):
+                        self.discover(candidate, relevant=True, league=lane)
+                    tag = self._lane_head(lane, states)
+                if tag:
+                    self.work.put("pops", pops)
+                    self.work.put("lane_pops", turn + offset + 1)
+                    self.move(tag, "pending")
+                    return tag
 
     def __bool__(self):
         return self.db.execute(
@@ -744,6 +752,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
     saved = work.get("checkpoint") or {}
     starting_tags = saved.get("starting_tags", [tag for tag in tags if tag])
     frontier = Frontier(work, () if saved else (leaderboard if fixed else starting_tags))
+    frontier.focus = frozenset(selection.leagues) if selection is not None else frozenset()
     pool = seeds.SeedPool(selection, saved.get("pool_now") or utc_now())
     if saved:
         entries = work.seed_entries()
