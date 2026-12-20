@@ -11,9 +11,10 @@ SCHEMA = """
 CREATE TABLE config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE players (
     seq INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL
+    state TEXT NOT NULL, league INTEGER
 );
 CREATE INDEX player_queue ON players (state, seq);
+CREATE INDEX player_lane ON players (state, league, seq);
 CREATE TABLE seed_pool (tag TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE seen (id TEXT PRIMARY KEY);
 CREATE TABLE observations (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
@@ -44,6 +45,12 @@ class Work:
                 db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};")
         elif version != SCHEMA_VERSION:
             raise ValueError(f"unsupported collection state version {version}")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(players)")}
+        if "league" not in columns:
+            # State from before per-league lanes: its queued players start unassigned.
+            with db:
+                db.execute("ALTER TABLE players ADD COLUMN league INTEGER")
+                db.execute("CREATE INDEX player_lane ON players (state, league, seq)")
         self.accepted = db.execute("SELECT count(*) FROM observations").fetchone()[0]
 
     def get(self, key):

@@ -325,9 +325,19 @@ def extract_deck(battle):
 
 
 class Frontier:
+    """Players to crawl, queued in lanes by the Ranked league they were last seen in.
+
+    Pops rotate across lanes, so a sparse league keeps its share of logs instead of
+    waiting behind a crowded one. Lane None holds players never seen in a Ranked
+    battle with a league. A league lane refills itself from opponents found in that
+    league's battles and, once drained, from ``reserve(league)`` when one is set.
+    """
+
     def __init__(self, work, tags):
         self.work = work
         self.db = work.db
+        self.reserve = None
+        self.lanes = {None, *(work.get("lanes") or ())}
         # An excluded player is never queued or probed, including one an older run queued.
         for tag in EXCLUDED_TAGS:
             self.db.execute("INSERT INTO players (tag, state) VALUES (?, 'excluded') "
@@ -335,11 +345,21 @@ class Frontier:
         for tag in tags:
             self.discover(tag, relevant=True)
 
-    def discover(self, tag, relevant):
+    def discover(self, tag, relevant, league=None):
         state = "relevant" if relevant else "other"
-        self.db.execute("INSERT OR IGNORE INTO players (tag, state) VALUES (?, ?)", (tag, state))
+        self.db.execute("INSERT OR IGNORE INTO players (tag, state, league) VALUES (?, ?, ?)",
+                        (tag, state, league))
+        if league is not None:
+            self.db.execute("UPDATE players SET league = ? WHERE tag = ?", (league, tag))
+            self.add_lanes((league,))
         if relevant:
             self.move(tag, "relevant", previous="other")
+
+    def add_lanes(self, leagues):
+        new = set(leagues) - self.lanes
+        if new:
+            self.lanes |= new
+            self.work.put("lanes", sorted(lane for lane in self.lanes if lane is not None))
 
     def _position(self):
         return self.db.execute("SELECT coalesce(max(seq), 0) + 1 FROM players").fetchone()[0]
@@ -378,16 +398,32 @@ class Frontier:
             f"SELECT count(*) FROM players WHERE state IN ({placeholders})", states
         ).fetchone()[0]
 
+    def _lane_head(self, lane, states):
+        for state in states:
+            row = self.db.execute(
+                "SELECT tag FROM players WHERE state = ? AND league IS ? ORDER BY seq LIMIT 1",
+                (state, lane),
+            ).fetchone()
+            if row:
+                return row[0]
+        return None
+
     def pop(self):
         pops = (self.work.get("pops") or 0) + 1
         preferred = "other" if pops % 4 == 0 else "relevant"
-        for state in (preferred, "other" if preferred == "relevant" else "relevant"):
-            row = self.db.execute(
-                "SELECT tag FROM players WHERE state = ? ORDER BY seq LIMIT 1", (state,)
-            ).fetchone()
-            if row:
-                tag, = row
+        states = (preferred, "other" if preferred == "relevant" else "relevant")
+        lanes = sorted(self.lanes, key=lambda lane: (lane is not None, lane or 0))
+        turn = self.work.get("lane_pops") or 0
+        for offset in range(len(lanes)):
+            lane = lanes[(turn + offset) % len(lanes)]
+            tag = self._lane_head(lane, states)
+            if tag is None and lane is not None and self.reserve is not None:
+                for candidate in self.reserve(lane):
+                    self.discover(candidate, relevant=True, league=lane)
+                tag = self._lane_head(lane, states)
+            if tag:
                 self.work.put("pops", pops)
+                self.work.put("lane_pops", turn + offset + 1)
                 self.move(tag, "pending")
                 return tag
 
@@ -573,7 +609,8 @@ class CrawlProgress:
             sample += 1
             full = self.work.accepted >= self.target
             if not full and not diagnostic and self.expand:
-                self.frontier.discover(tag, relevant=not self.automatic)
+                self.frontier.discover(tag, relevant=not self.automatic,
+                                       league=own_fields.battle_league)
             duplicate = self.work.has_id(observation_id)
             if duplicate and not full:
                 self.duplicates += 1
@@ -599,7 +636,7 @@ class CrawlProgress:
             if full or diagnostic:
                 continue
             if self.expand:
-                self.frontier.discover(tag, relevant=True)
+                self.frontier.discover(tag, relevant=True, league=fields.battle_league)
             if not duplicate:
                 self.work.append(observation)
                 self.coverage.record(fields)
@@ -717,6 +754,9 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         pool.dirty = saved["pool_dirty"]
     else:
         pool.changed.update(pool.entries)
+    if automatic:
+        frontier.reserve = pool.reserve
+        frontier.add_lanes(pool.leagues())
     progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}),
                              expand=not fixed)
     client = discovery = snapshot = None

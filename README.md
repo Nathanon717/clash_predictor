@@ -283,6 +283,15 @@ The `seed_discovery` report records starting tags, probe sources and yield,
 leaderboard outcomes, and the exhaustion reason. The local pool stores up to
 500 players and ages suitability evidence as battle logs rotate.
 
+Each Ranked league has its own lane in the crawl queue and its own bucket in
+the seed pool. A player joins the lane of the league of the latest Ranked
+battle they were seen in. Players never seen in a Ranked battle share one
+unranked lane. Pops take turns across lanes, so a sparse top league gets as
+many logs as a crowded low one. A lane refills itself from opponents found in
+its league's battles. When a lane drains, an automatic crawl refills it from
+that league's seed pool bucket, which keeps the 100 most recently active
+players of each league even when the main 500 are crowded out.
+
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
 keeps its existing JSONL layout. Its rows project into a vocabulary built from

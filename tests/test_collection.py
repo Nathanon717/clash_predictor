@@ -486,6 +486,92 @@ def test_seed_pool_bounds_entries_and_retries_old_candidates(monkeypatch):
     assert later.choose(set(), explore=True) == "#OLD"
 
 
+def _frontier():
+    import sqlite3
+    from clash_predictor.data.collection_state import Work
+    return collection.Frontier(Work(sqlite3.connect(":memory:")), ())
+
+
+def test_frontier_rotates_pops_across_ranked_league_lanes():
+    frontier = _frontier()
+    for i in range(3):
+        frontier.discover(f"#L1N{i}", relevant=True, league=1)
+        frontier.discover(f"#UN{i}", relevant=True)
+    frontier.discover("#L7", relevant=True, league=7)
+    popped = [frontier.pop() for _ in range(7)]
+    # The sparse league gets a turn before the crowded lanes are drained.
+    assert popped[:3] == ["#UN0", "#L1N0", "#L7"]
+    assert popped[3:] == ["#UN1", "#L1N1", "#UN2", "#L1N2"]
+    assert frontier.pop() is None
+
+
+def test_frontier_moves_player_to_latest_league_and_refills_from_reserve():
+    frontier = _frontier()
+    frontier.discover("#A", relevant=True, league=3)
+    frontier.discover("#A", relevant=False, league=5)
+    asked = []
+
+    def reserve(league):
+        asked.append(league)
+        return ["#R1", "#R2"] if asked.count(5) == 1 and league == 5 else []
+
+    frontier.reserve = reserve
+    assert frontier.pop() == "#A"
+    # Lane 3 lost its only player to lane 5 and has nothing in reserve.
+    assert frontier.pop() == "#R1"
+    assert asked == [3, 3, 5]
+    assert frontier.pop() == "#R2"
+    assert frontier.db.execute(
+        "SELECT league FROM players WHERE tag = '#R1'"
+    ).fetchone() == (5,)
+
+
+def test_state_from_before_league_lanes_gains_the_column():
+    import sqlite3
+    from clash_predictor.data.collection_state import Work
+    db = sqlite3.connect(":memory:")
+    db.executescript(
+        "CREATE TABLE config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);"
+        "CREATE TABLE players (seq INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE, state TEXT NOT NULL);"
+        "CREATE INDEX player_queue ON players (state, seq);"
+        "CREATE TABLE seed_pool (tag TEXT PRIMARY KEY, payload TEXT NOT NULL);"
+        "CREATE TABLE seen (id TEXT PRIMARY KEY);"
+        "CREATE TABLE observations (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
+        "CREATE TABLE baseline (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
+        "INSERT INTO players (tag, state) VALUES ('#OLD', 'relevant');"
+        "PRAGMA user_version = 1;"
+    )
+    frontier = collection.Frontier(Work(db), ())
+    frontier.discover("#NEW", relevant=True, league=2)
+    assert [frontier.pop(), frontier.pop()] == ["#OLD", "#NEW"]
+
+
+def test_seed_pool_keeps_each_league_and_reserves_its_players(monkeypatch):
+    monkeypatch.setattr(seeds, "POOL_LIMIT", 2)
+    monkeypatch.setattr(seeds, "LEAGUE_POOL_LIMIT", 1)
+    pool = seeds.SeedPool(population.Population(), "2026-12-15T00:00:00.000Z")
+
+    def fields(league):
+        return population.BattleFields({
+            "battle_type": "pathOfLegend" if league else "PvP", "league_number": league,
+            "battle_time": STAMP, "player": {},
+        })
+
+    # Busy low-league and unranked players are newer than the lone league 7 player.
+    pool.discover("#TOP", fields(7), "20261201T000000.000Z")
+    for i in range(6):
+        pool.discover(f"#LOW{i}", fields(1), f"2026121{i}T000000.000Z")
+        pool.discover(f"#LAD{i}", fields(None), f"2026121{i}T000000.000Z")
+    pool.save()
+    stored = json.loads(seeds.POOL_PATH.read_text())["players"]
+    assert "#TOP" in stored and stored["#TOP"]["league"] == 7
+    assert len(stored) <= 4
+    reloaded = seeds.SeedPool(population.Population(), "2026-12-15T00:00:00.000Z")
+    assert reloaded.leagues() == {1, 7}
+    assert reloaded.reserve(7) == ["#TOP"]
+    assert reloaded.reserve(7) == []
+
+
 def test_shared_backoff_and_retry_counts(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(collection.time, "monotonic", lambda: now[0])
@@ -819,7 +905,9 @@ def test_collect_and_prepare_select_the_same_battle_populations(
         # Exhaust the fixture to compare every exclusion against the offline pass.
         code, stats = cli(live, "--target", "100", "--workers", "1", *requested)
         assert code == 1
-        assert [tag for tag, _, _ in calls][:2] == ["#AAA", "#PATH"]
+        crawled = [tag for tag, _, _ in calls]
+        # League lanes take turns, so a Ranked opponent can come before #PATH.
+        assert crawled[0] == "#AAA" and "#PATH" in crawled
         assert stats["accepted"] == len(expected)
         assert stats["selection_rejections"] == rejected
         assert stats["population_filters"]["modes"] == ["ladder", "ranked"]

@@ -11,6 +11,10 @@ from clash_predictor.data.catalogue import _read, _write
 POOL_PATH = Path(DATA_DIR) / "raw" / "seed_pool.json"
 HINTS_PATH = Path(DATA_DIR) / "raw" / "arena_seeds.json"
 POOL_LIMIT = 500
+# Each Ranked league also keeps its own most active players, so a sparse league
+# is not trimmed away by a crowded one and can refill its crawl lane.
+LEAGUE_POOL_LIMIT = 100
+RESERVE_BATCH = 25
 EVIDENCE_DAYS = 14
 RETRY_DAYS = 7
 LEADERBOARD_LIMIT = 24
@@ -46,6 +50,11 @@ def _read_object(path, warnings):
     except (OSError, ValueError, RecursionError):
         warnings.append(f"could not read {path.name}")
         return {}
+
+
+def _league(row):
+    league = row.get("league")
+    return league if type(league) is int and league >= 1 else None
 
 
 def _date(value):
@@ -91,6 +100,8 @@ class SeedPool:
                         self.sources.setdefault(tag, "arena_hint")
         self.dirty = False
         self.changed = set()
+        self.offered = set()
+        self.trim_at = POOL_LIMIT * 2
 
     def add_leaderboard(self, tags, path):
         for tag in tags:
@@ -161,6 +172,8 @@ class SeedPool:
                                     ("ranked_leagues", fields.league))
             }
         row["activity"] = battle_time
+        if fields.battle_league is not None:
+            row["league"] = fields.battle_league
         self._remember(tag, row)
 
     def record(self, tag, outcome, report, sample, matched, activity):
@@ -179,6 +192,9 @@ class SeedPool:
             )[:4]
             row.update(last_success=self.now, coverage=report, sample=sample,
                        activity=max(_date(row.get("activity")), activity or ""))
+            leagues = report.get("ranked_battle_leagues") if isinstance(report, dict) else None
+            if isinstance(leagues, dict) and leagues:
+                row["league"] = int(max(leagues, key=lambda key: (leagues[key], key)))
             row["yield"] = {key: last_yields[key] for key in most_recent}
         self._remember(tag, row)
 
@@ -186,8 +202,23 @@ class SeedPool:
         self.entries[tag] = row
         self.changed.add(tag)
         self.dirty = True
-        if len(self.entries) > POOL_LIMIT * 2:
+        if len(self.entries) > self.trim_at:
             self._trim()
+
+    def leagues(self):
+        return {row["league"] for row in self.entries.values() if _league(row) is not None}
+
+    def reserve(self, league):
+        """Untried pool players last seen in a league, most recently active first."""
+        options = sorted(
+            (tag for tag, row in self.entries.items()
+             if _league(row) == league and tag not in self.offered
+             and not (_date(row.get("last_check")) >= self.retry_before
+                      and row.get("outcome") in {"empty_log", "bad_tag"})),
+            key=lambda tag: _date(self.entries[tag].get("activity")), reverse=True,
+        )[:RESERVE_BATCH]
+        self.offered.update(options)
+        return options
 
     def _trim(self):
         def rank(tag):
@@ -195,9 +226,17 @@ class SeedPool:
             return (_date(row.get("activity")), _date(row.get("last_success")),
                     _date(row.get("last_check")))
 
-        keep = sorted(self.entries, key=rank, reverse=True)[:POOL_LIMIT]
-        self.changed.update(self.entries.keys() - set(keep))
-        self.entries = {tag: self.entries[tag] for tag in keep}
+        ordered = sorted(self.entries, key=rank, reverse=True)
+        keep = set(ordered[:POOL_LIMIT])
+        per_league = {}
+        for tag in ordered:
+            league = _league(self.entries[tag])
+            if league is not None and per_league.get(league, 0) < LEAGUE_POOL_LIMIT:
+                per_league[league] = per_league.get(league, 0) + 1
+                keep.add(tag)
+        self.changed.update(self.entries.keys() - keep)
+        self.entries = {tag: self.entries[tag] for tag in ordered if tag in keep}
+        self.trim_at = max(POOL_LIMIT * 2, len(self.entries) * 2)
 
     def save(self):
         if self.dirty:
