@@ -294,6 +294,15 @@ players of each league even when the main 500 are crowded out.
 A crawl filtered with `--league` pops only those leagues' lanes, and falls
 back to the other lanes only while every selected lane and its reserve is empty.
 
+`python crawl_leagues.py run` crawls Ranked decks from the last two days in
+equal rounds: 100,000 for league 1, then league 2, and so on through league 7,
+then the next 100,000 each, indefinitely. Each league extends its own
+`leagues_L<n>.json.gz`, so later batches skip earlier IDs. A league that runs
+dry is retried after the others until it reaches the round's goal. Rerun the
+command to resume after Ctrl+C. `python crawl_leagues.py status` prints the
+per-league totals, and `python crawl_leagues.py stop` ends the crawl once the
+current round completes (`stop --cancel` withdraws the request).
+
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
 keeps its existing JSONL layout. Its rows project into a vocabulary built from
