@@ -83,6 +83,27 @@ Cross-league, model alone (row trained on, column tested on):
 | D6 | 27.84 | 29.44 | 32.80 | 36.42 | 46.01 | **59.14** | 61.22 |
 | D7 | 25.42 | 27.02 | 30.39 | 34.22 | 44.31 | 51.68 | **66.56** |
 
+Test decks of each league (column) that appear exactly, same 8 cards, in each
+league's training fold (row), %:
+
+| | L1 | L2 | L3 | L4 | L5 | L6 | L7 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| D1 | **41.1** | 28.1 | 25.9 | 28.4 | 38.9 | 46.4 | 53.8 |
+| D2 | 20.3 | **45.0** | 32.7 | 29.5 | 39.7 | 47.3 | 55.5 |
+| D3 | 20.2 | 21.7 | **49.3** | 35.5 | 41.5 | 49.1 | 57.4 |
+| D4 | 19.7 | 21.4 | 25.7 | **52.7** | 49.1 | 50.9 | 59.8 |
+| D5 | 18.3 | 20.3 | 24.7 | 29.4 | **66.5** | 61.6 | 62.1 |
+| D6 | 16.4 | 18.4 | 22.6 | 27.4 | 39.9 | **73.4** | 66.8 |
+| D7 | 14.9 | 16.8 | 20.6 | 25.5 | 38.0 | 48.3 | **80.7** |
+
+Over the 49 cells, this share correlates 0.94 with the model's recall in the
+cross-league matrix below. Off the diagonal it is almost never the same
+player: the same owner with the same deck is 0.0 below the diagonal, and above
+it 8 to 21% one league up (players who climbed after the training period),
+then at most 2.0%. D1 to D4 on L7 is 0.1 to 0.4%. No test player appears in
+a higher league's training fold, so nobody dropped a league between the
+two periods.
+
 ## Hypotheses
 
 Written before the run, Holm over four. Every p was below 1e-6.
@@ -101,9 +122,13 @@ Written before the run, Holm over four. Every p was below 1e-6.
    cause is repetition of whole decks, not staple cards: popularity gets
    slightly worse with league and card entropy is flat, but the effective
    number of decks falls 21× and 81% of L7 test decks already appear in
-   training (55% from the same player). Part of this is crawl coverage. The
-   26k L7 players are close to the whole league, while L1's 181k are a small
-   share of it.
+   training (55% from the same player). The high-league decks are mostly
+   common decks that are played in every league: 54 to 67% of L7 test decks
+   are in each lower league's training fold, from different players. L1 test
+   decks are spread out, and only 15 to 20% appear in any other league. This
+   is why every model scores higher on higher leagues. Crawl coverage adds to
+   it: the 26k L7 players are close to the whole league, while L1's 181k are
+   a small share of it.
 2. **H2 was the wrong yardstick.** Popularity only measures concentration on
    single cards, which is flat across leagues. The model's gain grows with
    league because it learns whole repeated decks. The model curve shows this
