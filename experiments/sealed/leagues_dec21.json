@@ -1,0 +1,39 @@
+{
+  "name": "leagues_dec21",
+  "window": {
+    "start": "2026-12-21T00:00:00",
+    "end": null,
+    "zone": "UTC"
+  },
+  "battles": 766212,
+  "counts": {
+    "older_duplicates": 0,
+    "other_types": 0,
+    "L1": 59824,
+    "L2": 69658,
+    "L3": 84364,
+    "L4": 98728,
+    "L5": 120079,
+    "L6": 154684,
+    "L7": 178875
+  },
+  "ids_sha256": "e3f2b0280a98207cbcd77795431519ae78ebc2aa1b71cb759fbaf169bd6d11ac",
+  "sources": {
+    "data/datasets/leagues_L1.json.gz": "0b8441b8eceba4fc7da7ec11e82cf72cd681ecfe97214aff7410c37f65102896",
+    "data/datasets/leagues_L2.json.gz": "84b3cd433ca863c34f242adc2df7aabce83c6cd6891f8d5dac637f892edb7974",
+    "data/datasets/leagues_L3.json.gz": "88eb98276e50cca8e9e6a7ad81ae1da5b27d87dbfe46b387e4e7dabe5fec1775",
+    "data/datasets/leagues_L4.json.gz": "b9ebe61d28b9181e7ea0ef2dd1209069be1fe066d85324dbd430d3e1b2572e3f",
+    "data/datasets/leagues_L5.json.gz": "afe8fea177b4abf9b09c46b72469611d89643833f11c1a49ea236cd0a968a071",
+    "data/datasets/leagues_L6.json.gz": "c196e8e916ad19f8cfa5307140d01489cd4d26771eb6dc3d2bd2e26e3c954c8e",
+    "data/datasets/leagues_L7.json.gz": "926e98e27c70a31f192fa245501e80903f9fe2d5dfdaac832e932fbfdf112cbf"
+  },
+  "older": {
+    "data/datasets/broad_20261216.json.gz": "1d29e53864fc0ded14b3641e9a5415a87937025375e7fa411b1fadf9a7805425",
+    "data/datasets/ladder_20261217.json.gz": "0a7dfb58f6af9745225cf68d8869e767674fa1bdda492c5174c527b25f28ba31",
+    "data/datasets/ranked_20261217.json.gz": "f660a302961599d7ebf49d03c023a7ef9096f5ce34eeb2dad1e470fe9d17531c",
+    "data/datasets/ranked_top.json.gz": "1bee5877c4fa832885a559c3ef89080d9b3b5a746f17d90507c26c7808bfa7f0",
+    "data/datasets/crawl_20261218.json.gz": "5a246b6f472a3500b9c1212ed65db428b591f4c858358774b8b8876ab065d9c7"
+  },
+  "sealed_at": "2026-12-21T12:11:51+00:00",
+  "code_revision": "6a8c83cb27bb5e9c2668c283354639a439c7b1aa"
+}

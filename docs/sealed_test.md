@@ -56,3 +56,30 @@ runs.
 | Date | Who | What was scored | Result |
 |---|---|---|---|
 | | | | |
+
+## `leagues_dec21`
+
+- **Window:** Dec 21 00:00 UTC onwards, every Ranked battle in
+  `leagues_L1.json.gz` to `leagues_L7.json.gz` as published on Dec 21.
+- **Size:** 766,212 battles: L1 59,824, L2 69,658, L3 84,364, L4 98,728,
+  L5 120,079, L6 154,684, L7 178,875. None were in an older projection.
+- **Frozen:** Dec 21 by `python -m experiments.seal freeze leagues_dec21`,
+  before any model was trained or scored on the league files. Earlier reads
+  of those files counted rows by time, owner and deck, and compared card
+  shares between 6-hour blocks before Dec 21; nothing was scored.
+  Manifest: `experiments/sealed/leagues_dec21.json`.
+- **Use:** it confirms findings of the per-league study
+  (`experiments/league_study.py`, trained on battles before Dec 20 18:00) and
+  models trained on `crawl_20261218`. The league crawls may keep running;
+  battles they collect after Dec 21 00:00 stay out of training, validation,
+  tuning and retrieval pools as well.
+
+### Decision rule
+
+To be written after the per-league study, before the first look.
+
+### Look log
+
+| Date | Who | What was scored | Result |
+|---|---|---|---|
+| | | | |
