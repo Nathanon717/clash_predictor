@@ -14,7 +14,8 @@ smallest league, so all seven folds have equal sizes:
   test        Dec 20 21:00 to Dec 21 00:00 50,178
 
 Arms, Baseline v1 hyperparameters, three seeds, about 102M training contexts
-each (the Baseline v1 budget), no early stopping, lowest validation loss kept:
+each (the Baseline v1 budget), no early stopping, lowest validation loss kept.
+The published fits used FP32; new fits use baseline.precision():
 
   D1..D7     one model per league, validated on its own league
   Pm         pooled at the same size: 41,001 or 41,002 decks from each league
@@ -51,6 +52,7 @@ from pathlib import Path
 import numpy as np
 
 from experiments import seal
+from experiments.baseline import precision
 
 LEAGUES = tuple(range(1, 8))
 SOURCES = {n: Path(f"data/datasets/leagues_L{n}.json.gz") for n in LEAGUES}
@@ -250,6 +252,7 @@ def fit_all(data, progress, seeds, epochs_override=None):
 
             options = TrainingOptions(masks_per_deck=MASKS, optimizer=CONFIG["optimizer"],
                                       weight_decay=CONFIG["weight_decay"], schedule=CONFIG["schedule"],
+                                      precision=precision(),
                                       # Smoke runs have fewer updates than the warmup.
                                       warmup_steps=min(CONFIG["warmup"],
                                                        epochs * -(-len(train) * MASKS // CONFIG["batch"]) // 2))

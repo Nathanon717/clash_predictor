@@ -2,7 +2,7 @@
 
 Fixed: the 17 December scale-study split (experiments/mode_scale.py), its
 50/50 Ranked/Trophy Road arm drawn once with seed 11 (553,654 decks), the
-multilabel task, FP32, 4 masks per deck per epoch and 46 epochs, which is
+multilabel task, 4 masks per deck per epoch and 46 epochs, which is
 99,544 updates at batch 1,024. Every fit runs the whole budget (no early
 stopping) so cosine schedules decay fully. Each fit restores its lowest
 validation loss epoch. Configurations are ranked by validation Mean Recall@H.
@@ -18,6 +18,9 @@ Stages build on the best configuration found so far (coordinate descent):
 
 Screening uses seed 11. Seeds change initialization, dropout and masks only;
 the training decks stay the same.
+
+The published December 18 fits used FP32. New fits use FP8 where the GPU
+supports it, which matched them at every reveal count (docs/baseline.md).
 """
 
 import argparse
@@ -132,13 +135,24 @@ def score(data, model, split, out, *, game_modes=None):
     return recall
 
 
+def precision(device=None):
+    """FP8 on Ada or newer GPUs, BF16 on Ampere, FP32 elsewhere."""
+    import torch
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if dev.type != "cuda":
+        return "fp32"
+    capability = torch.cuda.get_device_capability(dev)
+    return "fp8" if capability >= (8, 9) else "bf16" if capability[0] >= 8 else "fp32"
+
+
 def train(data, cfg, seed, path, *, game_mode=None, device=None):
     from clash_predictor.models.mlp import train_torch
     from clash_predictor.models.optimization import TrainingOptions
     state = path.with_suffix(".train")
     path.parent.mkdir(parents=True, exist_ok=True)
     options = TrainingOptions(masks_per_deck=MASKS, optimizer=cfg["optimizer"], weight_decay=cfg["weight_decay"],
-                              schedule=cfg["schedule"], warmup_steps=cfg["warmup"])
+                              schedule=cfg["schedule"], warmup_steps=cfg["warmup"],
+                              precision=precision(device))
     model = train_torch(data.train, validation_decks=data.val, vocabulary=data.vocab, task="multilabel",
                         embed_dim=cfg["embed"], hidden=tuple(cfg["hidden"]), dropout=cfg["dropout"],
                         lr=cfg["lr"], batch=cfg["batch"], seed=seed, max_epochs=EPOCHS, patience=EPOCHS + 1,

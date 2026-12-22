@@ -15,11 +15,14 @@ could plausibly move it (model size, batch, data, input representation, loss).
 | Schedule | 1,000 warmup updates, then cosine to 1% | constant |
 | Batch | 2,048 | 1,024 |
 | Budget | 46 epochs × 4 masks per deck, about 102M contexts, 49,864 updates, no early stopping | same epochs, 99,544 updates |
-| Fit time, RTX 4070 SUPER | about 2.5 minutes | about 3.2 minutes |
+| Fit time, RTX 4070 SUPER | about 55 seconds with FP8 (originally 2.5 minutes, FP32) | about 3.2 minutes |
 
 ```sh
-python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.003 --schedule cosine --warmup-steps 1000 --batch 2048 --masks-per-deck 4 --max-iter 46 --patience 47 --state v1.train --save v1.pt
+python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.003 --schedule cosine --warmup-steps 1000 --batch 2048 --masks-per-deck 4 --max-iter 46 --patience 47 --precision fp8 --state v1.train --save v1.pt
 ```
+
+FP8 needs an Ada or newer NVIDIA GPU. Use `--precision bf16` on Ampere and
+omit the option elsewhere. The results below were measured with FP32 fits.
 
 The 46-epoch horizon suits about 550,000 training decks. With other data
 sizes, keep roughly 100M training contexts or re-check the budget.
@@ -60,15 +63,33 @@ FP32 Baseline v1 fits (`140.5 s` mean stage fit time, `38.302%` validation,
 | Exact v1, `--precision bf16` | 55.5 s | 2.53× | 0.063233 | 38.315 ± 0.003 | 38.437 ± 0.012 | −0.007 [−0.021, +0.008] |
 | Exact v1, `--precision fp8` | 52.8 s | 2.66× | 0.063242 | 38.314 ± 0.013 | 38.435 ± 0.019 | −0.009 [−0.024, +0.006] |
 | Fast v1 (`B=4096`, `lr=0.005`, 38 ep, mild weights, `bf16`) | 38.0 s | 3.70× | 0.063281 | 38.300 ± 0.032 | 38.437 ± 0.013 | −0.007 [−0.022, +0.009] |
-| **Fast v1 (`B=4096`, `lr=0.006`, 40 ep, mild weights, `fp8`)** | **36.4 s** | **3.86×** | 0.063273 | 38.301 ± 0.009 | **38.449 ± 0.010** | **+0.005** [−0.010, +0.020] |
+| Fast v1 (`B=4096`, `lr=0.006`, 40 ep, mild weights, `fp8`) | 36.4 s | 3.86× | 0.063273 | 38.301 ± 0.009 | 38.449 ± 0.010 | +0.005 [−0.010, +0.020] |
 
-Exact Baseline v1 recipe with `--precision fp8` (2.66× faster, no hyperparameter changes):
+Baseline v1 with `--precision fp8` is the standard for new fits.
 
-```sh
-python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.003 --schedule cosine --warmup-steps 1000 --batch 2048 --masks-per-deck 4 --max-iter 46 --patience 47 --precision fp8 --state v1.train --save v1.pt
-```
+The Fast v1 recipe is for quick screening only, with every arm on the same
+recipe. Do not compare it with v1 fits. Its hidden weights trade recall at
+one to three reveals, where the hybrid uses the model alone, for recall at
+seven. A 22 December rerun with three seeds each gave these validation
+changes against the original FP32 fits, in points, with paired
+owner-clustered 95% intervals:
 
-Fast Baseline v1 recipe (3.86× faster, matching or exceeding test recall; use `--precision bf16 --lr 0.005 --max-iter 38 --patience 39` on Ampere GPUs without FP8):
+| Revealed | Baseline v1, `fp8` | Fast v1, `fp8` | Fast v1, `fp8`, uniform weights |
+| --- | ---: | ---: | ---: |
+| Mean | +0.012 [−0.010, +0.034] | −0.001 [−0.024, +0.022] | −0.033 [−0.056, −0.010] |
+| 1 | −0.004 [−0.026, +0.019] | −0.029 [−0.053, −0.005] | −0.021 [−0.045, +0.002] |
+| 2 | −0.020 [−0.054, +0.013] | −0.067 [−0.103, −0.032] | −0.056 [−0.090, −0.022] |
+| 3 | +0.001 [−0.038, +0.040] | −0.063 [−0.103, −0.022] | −0.024 [−0.064, +0.015] |
+| 4 | +0.023 [−0.024, +0.069] | +0.018 [−0.029, +0.066] | −0.005 [−0.051, +0.042] |
+| 5 | +0.011 [−0.044, +0.067] | −0.017 [−0.075, +0.040] | −0.048 [−0.104, +0.007] |
+| 6 | +0.060 [−0.010, +0.131] | +0.066 [−0.008, +0.139] | −0.018 [−0.090, +0.055] |
+| 7 | +0.015 [−0.052, +0.081] | +0.085 [+0.016, +0.154] | −0.057 [−0.126, +0.011] |
+
+The test fold had already been scored by five studies
+([sealed test](sealed_test.md)), so the small test changes above do not
+rank the variants.
+
+Fast v1, screening only (use `--precision bf16 --lr 0.005 --max-iter 38 --patience 39` on GPUs without FP8):
 
 ```sh
 python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.006 --schedule cosine --warmup-steps 400 --batch 4096 --masks-per-deck 4 --max-iter 40 --patience 41 --hidden-weights 1.35,1.25,1.15,1.05,0.95,0.85,0.7 --precision fp8 --state v1_fast.train --save v1_fast.pt
