@@ -1,0 +1,35 @@
+{
+  "window": "dec17_late",
+  "per_mode": 25000,
+  "k": 1,
+  "z": 2.39398,
+  "comparisons": {
+    "mode input": [
+      "mode-aware MLP",
+      "Baseline v1"
+    ],
+    "same-mode retrieval": [
+      "same mode, any, MLP",
+      "any, MLP"
+    ],
+    "backoff chain": [
+      "chain k=1",
+      "earlier route"
+    ]
+  },
+  "metric": "Mean Recall@H over 1 to 7 reveals, equal weight per mode",
+  "masks": {
+    "seed": 0,
+    "draws": 3
+  },
+  "artifacts": {
+    "experiments/local/baseline/models/e128_h2048-1024_d0.1_lr0.003_b2048_adamw_wd0.01_cosine_w1000_s11.pt": "5d1dce5b47bd52880fa2f3470f7b0888c6523e264d254584dd61a6d9b36681ba",
+    "experiments/local/baseline/models/e128_h2048-1024_d0.1_lr0.003_b2048_adamw_wd0.01_cosine_w1000_s22.pt": "778c6580237972f07dcef19d43264f73fd55c75fc53bcb8f0243c451e6572ceb",
+    "experiments/local/baseline/models/e128_h2048-1024_d0.1_lr0.003_b2048_adamw_wd0.01_cosine_w1000_s33.pt": "f226244475cf1eb0e4b812a1249ceabc22852f88d6e9476de69c100126acfbad",
+    "experiments/local/mode_input/embedding_lr0.003_s11.pt": "f1acda48a23e89170fbac592bf4d5f01079d9aadd5802a27e81b16b209ffd12b",
+    "experiments/local/mode_input/embedding_lr0.003_s22.pt": "ffbef93e397717d584b72b1b581649918f991599671b2b6ba31eda7894a22a24",
+    "experiments/local/mode_input/embedding_lr0.003_s33.pt": "83288c1a3517196a5cbbdb0595cc01997c420b3f613ff7ee25acf2a15170c942",
+    "experiments/local/modes_scale/pool.gz": "0b3feef3f766e741d23f61c62b37cd8e2baf60101d8e480a0636bb6a213800d1",
+    "experiments/sealed/dec17_late.json": "27caff73663fb149b46cabed6b200090e2fe8209a575b99482090bd17d4b0747"
+  }
+}

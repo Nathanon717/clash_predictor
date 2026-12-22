@@ -148,8 +148,12 @@ def prepare(device):
     return out, vocab
 
 
-def evaluate(data, vocab, models, device):
-    """Validation Recall@H by arm, deck and reveal count, averaged over models."""
+def evaluate(data, vocab, arms, device):
+    """Recall@H by arm, deck and reveal count.
+
+    arms(r, cards_and_tower, modes, rungs, matches, nearest) returns one list of
+    score arrays per arm. Recall is averaged over each list, for example over seeds.
+    """
     pool = Pool(data["rows"], data["row_modes"], vocab.size, device)
     candidates = LabelSpace(vocab, "default").torch_candidates(device)
     ties = torch.as_tensor(np.argsort(vocab.tokens), device=device)
@@ -160,35 +164,53 @@ def evaluate(data, vocab, models, device):
         # Every arm depends only on the revealed set, tower and mode, so score each query once.
         queries, inverse = np.unique(np.column_stack((np.sort(x[:, :-1], axis=1), x[:, -1], modes)),
                                      axis=0, return_inverse=True)
-        tops = {}
+        inverse = torch.as_tensor(inverse.ravel(), device=device)
+        tops, missed = {}, []
         size = CHUNK.get(r, 512)
         for s in range(0, len(queries), size):
             q = queries[s:s + size]
             qx, qm = torch.as_tensor(q[:, :-1], device=device), torch.as_tensor(q[:, -1], device=device)
             votes, matches = pool.votes(qx, qm)
             allowed = candidates(qx)
-            rungs, n = votes[:3] * allowed, matches[:3]
-            nearest = votes[3] * allowed / matches[3][:, None]
-
-            def add(name, scores):
-                tops.setdefault(name, []).append(top_cards(scores, 8 - r, ties))
-
-            add("chain, nearest decks last", chain(rungs, n, nearest, KS[0]))
-            for i, model in enumerate(models):
-                p = torch.as_tensor(model.score_contexts(q[:, :-1], game_modes=q[:, -1]), device=device).float()
-                route = {"model": p, "mode": first_match(rungs[1:2], n[1:2], p),
-                         "mode then any": first_match(rungs[1:], n[1:], p)}[EARLIER[r - 1]]
-                add(("MLP alone", i), p)
-                add(("earlier route", i), route)
-                for k in KS:
-                    add((f"chain k={k:g}", i), chain(rungs, n, p, k))
-        inverse = torch.as_tensor(inverse.ravel(), device=device)
+            missed.append(matches[2] == 0)
+            scored = arms(r, q[:, :-1], q[:, -1], votes[:3] * allowed, matches[:3],
+                          votes[3] * allowed / matches[3][:, None])
+            for name, runs in scored.items():
+                tops.setdefault(name, []).append(torch.stack([top_cards(p, 8 - r, ties) for p in runs]))
         for name, parts in tops.items():
-            score = 100 * hits(torch.cat(parts)[inverse], y).cpu().numpy().reshape(decks, -1).mean(axis=1)
-            name, weight = (name[0], 1 / len(models)) if isinstance(name, tuple) else (name, 1)
-            recalls.setdefault(name, np.zeros((decks, 7)))[:, r - 1] += weight * score
-        print(f"  {r} revealed: {len(queries):,} distinct queries, {100 * data[f'missed{r}'].mean():.1f}% missed", flush=True)
+            runs = torch.cat(parts, dim=1)
+            score = 100 * sum(hits(top[inverse], y) for top in runs).cpu().numpy() / len(runs)
+            recalls.setdefault(name, np.empty((decks, 7)))[:, r - 1] = score.reshape(decks, -1).mean(axis=1)
+        share = 100 * torch.cat(missed)[inverse].float().mean().item()
+        print(f"  {r} revealed: {len(queries):,} distinct queries, {share:.1f}% missed", flush=True)
     return recalls
+
+
+def earlier_route(r, rungs, matches, p):
+    return {"model": lambda: p, "mode": lambda: first_match(rungs[1:2], matches[1:2], p),
+            "mode then any": lambda: first_match(rungs[1:], matches[1:], p)}[EARLIER[r - 1]]()
+
+
+def model_scores(models, x, modes, device):
+    return [torch.as_tensor(m.score_contexts(x, game_modes=modes), device=device).float() for m in models]
+
+
+def study_arms(models, device):
+    def arms(r, x, modes, rungs, matches, nearest):
+        ps = model_scores(models, x, modes, device)
+        return {"chain, nearest decks last": [chain(rungs, matches, nearest, KS[0])],
+                "MLP alone": ps, "earlier route": [earlier_route(r, rungs, matches, p) for p in ps],
+                **{f"chain k={k:g}": [chain(rungs, matches, p, k) for p in ps] for k in KS}}
+    return arms
+
+
+def mode_models(vocab, device):
+    from clash_predictor.models.mlp import TorchModel
+    lr = json.loads((MODELS / "summary.json").read_text())["selected_lr"]["embedding"]
+    models = [TorchModel.load(MODELS / f"embedding_lr{lr:g}_s{s}.pt", device=device) for s in SEEDS]
+    if any(m.vocabulary.tokens != vocab.tokens for m in models):
+        raise ValueError("the MLP checkpoints use another vocabulary")
+    return models
 
 
 def cross_fit(recalls, groups):
@@ -204,13 +226,8 @@ def cross_fit(recalls, groups):
 
 
 def compare(device="cuda"):
-    from clash_predictor.models.mlp import TorchModel
     data, vocab = prepare(device)
-    lr = json.loads((MODELS / "summary.json").read_text())["selected_lr"]["embedding"]
-    models = [TorchModel.load(MODELS / f"embedding_lr{lr:g}_s{s}.pt", device=device) for s in SEEDS]
-    if any(m.vocabulary.tokens != vocab.tokens for m in models):
-        raise ValueError("the MLP checkpoints use another vocabulary")
-    recalls = evaluate(data, vocab, models, device)
+    recalls = evaluate(data, vocab, study_arms(mode_models(vocab, device), device), device)
     recalls["chain, k cross-fitted"] = cross_fit(recalls, data["groups"])
     reference, summary = recalls["earlier route"], {}
     print("\nValidation Mean Recall@H %, change from the earlier route with a paired owner-clustered 95% interval")

@@ -30,20 +30,31 @@ a decision rule are written down here. It is then scored once.
 
 ### Decision rule
 
-To be agreed before the first look. Proposed:
+Agreed on 22 December 2026, before the first look.
 
-| Comparison | Candidate | Reference | Earlier test gain |
+| Comparison | Candidate | Reference | Earlier gain |
 |---|---|---|---:|
-| Mode as input | Baseline v1 with the summed 128-dimensional mode embedding | Baseline v1 | +0.36 |
-| Same-mode retrieval | Same-mode-first retrieval, then the model | Pooled retrieval first, then the model | +0.86 |
+| Mode as input | Baseline v1 with the summed 128-dimensional mode embedding | Baseline v1 | +0.36, test |
+| Same-mode retrieval | Same-mode retrieval, then any deck, then the model | Pooled retrieval first, then the model | +0.88, test |
+| Backoff chain | [Chain](backoff_chain.md) with k = 1 | The route mode retrieval chose on validation | +0.49, validation |
 
+The model in the last two comparisons is the mode-aware one. Both arms of
+each comparison average the same three seeds.
+
+- **Sample:** 25,000 battles per mode, those with the lowest keyed hash of
+  their ID. Battles with cards the models do not know are left out and
+  counted, and more than 0.1% of them stops the run.
 - **Metric:** Mean Recall@H over reveal counts 1–7, uniform random reveals,
-  the same contexts for both arms.
-- **Models:** the existing checkpoints and pools, unchanged. No refitting,
-  retuning or route changes after the look.
-- **Confirmed** when the lower bound of the 97.5% paired interval, clustered
-  by player (Bonferroni over two comparisons), is above zero. The point
-  estimate is reported either way.
+  the same contexts for both arms, both modes weighted equally.
+- **Models:** the existing checkpoints and the 10 to 16 December pool,
+  unchanged. Their hashes are in `experiments/sealed/dec17_late_plan.json`.
+  No refitting, retuning or route changes after the look.
+- **Confirmed** when the lower bound of the 98.33% paired interval, clustered
+  by player (Bonferroni over three comparisons), is above zero. The point
+  estimate is reported either way. Splits by mode and reveal count are
+  descriptive.
+- **Once:** `python -m experiments.confirm_dec17 score` needs a clean tree and
+  the frozen plan, and refuses to run after a result exists.
 - One window cannot measure the variation between windows. A confirmed gain
   under about 0.5 points still needs replication on another window before it
   decides anything major.

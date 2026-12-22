@@ -101,7 +101,7 @@ def test_evaluation_uses_mode_and_tower_before_the_model():
         found = [any(set(q[:-1]) <= set(p[:8]) for p in pool.tolist()) for q in x.tolist()]
         data.update({f"x{r}": x, f"y{r}": held[:, r:8], f"missed{r}": ~np.array(found)})
     assert data["missed7"].tolist() == [False, True]
-    scores = study.evaluate(data, VOCAB, [Model(), Model()], "cpu")
+    scores = study.evaluate(data, VOCAB, study.study_arms([Model(), Model()], "cpu"), "cpu")
     last_card = {name: a[:, 6].tolist() for name, a in scores.items()}
     # Only the tower separates I from H in the first deck. The second deck matches nothing.
     assert last_card["chain k=0.001"] == [100, 100]
