@@ -158,7 +158,8 @@ Test recall by revealed cards, with the 2.3M pool:
 | Validation route | 26.32 | 34.93 | 39.71 | 43.02 | 49.13 | 54.87 | 57.79 |
 
 - With three or fewer reveals nearly every context matches, and the model
-  ranks better than raw co-occurrence.
+  ranks better than raw co-occurrence. That lead disappears once retrieval
+  also knows the mode and tower ([backoff chain](backoff_chain.md)).
 - From four reveals onwards retrieval wins clearly where it matches. At seven
   it recovers 85% of last cards, against 57% for the model on the same
   contexts.
@@ -180,8 +181,9 @@ fits exist. `python -m experiments.baseline_hybrid report` reprints the tables.
   The next capacity step, for example 4096/2048 or three layers, may still gain.
 - Every tuned fit was best at its last epoch. A cosine run to twice the
   budget would show whether longer training helps.
-- Retrieval routing ignores tower and recency. Weighting by
-  recency, or blending retrieval and model scores, may beat a hard switch.
+- Retrieval ignores recency, and weighting by it may help. Adding the tower
+  and blending with the model did, on validation
+  ([backoff chain](backoff_chain.md)).
 - The Transformer was not tuned. Compare it with this baseline after its
   own learning-rate search.
 
