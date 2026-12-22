@@ -4,10 +4,11 @@ Where does the MLP help once retrieval runs first, and should it train for
 those cases? It helps almost only where no recorded deck contains all the
 revealed cards. Training on those cases alone made it worse at them.
 
-All numbers are from the scale study's validation fold, 10,000 decks per mode
-([split](baseline.md#data-and-protocol)). No test fold or
-[sealed window](sealed_test.md) was scored, so confirm the gain on a fresh
-window before relying on it.
+Numbers are from the scale study's validation fold, 10,000 decks per mode
+([split](baseline.md#data-and-protocol)), except for one confirmation. The
+k = 1 chain was scored once on the [sealed window](sealed_test.md) of 17
+December, 12:35 to 24:00 UTC. It gained **+0.454** [+0.425, +0.484] over the
+earlier route, 44.233 against 43.778 (98.33% interval).
 
 ## The chain
 
@@ -125,8 +126,10 @@ reports changes from the first checkpoint listed. Results stay in
 
 ## Next
 
-- Agree a decision rule for the k = 1 chain, then score it once on a sealed
-  window. The chain is not in the prediction API until then.
+- Add the chain to the prediction API, which still uses pooled retrieval and
+  has no mode argument.
+- Repeat the confirmation on a later window. The gain is under the 0.5 points
+  the [sealed test rules](sealed_test.md) ask for from a single window.
 - Fit a mode-aware MLP on all decks with square-root weights, three seeds,
   and score it as the last rung. Expect about +0.1 overall.
 - Reduce misses with a larger or fresher pool and

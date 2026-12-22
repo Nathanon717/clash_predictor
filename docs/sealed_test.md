@@ -66,7 +66,26 @@ runs.
 
 | Date | Who | What was scored | Result |
 |---|---|---|---|
-| | | | |
+| 22 December 2026 | Nathan | The three comparisons above, 50,000 battles from 48,300 players, none left out | All three confirmed |
+
+| Mean Recall@H % | Reference | Candidate | Change | 98.33% interval |
+|---|---:|---:|---:|---:|
+| Mode as input | 38.423 | 38.936 | +0.513 | [+0.483, +0.544] |
+| Same-mode retrieval | 42.844 | 43.487 | +0.643 | [+0.605, +0.680] |
+| Backoff chain | 43.778 | 44.233 | +0.454 | [+0.425, +0.484] |
+
+By mode, descriptive only:
+
+| Change, points | Ranked | Trophy Road |
+|---|---:|---:|
+| Mode as input | +0.497 | +0.530 |
+| Same-mode retrieval | +0.296 | +0.989 |
+| Backoff chain | +0.568 | +0.341 |
+
+The intervals cover the choice of players, not other time windows or new
+training runs. The full output is `experiments/sealed/dec17_late_result.json`.
+The window has now been seen, so anything designed after this look needs a
+newer one.
 
 ## `leagues_dec21`
 
