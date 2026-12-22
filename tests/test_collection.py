@@ -191,8 +191,8 @@ def test_failure_preserves_existing(cli, api, tmp_path, monkeypatch, response, m
         monkeypatch.setattr(collection.time, "monotonic", lambda: now[0])
 
         class ControlledClient(collection.BattleLogClient):
-            def __init__(self, deadline, headers):
-                super().__init__(deadline, headers)
+            def __init__(self, *args):
+                super().__init__(*args)
                 self.stopped.wait = self.advance
 
             def advance(self, delay):
@@ -762,7 +762,7 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert good["battle_time"] == "2026-12-15T00:00:00.000Z"
     assert good["collected_at"] == day_two
     assert good["log"] == {"size": 4, "oldest": "2026-12-15T00:00:00.000Z",
-                           "newest": "2026-12-15T00:00:00.000Z"}
+                           "newest": "2026-12-15T00:00:00.000Z", "side": "opponent"}
     assert all(row["log"] == good["log"] for row in rows)
     assert good["opponent"]["tag"] == "#AAA"
     assert good["player"]["startingTrophies"] == 6000
@@ -1093,13 +1093,24 @@ def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
 @pytest.mark.parametrize("cut", ["before_checkpoint", "after_checkpoint", "in_flight"])
 def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, cut):
     install, calls = api
+    monkeypatch.setattr(collection, "COMMIT_LOGS", 1)
     fixed = "2026-12-15T12:00:00.000Z"
     monkeypatch.setattr(collection, "utc_now", lambda: fixed)
     monkeypatch.setattr(population, "utc_now", lambda: fixed)
+    saved_bbb = threading.Event()
+    saved_bbb.set()
+
+    def after_bbb():
+        assert saved_bbb.wait(timeout=5)
+        return Response(payload=[battle("#DDD"), battle("#EEE")])
+
     logs = {
         "#AAA": Response(payload=[battle("#BBB"), battle("#CCC")]),
         "#BBB": Response(payload=[battle("#DDD"), battle("#CCC"), battle("#OTHER", arena="Other")]),
-        "#CCC": Response(payload=[battle("#DDD"), battle("#EEE")]),
+        "#CCC": after_bbb,
+        # With two workers these may be fetched before the interrupt.
+        "#DDD": Response(payload=[]),
+        "#OTHER": Response(payload=[]),
     }
     install(logs)
     complete = tmp_path / "complete.gz"
@@ -1123,6 +1134,8 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
                 if result[0] == ("#BBB" if cut == "after_checkpoint" else "#CCC"):
                     raise KeyboardInterrupt
                 yield result
+                if result[0] == "#BBB":
+                    saved_bbb.set()
 
     path = tmp_path / "resumed.gz"
     with monkeypatch.context() as interrupt:
@@ -1130,6 +1143,8 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
             interrupt.setattr(collection.CrawlProgress, "consume", before_commit)
         else:
             interrupt.setattr(collection, "_battle_logs", during_batch)
+            if cut == "in_flight":
+                saved_bbb.clear()
         workers = "2" if cut == "in_flight" else "1"
         code, stopped = cli(path, *options, "--workers", workers)
     assert code == 130 and stopped["status"] == "interrupted"
@@ -1143,12 +1158,17 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
     monkeypatch.setattr(population, "utc_now", lambda: "2026-12-19T12:00:00Z")
     code, resumed = cli(path, "--resume")
     assert code == 0
-    assert [tag for tag, _, _ in calls[requests_before_resume:]] == (
-        ["#CCC"] if cut == "in_flight" else ["#BBB", "#CCC"]
-    )
+    replayed = [tag for tag, _, _ in calls[requests_before_resume:]]
+    if cut == "in_flight":
+        assert "#CCC" in replayed and not {"#AAA", "#BBB"} & set(replayed)
+    else:
+        assert replayed == ["#BBB", "#CCC"]
     assert dataset.load_dataset(resumed["source_path"]) == dataset.load_dataset(expected["source_path"])
     assert dataset.load_dataset(path) == dataset.load_dataset(complete)
-    for field in ("accepted", "requests", "player_outcomes", "battles_skipped_dup",
+    if cut != "in_flight":
+        assert resumed["requests"] == expected["requests"]
+        assert resumed["player_outcomes"] == expected["player_outcomes"]
+    for field in ("accepted", "battles_skipped_dup",
                   "rejection_reasons", "population_filters", "population_coverage",
                   "catalogue_coverage", "projection_exclusions"):
         assert resumed[field] == expected[field]
@@ -1448,6 +1468,7 @@ class Session:
 
 catalogue.requests.get = offline
 collection.requests.Session = Session
+collection.COMMIT_LOGS = 1
 normal = collection.CrawlProgress.consume
 
 def crash(self, owner, outcome, battles, **kwargs):
@@ -1512,3 +1533,134 @@ def test_extend_keeps_a_pinned_baseline_on_the_pinned_vocabulary(cli, api, monke
     _, meta = dataset.load_dataset(path, with_meta=True)
     assert meta["vocab_hash"] == vocab_hash
     assert meta["mapping"]["variant_policy"] == "legacy"
+
+
+def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, tmp_path):
+    install, calls = api
+    monkeypatch.setattr(collection, "COMMIT_INTERVAL_S", 1000)
+    install({f"#P{n}": Response(payload=[battle(f"#P{n + 1}")]) for n in range(1, 8)}
+            | {"#AAA": Response(payload=[battle("#P1")])})
+    normal = collection._battle_logs
+
+    def interrupted(*args, **kwargs):
+        with collection.closing(normal(*args, **kwargs)) as results:
+            for result in results:
+                if result[0] == "#P4":
+                    raise KeyboardInterrupt
+                yield result
+
+    path = tmp_path / "decks.gz"
+    with monkeypatch.context() as interrupt:
+        interrupt.setattr(collection, "_battle_logs", interrupted)
+        code, stopped = cli(path, "--target", "6", "--workers", "1")
+    assert code == 130 and stopped["accepted"] == 4
+    before = len(calls)
+    code, resumed = cli(path, "--resume", "--workers", "2")
+    assert code == 0 and resumed["accepted"] == 6
+    assert calls[before][0] == "#P4"
+    assert len({row["id"] for row in dataset.load_dataset(path)}) == 6
+
+
+def test_stuck_log_does_not_stop_the_crawl(cli, api, tmp_path):
+    install, calls = api
+    release = threading.Event()
+    chain = 12  # more logs than two workers ever keep in flight
+
+    def stuck():
+        # Released only by a log that needs every earlier link to be processed.
+        assert release.wait(timeout=5)
+        return Response(payload=[battle("#END")])
+
+    def last():
+        release.set()
+        return Response(payload=[])
+
+    install({"#AAA": Response(payload=[battle("#STUCK"), battle("#P0")]), "#STUCK": stuck,
+             "#END": Response(payload=[]), f"#P{chain}": last}
+            | {f"#P{n}": Response(payload=[battle(f"#P{n + 1}")]) for n in range(chain)})
+    code, stats = cli(tmp_path / "decks.gz", "--target", str(chain + 3), "--workers", "2")
+    assert code == 0 and stats["accepted"] == chain + 3
+
+
+def test_concurrency_grows_when_healthy_and_yields_under_pressure():
+    level = collection.Concurrency(32)
+
+    def window(outcome, latency, now):
+        for _ in range(4 * level.limit):
+            level.record(outcome, latency, now)
+
+    assert level.limit == collection.STARTING_CONCURRENCY
+    for _ in range(20):
+        window("answered", 0.4, 0)
+    assert level.limit == 32
+    window("answered", 1.0, 0)
+    assert level.limit == 24
+    window("server_error", 0.4, 0)
+    assert level.limit == 18
+    # Requests in flight during a cut are throttled too, but cut the limit once.
+    for _ in range(5):
+        level.record("throttled", 0.1, 100)
+    assert level.limit == 9
+    window("answered", 0.4, 110)
+    assert level.limit == 9
+    window("answered", 0.4, 100 + collection.THROTTLE_HOLD_S)
+    assert level.limit == 11
+    assert collection.Concurrency(1).limit == 1
+
+
+def test_requests_never_exceed_the_limit():
+    client = collection.BattleLogClient(None, {}, 2)
+    running, most, lock = 0, 0, threading.Lock()
+
+    class Session:
+        def get(self, url, *, headers, timeout):
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            threading.Event().wait(0.01)
+            with lock:
+                running -= 1
+            return Response(payload=[])
+
+    threads = [threading.Thread(target=client.fetch, args=("#AAA", Session())) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert most == 2 and client.active == 0 and client.requests == 8
+
+
+def test_each_player_is_saved_once_per_battle_from_either_log(cli, api, tmp_path):
+    install, _ = api
+
+    def fight(owner, opponent, stamp):
+        side = {"cards": [{"name": c} for c in CARDS], "supportCards": [{"name": TOWER}]}
+        value = battle(opponent, stamp=stamp)
+        value["team"] = [{"tag": owner, "crowns": 3, **deepcopy(side)}]
+        value["opponent"] = [{"tag": opponent, "crowns": 1, **deepcopy(side)}]
+        return value
+
+    later = "20261215T010000.000Z"
+    # The first battle is in both logs; the second only in #BBB's.
+    install({
+        "#AAA": Response(payload=[fight("#AAA", "#BBB", STAMP)]),
+        "#BBB": Response(payload=[fight("#BBB", "#AAA", STAMP), fight("#BBB", "#CCC", later)]),
+        "#CCC": Response(payload=[fight("#CCC", "#BBB", later)]),
+    })
+    path = tmp_path / "decks.gz"
+    code, stats = cli(path, "--target", "10", "--workers", "1")
+    assert code == 1 and stats["status"] == "exhausted"
+    assert stats["accepted"] == 4 and stats["battles_skipped_dup"] == 4
+    rows = [row for row in dataset.load_dataset(stats["source_path"])]
+    assert Counter(row["id"] for row in rows) == {
+        f"#AAA_{STAMP}": 1, f"#BBB_{STAMP}": 1, f"#BBB_{later}": 1, f"#CCC_{later}": 1}
+    by_id = {row["id"]: row for row in rows}
+    owner = by_id[f"#AAA_{STAMP}"]
+    assert owner["log"]["side"] == "owner" and owner["result"] == "win"
+    assert (owner["player"]["tag"], owner["opponent"]["tag"]) == ("#AAA", "#BBB")
+    assert by_id[f"#BBB_{STAMP}"]["log"]["side"] == "opponent"
+    assert by_id[f"#BBB_{STAMP}"]["result"] == "loss"
+
+    code, again = cli(path, "--extend", "--target", "10", "--workers", "1")
+    assert again["accepted"] == 0

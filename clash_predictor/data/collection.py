@@ -13,7 +13,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from queue import Empty, Queue
-from threading import Event, Lock, Thread, local
+from statistics import median
+from threading import Condition, Event, Lock, Thread, local
 from uuid import uuid4
 
 import requests
@@ -46,6 +47,15 @@ STARTING_PLAYERS = 3
 RESEED_INTERVAL = 8
 DRY_LIMIT = 80
 LEADERBOARD_SCOPES = ("global", "countries")
+# A crawl starts with this many parallel requests and adapts up to --workers.
+STARTING_CONCURRENCY = 8
+DEFAULT_WORKERS = 32
+THROTTLE_HOLD_S = 60
+# Finished logs are committed together, whichever limit comes first.
+COMMIT_LOGS = 25
+COMMIT_INTERVAL_S = 1
+# Counting a queue of millions of players is slow, so progress lines are spaced out.
+PROGRESS_INTERVAL_S = 5
 
 
 def _retry_after(response):
@@ -61,13 +71,67 @@ def _retry_after(response):
     return 0
 
 
+class Concurrency:
+    """How many requests may run at once, adapted to how the API responds.
+
+    Grows by a quarter per window of responses while latency stays near the best
+    seen. Shrinks when latency doubles or a tenth of a window fails, though never
+    below the starting level, and halves on a throttled response, which also
+    pauses growth. The caller holds the client's lock around every method.
+    """
+
+    def __init__(self, maximum):
+        self.maximum = maximum
+        self.floor = self.limit = min(STARTING_CONCURRENCY, maximum)
+        self.baseline = None
+        self.hold_until = self.cut_until = 0
+        self._restart()
+
+    def _restart(self):
+        self.latencies = []
+        self.failures = 0
+
+    def record(self, outcome, latency, now):
+        if outcome == "throttled":
+            # Requests already in flight when the limit was cut can be throttled too.
+            if now >= self.cut_until:
+                self.limit = max(1, self.limit // 2)
+                self.cut_until = now + 5
+            self.hold_until = now + THROTTLE_HOLD_S
+            self._restart()
+            return
+        if outcome in {"server_error", "transport_error"}:
+            self.failures += 1
+        else:
+            self.latencies.append(latency)
+        samples = len(self.latencies) + self.failures
+        if samples < 4 * self.limit:
+            return
+        failing = self.failures * 10 > samples
+        typical = median(self.latencies) if self.latencies else None
+        if typical is not None:
+            self.baseline = typical if self.baseline is None else min(self.baseline, typical)
+        if failing or typical > 2 * self.baseline:
+            if self.limit > self.floor:
+                self.limit = max(self.floor, self.limit * 3 // 4)
+            elif not failing:
+                # The API is slower even at the starting level, so measure from here.
+                self.baseline = typical
+        elif now >= self.hold_until:
+            self.limit = min(self.maximum, self.limit + max(1, self.limit // 4))
+        self._restart()
+
+
 class BattleLogClient:
-    def __init__(self, deadline, headers):
+    def __init__(self, deadline, headers, max_workers=STARTING_CONCURRENCY):
         self.deadline = deadline
         self.headers = headers
         self.stopped = Event()
         self.authentication_failed = Event()
         self.lock = Lock()
+        self.slot_free = Condition(self.lock)
+        self.concurrency = Concurrency(max_workers)
+        self.active = 0
         self.throttled_until = 0
         self.requests = self.retries = 0
         self.errors = Counter()
@@ -81,6 +145,17 @@ class BattleLogClient:
     def remaining(self):
         return None if self.deadline is None else max(0, self.deadline - time.monotonic())
 
+    def window(self):
+        """Logs to keep in flight: one per running request plus spares for idle workers."""
+        with self.lock:
+            return 2 * self.concurrency.limit - 1
+
+    def _end_request(self, outcome, latency):
+        with self.lock:
+            self.active -= 1
+            self.concurrency.record(outcome, latency, time.monotonic())
+            self.slot_free.notify_all()
+
     def _begin_request(self, ready_at, retry):
         while True:
             with self.lock:
@@ -88,7 +163,11 @@ class BattleLogClient:
                 if self.stopped.is_set() or self.authentication_failed.is_set() or remaining == 0:
                     return None
                 delay = max(ready_at, self.throttled_until) - time.monotonic()
+                if delay <= 0 and self.active >= self.concurrency.limit:
+                    self.slot_free.wait(0.25 if remaining is None else min(0.25, remaining))
+                    continue
                 if delay <= 0:
+                    self.active += 1
                     self.requests += 1
                     self.retries += retry
                     if getattr(self.measured, "counts", None) is not None:
@@ -112,12 +191,18 @@ class BattleLogClient:
                 return "cancelled", None
             delay = 1.5 * (attempt + 1)
             retryable = True
+            started = time.monotonic()
+            outcome = "transport_error"
             try:
                 response = session.get(f"{API_BASE}{path}", headers=self.headers, timeout=timeout)
-            except requests.RequestException:
-                outcome = "transport_error"
-            else:
                 status = response.status_code
+                outcome = ("throttled" if status == 429 else
+                           "server_error" if 500 <= status < 600 else "answered")
+            except requests.RequestException:
+                pass
+            finally:
+                self._end_request(outcome, time.monotonic() - started)
+            if outcome != "transport_error":
                 if status == 200:
                     try:
                         rows = response.json()
@@ -165,6 +250,7 @@ class BattleLogClient:
     def stop(self):
         with self.lock:
             self.stopped.set()
+            self.slot_free.notify_all()
 
 
 def _fetch_logs(client, jobs, results):
@@ -185,6 +271,11 @@ def _fetch_logs(client, jobs, results):
 
 
 def _battle_logs(frontier, client, max_workers, refill):
+    """Yield logs as they arrive while others are still downloading.
+
+    Order is only predictable with one worker. Waiting for the oldest request would
+    let a single log in a long retry stop the whole crawl.
+    """
     jobs, results = Queue(), Queue()
     workers = [
         Thread(target=_fetch_logs, args=(client, jobs, results), daemon=True)
@@ -192,39 +283,43 @@ def _battle_logs(frontier, client, max_workers, refill):
     ]
     for worker in workers:
         worker.start()
+    in_flight = 0
+
+    def dispatch(tag):
+        nonlocal in_flight
+        in_flight += 1
+        jobs.put(tag)
+
+    def halted():
+        return client.remaining() == 0 or client.authentication_failed.is_set()
+
     try:
-        while client.remaining() != 0 and not client.authentication_failed.is_set():
-            tags = frontier.pending()
-            if not tags:
-                if not refill() or client.authentication_failed.is_set() or client.remaining() == 0:
+        for tag in frontier.pending():
+            dispatch(tag)
+        while not halted():
+            while in_flight < client.window():
+                # Logs still in flight may refill an empty frontier without a reseed.
+                if in_flight and not frontier:
+                    break
+                if not refill() or halted():
                     return
-                for _ in range(max_workers):
-                    tag = frontier.pop()
-                    if tag is None:
-                        break
-                    tags.append(tag)
-                if not tags:
-                    return
-                frontier.db.commit()
-            for tag in tags:
-                jobs.put(tag)
-            buffered = {}
-            for tag in tags:
-                while tag not in buffered:
-                    remaining = client.remaining()
-                    if remaining == 0 or client.authentication_failed.is_set():
-                        return
-                    try:
-                        result = results.get(timeout=0.25 if remaining is None else min(0.25, remaining))
-                    except Empty:
-                        continue
-                    buffered[result[0]] = result
-                if client.remaining() == 0 or client.authentication_failed.is_set():
-                    return
-                result = buffered.pop(tag)
-                if isinstance(result[1], Exception):
-                    raise result[1]
-                yield result
+                tag = frontier.pop()
+                if tag is None:
+                    break
+                dispatch(tag)
+            if not in_flight:
+                return
+            remaining = client.remaining()
+            try:
+                result = results.get(timeout=0.25 if remaining is None else min(0.25, remaining))
+            except Empty:
+                continue
+            if halted():
+                return
+            in_flight -= 1
+            if isinstance(result[1], Exception):
+                raise result[1]
+            yield result
     finally:
         client.stop()
         for _ in workers:
@@ -650,10 +745,43 @@ class CrawlProgress:
                 self.coverage.record(fields)
                 accepted += 1
 
+        if not diagnostic:
+            accepted += self._keep_owner_decks(battles, collected_at, log)
         report = coverage.report()
         self.pool.record(owner, outcome, report, sample, eligible, latest_activity)
         return {"sample": sample, "eligible": eligible, "accepted": accepted,
                 "selection_rejections": dict(rejection_counts), "owner_coverage": report}
+
+    def _keep_owner_decks(self, battles, collected_at, log):
+        """Save the log owner's deck from each battle not already seen in the opponent's log.
+
+        An ID names one player in one battle, so either player's log yields the same one.
+        Rejection counts stay per battle and come from the opponent's side.
+        """
+        accepted = 0
+        for battle in battles or ():
+            if self.work.accepted >= self.target:
+                break
+            try:
+                identity = _identity(battle)
+                if identity is None or not identity[1] or battle["team"][0].get("cards") is None:
+                    continue
+                opposing_tag, tag, _, battle_time = identity
+                observation_id = f"{tag}_{battle['battleTime']}"
+                if self.work.has_id(observation_id):
+                    self.duplicates += 1
+                    continue
+                observation = build_observation(battle, observation_id, tag, opposing_tag,
+                                                battle_time, collected_at, log, side="owner")
+            except ValueError:
+                continue
+            fields = population.BattleFields(observation)
+            if self.selection.rejection(fields):
+                continue
+            self.work.append(observation)
+            self.coverage.record(fields)
+            accepted += 1
+        return accepted
 
     def crawl(self, client, discovery, starting_tags, max_workers, print_every, diagnostic,
               checkpoint):
@@ -683,11 +811,16 @@ class CrawlProgress:
             client.stop()
             return
 
+        # Between logs every change is consistent, so an interrupt can keep it.
+        between_logs = True
+
         def replenish():
+            nonlocal between_logs
             if self.automatic:
                 due = self.dry - self.last_reseed >= RESEED_INTERVAL
                 if due or not self.frontier or discovery.pending:
                     self.last_reseed = self.dry
+                    between_logs = False
                     while discovery.requests < DISCOVERY_REQUESTS or discovery.pending:
                         result = discovery.probe(DISCOVERY_REQUESTS, "reseed")
                         if result is None:
@@ -699,31 +832,44 @@ class CrawlProgress:
                         discovery.finish(probe, counts)
                         if self.frontier or self.work.accepted >= self.target:
                             break
+                    between_logs = True
             return self.work.accepted < self.target
 
         manual_starts = set() if self.automatic else set(starting_tags)
         initial = self.work.accepted
+        printed_at = started
         next_progress = (initial // print_every + 1) * print_every if print_every else 0
-        with closing(_battle_logs(self.frontier, client, max_workers, replenish)) as logs:
-            for tag, outcome, battles, counts in logs:
-                result = self.consume(tag, outcome, battles)
-                if tag in manual_starts:
-                    self.start_yield[tag] = {"outcome": outcome, **result}
-                if result["accepted"]:
-                    self.dry = self.last_reseed = 0
-                else:
-                    self.dry += 1
-                self.frontier.complete(tag)
-                checkpoint(counts, outcome)
-                if print_every and self.work.accepted >= next_progress:
-                    elapsed = max(time.monotonic() - started, 0.001)
-                    print(f"{self.work.accepted:,}/{self.target:,} collected, "
-                          f"{self.target - self.work.accepted:,} remaining, "
-                          f"{(self.work.accepted - initial) / elapsed:,.1f}/s, "
-                          f"{len(self.frontier):,} queued", file=sys.stderr, flush=True)
-                    next_progress = (self.work.accepted // print_every + 1) * print_every
-                if self.work.accepted >= self.target or self.automatic and self.dry >= DRY_LIMIT:
-                    break
+        try:
+            with closing(_battle_logs(self.frontier, client, max_workers, replenish)) as logs:
+                for tag, outcome, battles, counts in logs:
+                    between_logs = False
+                    result = self.consume(tag, outcome, battles)
+                    if tag in manual_starts:
+                        self.start_yield[tag] = {"outcome": outcome, **result}
+                    if result["accepted"]:
+                        self.dry = self.last_reseed = 0
+                    else:
+                        self.dry += 1
+                    self.frontier.complete(tag)
+                    checkpoint(counts, outcome, batch=True)
+                    between_logs = True
+                    if (print_every and self.work.accepted >= next_progress
+                            and time.monotonic() - printed_at >= PROGRESS_INTERVAL_S):
+                        printed_at = time.monotonic()
+                        elapsed = max(time.monotonic() - started, 0.001)
+                        print(f"{self.work.accepted:,}/{self.target:,} collected, "
+                              f"{self.target - self.work.accepted:,} remaining, "
+                              f"{(self.work.accepted - initial) / elapsed:,.1f}/s, "
+                              f"{len(self.frontier):,} queued, "
+                              f"{client.concurrency.limit} parallel", file=sys.stderr, flush=True)
+                        next_progress = (self.work.accepted // print_every + 1) * print_every
+                    if self.work.accepted >= self.target or self.automatic and self.dry >= DRY_LIMIT:
+                        break
+        except KeyboardInterrupt:
+            if between_logs:
+                checkpoint()
+            raise
+        checkpoint()
 
 
 def crawl(seed, target, existing_ids=None, arena=None, max_workers=8,
@@ -777,10 +923,18 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
     elapsed = saved.get("elapsed_s", 0)
     status = "target_reached"
 
-    def checkpoint(counts=None, outcome=None):
+    unsaved, saved_at = 0, None
+
+    def checkpoint(counts=None, outcome=None, *, batch=False):
+        """Commit the crawl so far; with ``batch``, only once enough logs or time have passed."""
+        nonlocal unsaved, saved_at
         committed_counts.update(counts or {})
         if outcome:
             committed_outcomes[outcome] += 1
+        unsaved += 1
+        if (batch and saved_at is not None and unsaved < COMMIT_LOGS
+                and time.monotonic() - saved_at < COMMIT_INTERVAL_S):
+            return
         work.update_seed_entries(pool.entries, pool.changed)
         work.put("checkpoint", {
             "starting_tags": starting_tags, "pool_now": pool.now, "pool_order": list(pool.entries),
@@ -792,6 +946,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         })
         work.db.commit()
         pool.changed.clear()
+        unsaved, saved_at = 0, time.monotonic()
 
     if deadline is not None and time.monotonic() >= deadline:
         status = "timeout"
@@ -808,7 +963,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
             status = "api_failure"
         else:
             headers = {"Authorization": f"Bearer {key}"}
-            client = BattleLogClient(deadline, headers)
+            client = BattleLogClient(deadline, headers, max_workers)
             if catalogue["status"] == "not_checked":
                 remaining = client.remaining()
                 catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
@@ -944,7 +1099,8 @@ def add_arguments(ap):
                       help="add observations to --out, skipping IDs already in it")
     mode.add_argument("--resume", action="store_true", help="continue saved work for --out")
     mode.add_argument("--replace", action="store_true", help="allow replacing an existing --out")
-    ap.add_argument("--workers", type=_positive_int, help="parallel log requests (default: 8)")
+    ap.add_argument("--workers", type=_positive_int, help="most parallel log requests; a crawl starts at "
+                         f"{STARTING_CONCURRENCY} and adapts (default: {DEFAULT_WORKERS})")
     ap.add_argument("--leaderboard", choices=LEADERBOARD_SCOPES,
                     help="read only Path of Legends leaderboard players' logs, never their opponents': "
                          "the global top 1000, or that plus every country's top 1000")
@@ -1004,7 +1160,7 @@ def _population_policy(settings):
 def _resume_options(args, config):
     if config is None or config.get("complete"):
         raise ValueError("no unfinished collection for this output")
-    for option in ("target", "workers", "dedupe"):
+    for option in ("target", "dedupe"):
         supplied = getattr(args, option)
         if supplied is not None and supplied != config[option]:
             raise ValueError(f"--{option} differs from the saved run")
@@ -1140,7 +1296,7 @@ def _start_run(work, path, args, selection, previous):
                 work, path, selection, previous, digest)
         config = {
             "run_id": uuid4().hex, "seed": args.seed, "target": 50000 if args.target is None else args.target,
-            "workers": args.workers or 8, "dedupe": bool(args.dedupe), "selection": selection.settings,
+            "workers": args.workers or DEFAULT_WORKERS, "dedupe": bool(args.dedupe), "selection": selection.settings,
             "baseline_digest": digest, "existing": count, "history": history, "warnings": warnings,
             "collected_at": utc_now(), "source_schema": SOURCE_SCHEMA, "baseline_projection": projection,
             "leaderboard": leaderboard,
@@ -1299,6 +1455,10 @@ def run(args):
                         or config.get("vocab_hash", vocab_hash) != vocab_hash):
                     raise ValueError("saved run uses a different source schema or training vocabulary")
                 _check_destination(path, config)
+                if args.workers and args.workers != config["workers"]:
+                    config["workers"] = args.workers
+                    with db:
+                        work.put("run", config)
             else:
                 config = _start_run(work, path, args, selection, previous)
             try:

@@ -54,8 +54,11 @@ def _result(player, opponent):
 
 
 def build_observation(battle, observation_id, player_tag, opponent_tag, battle_time, collected_at,
-                      log=None):
+                      log=None, side="opponent"):
+    """One player's deck in a battle; ``side`` says whether they own the fetched log."""
     player, opponent = battle["opponent"][0], battle["team"][0]
+    if side == "owner":
+        player, opponent = opponent, player
     arena = _optional_object(battle.get("arena"), "malformed_arena")
     if arena["name"] is not None and not isinstance(arena["name"], str):
         raise ValueError("malformed_arena")
@@ -80,8 +83,9 @@ def build_observation(battle, observation_id, player_tag, opponent_tag, battle_t
         "cards": cards,
         "support_cards": _items(support, "malformed_support") if support is not None else None,
         # The fetched log this battle came from: how many battles it held and the
-        # times they spanned, so inclusion in a log can be modelled later.
-        **({"log": log} if log is not None else {}),
+        # times they spanned, so inclusion in a log can be modelled later. ``side``
+        # is "owner" for the log owner's own deck, else "opponent".
+        **({"log": {**log, "side": side}} if log is not None else {}),
     }
 
 

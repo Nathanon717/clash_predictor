@@ -40,6 +40,9 @@ def standard_level(card):
 def rows(db):
     for (payload,) in db.execute("select payload from observations order by seq"):
         o = json.loads(payload)
+        if (o.get("log") or {}).get("side") == "owner":
+            # A saved owner deck replaces the mirrored row that the in_log label needs.
+            raise ValueError("this study needs a crawl that kept only opponents' decks")
         stamp = o["battle_time"]
         if SEALED[0] <= stamp < SEALED[1]:
             continue

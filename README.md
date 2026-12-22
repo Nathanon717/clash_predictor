@@ -273,6 +273,9 @@ python collect.py --out controlled.json.gz --target 500 --seed "#TAG1" --seed "#
 Repeat `--seed` to supply all starting tags explicitly and disable automatic
 probing and reseeding. The crawler still visits opponents discovered in their
 logs. Use one worker for a predictable traversal order in controlled replays.
+A crawl starts at 8 parallel requests and adapts up to `--workers` (default 32).
+It grows while responses stay fast, shrinks when latency doubles or requests
+fail, and halves on a throttled response, then waits a minute before growing.
 Both diagnostic commands check credentials, catalogue freshness, and candidate
 logs without writing a dataset. They can refresh the local catalogue and seed
 pool. Exit codes are 0 when an eligible log is found, 1 when no suitable log is
@@ -305,6 +308,11 @@ dry is retried after the others until it reaches the round's goal. Rerun the
 command to resume after Ctrl+C. `python crawl_leagues.py status` prints the
 per-league totals, and `python crawl_leagues.py stop` ends the crawl once the
 current round completes (`stop --cancel` withdraws the request).
+
+Each battle can give two observations: the opponent's deck and the log owner's.
+An ID combines a player with a battle time, so reading both players' logs still
+saves each player once per battle. A log holds many battles by its owner, so
+owners' decks repeat more than opponents' do.
 
 `--target` counts structurally valid observations in the requested population,
 including decks with unfamiliar cards, towers, or variants. The training gzip
@@ -343,7 +351,8 @@ Both commands resume the run saved for that output. The SQLite state in
 `.collection/` beside the output keeps accepted rows, discovered players,
 unfinished logs, original filters with their resolved UTC dates, seed
 decisions and the catalogue snapshot. Resume inherits the target, seed
-settings, worker count and deduplication policy. `--max-time` sets the crawl
+settings, worker count and deduplication policy. Pass `--workers` with
+`--resume` to change the worker count. `--max-time` sets the crawl
 cap for this invocation. Keep the state directory and referenced catalogue
 snapshot until the output has been published successfully. An exhausted
 frontier ends the run. Use `--extend` for another crawl after completion.
@@ -355,8 +364,9 @@ Use the first command after an interruption or a timeout. After the run is
 finished, the extension example requests 10,000 additional observations.
 For a filtered dataset, repeat the original population filters on extension.
 
-The collector checkpoints each processed log. Resume refetches dispatched
-logs whose checkpoint did not commit, and those logs may have rotated
+The collector commits finished logs every 25 logs or every second. Ctrl+C
+usually keeps all of them, and a killed process loses at most that batch. Resume
+refetches dispatched logs that did not commit, and those logs may have rotated
 since the previous attempt. Committed rows and their counters are retained.
 Request totals include committed work from prior attempts and activity in
 the current invocation. An interrupted or failed gzip export can be retried
@@ -365,9 +375,10 @@ throughput and queued players. The final JSON records the stop reason.
 
 The reported `source_path` points into an `observations/` directory beside
 the output gzip. Source files are gzip JSONL with a leading metadata row
-identifying the schema and catalogue snapshot. The observed deck owner comes
-from the battle log's `opponent` side, and the opposing player comes from its
-`team` side. Battle time comes from `battleTime` and collection time is the
+identifying the schema and catalogue snapshot. `player` is the observed deck's
+owner and `opponent` the player they faced. `log.side` is `owner` when the deck
+belongs to the player whose log was read, and `opponent` otherwise. Older source
+files hold only opponents' decks and lack the field. Battle time comes from `battleTime` and collection time is the
 local receive-and-process time, both in UTC. Arena, game mode, league, trophies
 and trophy changes come from battle and participant fields. The result is
 computed from crowns when both counts are available, and any API-supplied
