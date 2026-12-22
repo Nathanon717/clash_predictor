@@ -107,8 +107,8 @@ def add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--micro-batch", type=int, help="split optimizer batches to limit activation memory")
     sp.add_argument("--val-batch", type=int, default=4096, help="maximum validation contexts per forward")
     sp.add_argument("--masks-per-deck", default="1", help="independent multilabel passes per epoch")
-    sp.add_argument("--precision", choices=("fp32", "bf16"), default="fp32",
-                    help="bf16 uses CUDA autocast for training only")
+    sp.add_argument("--precision", choices=("fp32", "bf16", "fp8"), default="fp32",
+                    help="bf16/fp8 use low-precision CUDA compute for training only (fp8 requires sm_89+)")
     sp.add_argument("--deterministic", action="store_true", help="require deterministic Torch algorithms")
     sp.add_argument("--embed", default="64", help="MLP embed dim / transformer d_model")
     sp.add_argument("--heads", help="transformer attention heads (default 4)")

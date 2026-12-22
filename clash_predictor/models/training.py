@@ -13,6 +13,7 @@ from clash_predictor.data.encoding import training_inputs
 from clash_predictor.data.task import EVAL_DRAWS, EVAL_SEED, task_settings
 from .base import MODEL_VERSION, _target_support, positive_int
 from .batches import Validation, forward_batch, training_batches
+from .fast_mlp import FastMLPTrainer, can_use_fast_mlp
 from .optimization import TrainingOptions, seed_stage, training_runtime
 from .recovery import Recovery
 
@@ -96,6 +97,9 @@ def _loss(logits, candidates, y):
     return (losses.sum(1) / candidates.sum(1)).mean()
 
 
+_DEFAULT_LOSS = _loss
+
+
 def _train_epoch(net, optimizer, batches, candidates, options, lr, step, steps, dev):
     net.train()
     params = [p for p in net.parameters() if p.requires_grad]
@@ -104,7 +108,7 @@ def _train_epoch(net, optimizer, batches, candidates, options, lr, step, steps, 
     n = 0
     start = time.perf_counter()
     first_lr = options.learning_rate(lr, step + 1, steps)
-    amp = torch.autocast(dev.type, dtype=torch.bfloat16) if options.precision == "bf16" else nullcontext()
+    amp = torch.autocast(dev.type, dtype=torch.bfloat16) if options.precision in ("bf16", "fp8") else nullcontext()
     for x, y in batches:
         step += 1
         rate = options.learning_rate(lr, step, steps)
@@ -157,19 +161,27 @@ def _fit_torch(net, meta, *, train, val, batch, lr, patience, dev, log, recovery
     support = torch.as_tensor(_target_support(train.labels, train.target_ids), device=dev)
     tie_order = torch.as_tensor(tie_order, device=dev)
     validation = Validation(val, multi, options, dev)
+    fast = (FastMLPTrainer(net, optimizer, train, meta, batch=batch, lr=lr,
+                           max_epochs=max_epochs, options=options, dev=dev)
+            if _loss is _DEFAULT_LOSS and can_use_fast_mlp(net, meta, options, dev) else None)
     if progress.history:
         log(f"Resuming {stage} after epoch {len(progress.history)}")
     while len(progress.history) < max_epochs and progress.stale < patience:
         epoch = len(progress.history) + 1
-        batches = training_batches(train, meta, batch, rng, epoch, options.masks_per_deck, dev)
-        row = _train_epoch(net, optimizer, batches, candidates, options, lr,
-                           (epoch - 1) * updates, steps, dev)
+        if fast is not None:
+            row = fast.train_epoch((epoch - 1) * updates)
+        else:
+            batches = training_batches(train, meta, batch, rng, epoch, options.masks_per_deck, dev)
+            row = _train_epoch(net, optimizer, batches, candidates, options, lr,
+                               (epoch - 1) * updates, steps, dev)
         if not all(math.isfinite(row[k]) for k in ("train_loss", "max_grad_norm")):
             raise ValueError(f"nonfinite training loss or gradient at epoch {epoch}")
         start = time.perf_counter()
         row.update(validation.measure(net, candidates, support, tie_order, _loss))
         row.update(epoch=epoch, validation_s=time.perf_counter() - start)
         progress.observe(net, row, options)
+        if fast is not None and recovery.path is not None:
+            fast.sync_to_base_for_recovery(row["last_lr"])
         recovery.save(net, optimizer, rng, progress, stage, meta.get("pretraining"))
         recall = f" mean_recall={row['mean_recall']:.5f}" if validation.rank else ""
         log(f"epoch {epoch:3d}  train_loss={row['train_loss']:.6f}  val_loss={row['val_loss']:.6f}"

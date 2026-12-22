@@ -27,7 +27,7 @@ class TrainingOptions:
 
     def validate(self, batch, task, dev):
         for key, choices in (("optimizer", ("adam", "adamw")), ("schedule", ("constant", "cosine")),
-                             ("monitor", ("val_loss", "mean_recall")), ("precision", ("fp32", "bf16"))):
+                             ("monitor", ("val_loss", "mean_recall")), ("precision", ("fp32", "bf16", "fp8"))):
             if getattr(self, key) not in choices:
                 raise ValueError(f"{key} must be one of {choices}")
         for key in ("weight_decay", "min_delta"):
@@ -52,6 +52,9 @@ class TrainingOptions:
         if self.precision == "bf16":
             if dev.type != "cuda" or torch.cuda.get_device_capability(dev)[0] < 8:
                 raise ValueError("bf16 requires a CUDA device with native bfloat16 support")
+        if self.precision == "fp8":
+            if dev.type != "cuda" or torch.cuda.get_device_capability(dev) < (8, 9):
+                raise ValueError("fp8 requires a CUDA device with native FP8 support (sm_89+)")
 
     def learning_rate(self, peak, step, steps):
         """One-based optimizer updates. Reach peak even for a one-step run."""

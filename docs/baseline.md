@@ -38,6 +38,42 @@ mask draws only. All seeds used the same training decks.
 For comparison, the scale study's 50/50 model with early stopping scored
 36.964 on the same test fold. It used different training draws per seed.
 
+## Fast training (RTX 4070 SUPER)
+
+Non-deterministic CUDA multilabel `SumMLP` fits automatically use the
+GPU-resident trainer in `clash_predictor/models/fast_mlp.py` (precomputed
+exact subset mask table, multi-hot embedding GEMM, compact output space,
+in-place fused ReLU+Dropout backward, FP32 master weights with BF16 shadows,
+and chunked CUDA Graphs). Adding `--precision bf16` or `--precision fp8`
+(sm_89+ Ada/Hopper GPUs) keeps the exact same saved float32 `SumMLP`
+checkpoint and `.train` recovery format.
+
+Three seeds (11, 22, 33) on the same split, with per-epoch `.train` state
+writes enabled and paired owner-clustered 95% intervals versus the original
+FP32 Baseline v1 fits (`140.5 s` mean stage fit time, `38.302%` validation,
+`38.444%` test):
+
+| Variant | Stage time | Speedup | Val loss | Validation | Test | Test change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original FP32 Baseline v1 | 140.5 s | 1.00× | 0.063244 | 38.302 ± 0.012 | 38.444 ± 0.005 | 0 |
+| Exact v1, `--precision fp32` (seed 11) | 114.8 s | 1.22× | 0.063247 | 38.305 | — | — |
+| Exact v1, `--precision bf16` | 55.5 s | 2.53× | 0.063233 | 38.315 ± 0.003 | 38.437 ± 0.012 | −0.007 [−0.021, +0.008] |
+| Exact v1, `--precision fp8` | 52.8 s | 2.66× | 0.063242 | 38.314 ± 0.013 | 38.435 ± 0.019 | −0.009 [−0.024, +0.006] |
+| Fast v1 (`B=4096`, `lr=0.005`, 38 ep, mild weights, `bf16`) | 38.0 s | 3.70× | 0.063281 | 38.300 ± 0.032 | 38.437 ± 0.013 | −0.007 [−0.022, +0.009] |
+| **Fast v1 (`B=4096`, `lr=0.006`, 40 ep, mild weights, `fp8`)** | **36.4 s** | **3.86×** | 0.063273 | 38.301 ± 0.009 | **38.449 ± 0.010** | **+0.005** [−0.010, +0.020] |
+
+Exact Baseline v1 recipe with `--precision fp8` (2.66× faster, no hyperparameter changes):
+
+```sh
+python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.003 --schedule cosine --warmup-steps 1000 --batch 2048 --masks-per-deck 4 --max-iter 46 --patience 47 --precision fp8 --state v1.train --save v1.pt
+```
+
+Fast Baseline v1 recipe (3.86× faster, matching or exceeding test recall; use `--precision bf16 --lr 0.005 --max-iter 38 --patience 39` on Ampere GPUs without FP8):
+
+```sh
+python exp.py run --dataset DATA --vocab dataset --task multilabel --backend torch --embed 128 --hidden 2048,1024 --dropout 0.1 --optimizer adamw --weight-decay 0.01 --lr 0.006 --schedule cosine --warmup-steps 400 --batch 4096 --masks-per-deck 4 --max-iter 40 --patience 41 --hidden-weights 1.35,1.25,1.15,1.05,0.95,0.85,0.7 --precision fp8 --state v1_fast.train --save v1_fast.pt
+```
+
 ## Data and protocol
 
 - Split and data come from the [game mode follow-up](game_mode_experiment.md#follow-up-at-larger-scale-17-december-2026):

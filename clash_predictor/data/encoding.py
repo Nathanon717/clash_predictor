@@ -124,6 +124,7 @@ class PackedDecks:
         self.n_input = self.invalid = 0
         self.unsupported = set()
         self.positions = None
+        self._canonical_rows = None
         dtype = np.min_scalar_type(self.size)
         if isinstance(decks, DeckView):
             self.rows = self._encode_view(decks, evo_mode, vocabulary, dtype)
@@ -190,6 +191,18 @@ class PackedDecks:
         if self.positions is not None:
             modes = modes[self.positions]
         self.rows = np.column_stack((self.rows, modes.astype(self.rows.dtype)))
+        self._canonical_rows = None
+
+    def _get_canonical_rows(self):
+        if self._canonical_rows is None:
+            if not len(self.rows):
+                self._canonical_rows = self.rows
+            else:
+                cards = self.rows[:, :8]
+                order = self.labels.order[cards].argsort(axis=1)
+                sorted_cards = np.take_along_axis(cards, order, axis=1)
+                self._canonical_rows = np.ascontiguousarray(np.column_stack((sorted_cards, self.rows[:, 8:])))
+        return self._canonical_rows
 
     def batches(self, batch, rng=None):
         """Exhaustive single-label LOO, in deck and slot order unless shuffled."""
@@ -218,19 +231,22 @@ class PackedDecks:
         cdf = np.cumsum(weights / weights.max())
         cdf /= cdf[-1]
         order = None if shuffle is None else shuffle.permutation(len(self.rows))
-        for start in range(0, len(self.rows), batch):
+        source = self._get_canonical_rows()
+        for start in range(0, len(source), batch):
             chunk = slice(start, start + batch)
-            rows = self.rows[chunk if order is None else order[chunk]]
+            rows = source[chunk if order is None else order[chunk]]
             # Fixed draws per observation keep masks independent of batch boundaries.
             draws = rng.random((len(rows), 9))
             hidden = 1 + np.searchsorted(cdf, draws[:, 0], side="right")
-            yield self.masked(rows, draws[:, 1:], hidden)
+            yield self.masked(rows, draws[:, 1:], hidden, _canonical=True)
 
-    def masked(self, rows, draws, hidden):
+    def masked(self, rows, draws, hidden, *, _canonical=False):
         """Uniformly permute canonical base order, then partition before adding extras."""
         cards = rows[:, :8]
-        canonical = self.labels.order[cards].argsort(axis=1)
-        perm = np.take_along_axis(canonical, draws.argsort(axis=1), axis=1)
+        perm = draws.argsort(axis=1)
+        if not _canonical:
+            canonical = self.labels.order[cards].argsort(axis=1)
+            perm = np.take_along_axis(canonical, perm, axis=1)
         cards = np.take_along_axis(cards, perm, axis=1).astype(np.int64)
         hidden = np.broadcast_to(hidden, (len(rows),))
         if np.any((hidden < 1) | (hidden > 7)):
@@ -249,17 +265,18 @@ class PackedDecks:
 
     def sampled_batches(self, batch, rng, reveals, draws):
         """Fixed evaluation stream, consuming draws even for unsupported decks."""
+        source = self._get_canonical_rows()
         for start in range(0, self.n_input, batch):
             end = min(start + batch, self.n_input)
             ranks = rng.random((end - start, draws, 8))
             if self.positions is None:
-                rows = self.rows[start:end]
+                rows = source[start:end]
             else:
                 lo, hi = self.positions.searchsorted([start, end])
-                rows = self.rows[lo:hi]
+                rows = source[lo:hi]
                 ranks = ranks[self.positions[lo:hi] - start]
             if len(rows):
-                yield self.masked(np.repeat(rows, draws, axis=0), ranks.reshape(-1, 8), 8 - reveals)
+                yield self.masked(np.repeat(rows, draws, axis=0), ranks.reshape(-1, 8), 8 - reveals, _canonical=True)
 
 
 def view_digest(view):

@@ -117,10 +117,22 @@ Repeatedly choosing settings on validation makes that score optimistic.
   small fixed validation inputs on the selected device with a 32 MiB
   tensor-data budget and streams larger panels. Targets and candidate
   masks expand within a batch. There is no worker pool to duplicate the corpus.
-- `--precision bf16` uses native CUDA bfloat16 autocast on supported GPUs
-  for training forwards. Parameters, loss computation, validation and
-  saved weights remain FP32. Epoch totals use double precision. Keep
-  FP32 for the reference run and check speed, memory and recall locally.
+- `--precision bf16` uses native CUDA bfloat16 compute on Ampere+ GPUs
+  for training forwards/backwards. `--precision fp8` (Ada/Hopper sm_89+
+  GPUs) additionally runs delayed-scale FP8 `e4m3fn` Tensor Core GEMMs
+  (`torch._scaled_mm`, forward and input gradient) on 16-aligned hidden
+  layers in the fast CUDA MLP trainer, falling back to BF16 elsewhere.
+  Master parameters, loss computation, validation and saved weights remain
+  FP32. Epoch totals use double precision.
+- Non-deterministic CUDA multilabel `SumMLP` fits without `--micro-batch`
+  automatically use the GPU-resident fast path (`fast_mlp.py`): packed rows
+  stay on GPU, subset masks come from a precomputed exact 1,960-row lookup
+  table, embedding lookup uses a multi-hot GEMM, logits stay in compact
+  output space with fused BCE and in-place ReLU+Dropout backward, and full
+  batches replay via chunked CUDA Graphs. Recovery `.train` files stay
+  format-identical by syncing master weights and optimizer moments at epoch
+  boundaries. CPU and deterministic fits retain the exact NumPy stream with
+  cached canonical card order.
 
 ### Loss, selection and diagnostics
 

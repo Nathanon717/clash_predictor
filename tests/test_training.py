@@ -36,7 +36,7 @@ def test_schedule_endpoints_and_decay_groups():
 @pytest.mark.parametrize("change", [
     {"optimizer": "invalid"}, {"schedule": "invalid"}, {"monitor": "test"},
     {"min_delta": float("nan")}, {"weight_decay": -1}, {"clip_grad": 0},
-    {"precision": "bf16"}, {"micro_batch": 0}, {"micro_batch": 10000},
+    {"precision": "bf16"}, {"precision": "fp8"}, {"micro_batch": 0}, {"micro_batch": 10000},
     {"val_batch": -1}, {"warmup_steps": 2}, {"warmup_steps": -1}, {"masks_per_deck": 2},
 ])
 def test_bad_options(change):
@@ -282,4 +282,102 @@ def test_cuda_autocast_recovery_retains_float_weights(tmp_path):
     assert torch.equal(state, torch.cuda.get_rng_state())
     assert model.meta["epochs"] == 2
     assert all(p.dtype == torch.float32 and p.device.type == "cpu" for p in model.net.parameters())
+    assert np.isfinite(model.meta["best_val_loss"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fast_mlp_fused_relu_dropout_and_mask_table():
+    from clash_predictor.models.fast_mlp import _FusedReLUDropout, _get_mask_table
+
+    dev = torch.device("cuda", 0)
+    table = _get_mask_table(dev)
+    assert table.shape == (1960, 8) and table.dtype == torch.bool
+    for h in range(1, 8):
+        block = table[(h - 1) * 280:h * 280]
+        assert torch.all(block.sum(dim=1) == 8 - h)
+        # Every subset of size 8-h appears with equal multiplicity.
+        bits = (block.long() * (1 << torch.arange(8, device=dev))).sum(dim=1)
+        _, counts = torch.unique(bits, return_counts=True)
+        assert torch.all(counts == counts[0])
+
+    x = torch.randn(64, 128, device=dev, requires_grad=True)
+    g = torch.randn_like(x)
+    y = _FusedReLUDropout.apply(x.clone(), 0.1)
+    y.backward(g)
+    expected_grad = torch.where(y > 0, g / 0.9, 0.0)
+    torch.testing.assert_close(x.grad, expected_grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("precision", ["fp32", "bf16", "fp8"])
+@pytest.mark.parametrize("evo_mode", ["default", "ignore", "both"])
+def test_fast_mlp_cuda_graph_precision_modes_and_recovery(tmp_path, precision, evo_mode):
+    cap = torch.cuda.get_device_capability()
+    if precision == "bf16" and cap[0] < 8:
+        pytest.skip("requires native BF16")
+    if precision == "fp8" and cap < (8, 9):
+        pytest.skip("requires native FP8")
+    # 72 decks with batch=16 triggers n_full=4 -> CUDA Graph capture + rem=8 tail batch.
+    data = make_decks(80)
+    train_d, val_d = data[:72], data[72:]
+    state_path = tmp_path / f"fast_{precision}_{evo_mode}.train"
+    opts = TrainingOptions(optimizer="adamw", weight_decay=0.01, schedule="cosine",
+                           warmup_steps=2, clip_grad=1.0, masks_per_deck=2, precision=precision)
+    kwargs = dict(device="cuda", embed_dim=32, hidden=(64, 32), dropout=0.1, batch=16,
+                  max_epochs=2, task="multilabel", evo_mode=evo_mode,
+                  validation_decks=val_d, training=opts, state_path=state_path)
+    state_rng = torch.cuda.get_rng_state()
+
+    def stop(message):
+        if message.startswith("epoch"):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        train_torch(train_d, log=stop, **kwargs)
+    assert torch.equal(state_rng, torch.cuda.get_rng_state())
+    model = train_torch(train_d, resume=True, **kwargs)
+    assert torch.equal(state_rng, torch.cuda.get_rng_state())
+    assert model.meta["epochs"] == 2
+    assert model.meta["optimizer_steps"] == 2 * 2 * 5
+    assert all(p.dtype == torch.float32 and p.device.type == "cpu" for p in model.net.parameters())
+    assert not model.net.embed.weight[model.net.embed.padding_idx].any()
+    assert np.isfinite(model.meta["best_val_loss"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("game_mode", ["embedding", "binary"])
+def test_fast_mlp_cuda_game_modes_linear_and_frozen_embed(game_mode):
+    from clash_predictor.data.splitting import Corpus, DeckView
+
+    raw = [{**d, "type": "pathOfLegend" if i % 2 else "PvP"} for i, d in enumerate(make_decks(80))]
+    corpus = Corpus(raw)
+    train_v = DeckView(corpus, np.arange(72))
+    val_v = DeckView(corpus, np.arange(72, 80))
+    precision = "bf16" if torch.cuda.get_device_capability()[0] >= 8 else "fp32"
+    opts = TrainingOptions(optimizer="adamw", weight_decay=0.01, precision=precision)
+    model = train_torch(train_v, validation_decks=val_v, device="cuda", task="multilabel",
+                        embed_dim=16, hidden=(32,), batch=16, max_epochs=2,
+                        game_mode=game_mode, hidden_weights=[0, 0, 2, 0, 0, 0, 0], training=opts)
+    assert model.meta["epochs"] == 2 and np.isfinite(model.meta["best_val_loss"])
+    assert not model.net.embed.weight[model.net.embed.padding_idx].any()
+    # Also test linear (hidden=()) and pretrain_epochs (frozen embeddings) on CUDA fast path.
+    if game_mode == "embedding":
+        frozen = train_torch(train_v, validation_decks=val_v, device="cuda", task="multilabel",
+                             embed_dim=16, hidden=(), batch=16, pretrain_epochs=1, max_epochs=2,
+                             training=opts)
+        assert not frozen.net.embed.weight.requires_grad
+        assert frozen.meta["epochs"] == 2 and np.isfinite(frozen.meta["best_val_loss"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fast_mlp_fp8_exact_multiple_of_batch():
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("requires native FP8")
+    # N=64 with batch=16 gives rem==0, exercising the reserved FP8 refresh tail path.
+    data = make_decks(72)
+    opts = TrainingOptions(optimizer="adamw", weight_decay=0.01, precision="fp8", masks_per_deck=2)
+    model = train_torch(data[:64], validation_decks=data[64:], device="cuda", task="multilabel",
+                        embed_dim=128, hidden=(128, 128), dropout=0.1, batch=16, max_epochs=2,
+                        training=opts)
+    assert model.meta["epochs"] == 2 and model.meta["optimizer_steps"] == 16
     assert np.isfinite(model.meta["best_val_loss"])
