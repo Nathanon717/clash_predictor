@@ -14,7 +14,7 @@ import requests
 from clash_predictor.data import catalogue, collection, dataset, population, seeds
 from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.collection_state import CrawlState, crawl_lock
-from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation
+from clash_predictor.data.observations import build_observation
 from clash_predictor.data.preparation import catalogue_mapping
 from clash_predictor.vocab import PINNED_MAPPING, evolvable_cards, full_vocab, hash_tokens
 from clash_predictor.vocab import token_to_idx, vocab_hash
@@ -780,7 +780,7 @@ def experiment(monkeypatch, capsys):
     return run
 
 
-def test_collect_and_prepare_select_the_same_battle_populations(
+def test_collect_and_export_select_the_same_battle_populations(
     cli, api, experiment, monkeypatch, tmp_path,
 ):
     clock = []
@@ -830,9 +830,7 @@ def test_collect_and_prepare_select_the_same_battle_populations(
     assert stats["population_coverage"]["ranked_battle_leagues"] == {"2": 5}
     assert stats["population_coverage"]["missing_fields"] == {"trophies": 1, "ranked_league": 1}
     assert clock == []
-    broad_source = tmp_path / "source.gz"
-    dataset.save_dataset(crawl_rows(broad), broad_source,
-                         meta={"source_schema": SOURCE_SCHEMA, "catalogue_snapshot_id": None})
+    source = ("--store", tmp_path / "battles.sqlite3", "--crawl", broad.name)
 
     filters = [
         "--mode", "PvP", "--mode", "Ladder", "--mode", "pathOfLegend",
@@ -867,20 +865,20 @@ def test_collect_and_prepare_select_the_same_battle_populations(
         assert stats["population_coverage"]["arenas"] == {"Selected": len(expected)}
         live_rows = crawl_rows(live)
         assert [row["id"] for row in live_rows] == [collection.extract_deck(row)["id"] for row in expected]
-        code, output = experiment("prepare", "--source", broad_source, "--out", replay, *requested)
+        code, output = experiment("export", *source, "--out", replay, *requested)
         assert code == 0, output.err
         replay_rows, replay_meta = dataset.load_dataset(replay, with_meta=True)
         assert [row["id"] for row in replay_rows] == [row["id"] for row in live_rows]
-        assert replay_meta["source_count"] == replay_meta["selected"] + sum(rejected.values())
+        assert replay_meta["source_count"] == len(replay_rows) + sum(rejected.values())
         assert replay_meta["selection_rejections"] == rejected
         for key in ("population_filters", "population_coverage"):
             assert population.printable(replay_meta[key]) == stats[key]
         assert len(clock) == 2 * (i + 1)
 
-    code, output = experiment("prepare", "--source", broad_source, "--out", tmp_path / "date.gz",
+    code, output = experiment("export", *source, "--out", tmp_path / "date.gz",
                               "--battle-from", "2026-12-15", "--battle-to", "2026-12-15")
     assert code == 0, output.err
-    report = json.loads(output.out)
+    _, report = dataset.load_dataset(tmp_path / "date.gz", with_meta=True)
     assert report["population_filters"]["resolved_battle_to"] == "2026-12-15T23:59:59.999999Z"
     assert report["population_coverage"]["battle_from"] == "2026-12-15T00:00:00Z"
     assert report["population_coverage"]["battle_to"] == "2026-12-15T12:00:00.001000Z"
@@ -905,7 +903,7 @@ def test_collect_rejects_incompatible_population_filters_before_api(
     assert not path.exists()
 
 
-def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
+def test_export_reconciles_rows_and_loads_in_training_and_retrieval(
     tmp_path, experiment, monkeypatch,
 ):
     from clash_predictor.experiments import training
@@ -934,16 +932,15 @@ def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
         rejected["id"] = f"#REJECTED_{i}"
         observations.append(rejected)
 
-    source = tmp_path / "source.gz"
-    dataset.save_dataset(observations, source, meta={"source_schema": SOURCE_SCHEMA,
-                                                     "catalogue_snapshot_id": None})
-    original = source.read_bytes()
+    source = tmp_path / "projection.sqlite3"
+    with BattleStore(source) as store:
+        store.add_batch(store.create_crawl("projection"), observations)
     first, second, collapsed = (tmp_path / f"{name}.gz" for name in ("first", "second", "collapsed"))
     for out, extra in ((first, []), (second, []), (collapsed, ["--dedupe"])):
-        code, output = experiment("prepare", "--source", source, "--out", out,
+        code, output = experiment("export", "--store", source, "--out", out,
                                   "--variants", "strict", *extra)
         assert code == 0, output.err
-        report = json.loads(output.out)
+        _, report = dataset.load_dataset(out, with_meta=True)
         assert report["projection_exclusions"] == {
             "invalid_role": 2, "invalid_deck": 1, "invalid_support": 1, "unsupported_variant": 1,
         }
@@ -957,11 +954,8 @@ def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
     assert meta["mapping"]["tokens"] == full_vocab
     assert meta["vocab_hash"] == vocab_hash
     assert [row["id"] for row in dataset.load_dataset(collapsed)] == [rows[0]["id"], rows[2]["id"]]
-    assert source.read_bytes() == original
-    assert experiment("prepare", "--source", source, "--out", source, "--replace")[0] == 1
-    assert experiment("prepare", "--source", first, "--out", second, "--replace")[0] == 1
-    assert experiment("prepare", "--source", source, "--out", first)[0] == 1
-    assert source.read_bytes() == original
+    assert experiment("export", "--store", source, "--out", first)[0] == 1
+    assert dataset.load_dataset(first, with_meta=True) == (rows, meta)
 
     monkeypatch.setattr(training, "RESULTS_LOG", tmp_path / "results.jsonl")
     assert experiment("run", "--dataset", first, "--backend", "torch", "--hidden", "8",
@@ -972,7 +966,7 @@ def test_prepare_reconciles_rows_and_loads_in_training_and_retrieval(
     assert output.out.splitlines() == ["retrieval", f"100.00%  {names[-1]}"]
 
 
-def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
+def test_export_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
     tmp_path, experiment, monkeypatch,
 ):
     stamp = "2026-12-15T00:00:00.000Z"
@@ -985,27 +979,34 @@ def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
     new, _ = catalogue.refresh_catalogue({})
 
     def forbidden(*args, **kwargs):
-        pytest.fail("offline preparation accessed the API")
+        pytest.fail("offline export accessed the API")
 
     monkeypatch.setattr(catalogue.requests, "get", forbidden)
     data = battle("#BBB")
     data["opponent"][0]["cards"][0] = {"id": 200, "evolutionLevel": 1}
     row = build_observation(data, f"#BBB_{STAMP}", "#BBB", "#AAA", stamp, stamp)
-    source, output = tmp_path / "source.gz", tmp_path / "out.gz"
-    dataset.save_dataset([row], source, meta={"source_schema": SOURCE_SCHEMA,
-                                             "catalogue_snapshot_id": old["snapshot_id"]})
-    code, stdout = experiment("prepare", "--source", source, "--out", output)
-    assert code == 0
-    assert json.loads(stdout.out)["projection_exclusions"] == {"unresolved_entry": 1}
-    code, stdout = experiment("prepare", "--source", source, "--out", output, "--replace",
+    source, output = tmp_path / "projection.sqlite3", tmp_path / "catalogue.gz"
+    with BattleStore(source) as store:
+        store.add(store.create_crawl("projection"), row)
+    old_output = tmp_path / "old.gz"
+    code, stdout = experiment("export", "--store", source, "--out", old_output,
+                              "--catalogue", old["snapshot_id"])
+    assert code == 0, stdout.err
+    assert dataset.load_dataset(old_output, with_meta=True)[1]["projection_exclusions"] == {
+        "unresolved_entry": 1,
+    }
+    pinned_output = tmp_path / "pinned.gz"
+    code, stdout = experiment("export", "--store", source, "--out", pinned_output,
                               "--catalogue", new["snapshot_id"], "--variants", "base", "--vocab", "pinned")
-    assert code == 0
-    assert json.loads(stdout.out)["projection_exclusions"] == {"unsupported_tokens": 1}
-    code, stdout = experiment("prepare", "--source", source, "--out", output, "--replace",
+    assert code == 0, stdout.err
+    assert dataset.load_dataset(pinned_output, with_meta=True)[1]["projection_exclusions"] == {
+        "unsupported_tokens": 1,
+    }
+    code, stdout = experiment("export", "--store", source, "--out", output,
                               "--catalogue", new["snapshot_id"])
     assert code == 0, stdout.err
-    assert json.loads(stdout.out)["projection_exclusions"] == {}
     rows, meta = dataset.load_dataset(output, with_meta=True)
+    assert meta["projection_exclusions"] == {}
     assert rows[0]["cards"] == ["Evo New Fixture Card", *CARDS[1:]]
     assert {"New Fixture Card", "Evo New Fixture Card"} <= set(meta["mapping"]["tokens"])
     assert (meta["mapping"]["variant_policy"], meta["mapping"]["names"]) == ("levels", "catalogue")
@@ -1015,7 +1016,8 @@ def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
                                  "vocab_hash": hash_tokens(tokens),
                                  "playable_tokens": ["New Fixture Card",
                                                      *PINNED_MAPPING["playable_tokens"]]}))
-    code, stdout = experiment("prepare", "--source", source, "--out", output, "--replace",
+    output = tmp_path / "custom.gz"
+    code, stdout = experiment("export", "--store", source, "--out", output,
                               "--catalogue", new["snapshot_id"], "--variants", "base",
                               "--vocab", vocab)
     assert code == 0, stdout.err

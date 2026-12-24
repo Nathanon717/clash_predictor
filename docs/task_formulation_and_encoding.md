@@ -53,12 +53,12 @@ representations.
   ID equals its size, and transformer CLS is one greater. Neither has a score.
   Exact labels exclude the entire family of every reveal. A hidden variant
   and its hidden base are distinct alternative guesses under exact scoring.
-- Use `prepare --vocab catalogue --names catalogue --variants levels` and
+- Use `exp.py export --vocab catalogue --names catalogue --variants levels` and
   `run --vocab dataset` for a numeric-level experiment. Level 1 uses
   `Evo Knight` and level 2 uses `Evo[2] Knight`. These are recorded numeric
   states. No gameplay meaning is inferred. Legacy and strict projections
   merge positive levels. A base projection removes that information even
-  when it reuses a wider vocabulary. Only source replay can recover it.
+  when it reuses a wider vocabulary. Export from the store again to recover it.
 - A plain token means the projected base state. The live observer may know
   the card without knowing its equipped variant. Use `ignore` to measure
   that base-only task. Exact-mode results assume the projected variant of

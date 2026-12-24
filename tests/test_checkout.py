@@ -48,7 +48,7 @@ def test_invalid_recipes(tmp_path, capsys):
 def test_help_and_full_options(capsys):
     help_text = cli.build_parser().format_help()
     for name in ("run", "sweep", "predict", "eval", "list", "show", "collect", "diagnose",
-                 "prepare", "inspect", "datasets", "models", "replay", "split", "benchmark", "history"):
+                 "export", "inspect", "datasets", "models", "replay", "split", "benchmark", "history"):
         assert f"    {name} " in help_text
         with pytest.raises(SystemExit) as exc:
             cli.main([name, "--help"])

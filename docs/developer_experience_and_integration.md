@@ -33,7 +33,7 @@ activating the environment.
 
 ## Start a real comparison
 
-Obtain a prepared dataset or [collect and prepare one](../README.md#collect-and-resume-a-crawl).
+Obtain a prepared dataset or [collect battles and export one](../README.md#collect-and-resume-a-crawl).
 In this example it lives at `data/datasets/replay.json.gz`. Create
 `experiments/local/` first for reports. Use new output names on repeat runs.
 

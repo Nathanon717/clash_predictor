@@ -153,9 +153,9 @@ python exp.py split --dataset broad_20261216_levels.json.gz --battle-type pathOf
    variant and base appear. Drop structurally invalid rows with counts.
    Collapse repeats of the same nonblank observation ID, even in a different
    card order. Conflicting builds for one ID fail. Missing IDs stay distinct
-   and limit what can be verified. Raw preparation rejects duplicate IDs.
+   and limit what can be verified. Store exports contain one row per observation ID.
 2. Optionally require an exact `--battle-type`. A missing type never matches.
-   For richer filtering, use `prepare` on raw observations. Choose one split
+   For richer filtering, use `exp.py export` on the battle store. Choose one split
    from the table below. Every row and all its masked siblings stay together.
 3. Apply weighting and `--sample N` to **training only**. Sampling is a cap
    after weighting. Smaller caps are nested with the same seed. No
@@ -226,7 +226,7 @@ catalogue-style exports. For research retain the original observations.
   owners, builds and dates. Verify chronology and variant semantics separately.
 - `--train-out` publishes a new retrieval gzip containing only selected training
   records. It preserves original tokens and the embedded mapping. Prediction
-  uses exact tokens, so for a base-only index prepare a base projection first.
+  uses exact tokens, so for a base-only index export with `--variants base` first.
   Compare its partition digest with the run. Never use a full benchmark file
   as a retrieval index during evaluation.
 

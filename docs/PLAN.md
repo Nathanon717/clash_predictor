@@ -86,7 +86,7 @@ Verified both CLI paths against offline battle logs in tests/test_collection.py.
 
 ### 3. Research datasets can be rebuilt from observations [done]
 
-`exp.py prepare` uses the collection projector and records the source digest, catalogue snapshot, mapping and row counts. Tests replay collection output, recover an unresolved card offline, and load prepared rows through training and retrieval. All 52 tests passed. Model binding for alternate vocabularies is deferred.
+The former offline preparation command used the collection projector and recorded the source digest, catalogue snapshot, mapping and row counts. Tests replayed collection output, recovered an unresolved card offline, and loaded prepared rows through training and retrieval. The battle-store export now handles projection. All 52 tests passed. Model binding for alternate vocabularies is deferred.
 
 ### 4. Population filters mean the same thing during collection and preparation [done]
 

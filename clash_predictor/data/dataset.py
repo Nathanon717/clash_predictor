@@ -38,7 +38,7 @@ def player_time(row):
 
 def check_deck_header(meta):
     if "source_schema" in meta and "mapping" not in meta:
-        raise ValueError("use prepare to convert raw observations before training")
+        raise ValueError("use exp.py export to build a training dataset from the battle store")
     if "deck_schema" in meta and (meta["deck_schema"] != DECK_SCHEMA
                                   or not {"deck_count", "deck_rows_sha256"} <= meta.keys()):
         raise ValueError("unknown or incomplete deck schema")

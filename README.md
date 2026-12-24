@@ -353,7 +353,7 @@ errors, and 130 for Ctrl+C.
 
 ### Population filters
 
-Both collection commands and `python exp.py prepare` accept the same filters.
+Collection and `python exp.py export` accept the same filters.
 With no filters, collection covers the four supported battle types below when
 both sides have one player and use collection decks. Seeds determine where
 the crawl starts, and players discovered in excluded battles can still lead to
@@ -361,7 +361,7 @@ eligible observations.
 
 ```bash
 python collect.py --name ladder --mode ladder --arena "Ultimate Clash Pit" --trophies 6000:7000
-python exp.py prepare --source path/to/source.json.gz --out december.json.gz --mode ladder --mode ranked --battle-from 2026-12-01 --battle-to 2026-12-15
+python exp.py export --out december.json.gz --mode ladder --mode ranked --battle-from 2026-12-01 --battle-to 2026-12-15
 ```
 
 | Filter | Battle-log field and matching rule |
@@ -382,24 +382,19 @@ Selection uses the deck owner's battle-time fields. Missing or unusable
 values appear in `selection_rejections` with a `missing_` reason. Each rejected
 row is counted once, at the first mismatch in the order shown above.
 
-The report and gzip headers record `population_filters` with both requested
-settings and resolved UTC bounds. To replay a relative-age selection later,
-pass its recorded bounds as `--battle-from` and `--battle-to`. They also record
+Crawl reports and export headers record `population_filters` with requested
+settings and resolved UTC bounds. To replay a relative-age selection, pass its
+recorded bounds as `--battle-from` and `--battle-to`. They also record
 `population_coverage` with mode, arena, trophy and league counts, counts of
 missing fields, and the actual UTC battle span. Ranked match-level league
-counts appear separately for inspection. Coverage describes the selected
-source rows before projection and composition deduplication. For older extended datasets,
-coverage describes the current crawl and earlier training rows stay in the
-combined gzip. Use a fresh output or `--replace` for a filtered training file
-when the previous output used a different population.
+counts appear separately. Export coverage describes the selected observations
+before projection and composition deduplication.
 
 ### Inspect saved data offline
 
-Use the collection's reported `source_path` for the first command and its
-training gzip for the second. Older training gzips work with the same command.
+Use the exported training gzip. Older training gzips work with the same command.
 
 ```bash
-python exp.py inspect --dataset path/to/source.json.gz
 python exp.py inspect --dataset broad.json.gz
 python exp.py inspect --dataset broad.json.gz --model models/checkpoint.pt
 ```
@@ -452,30 +447,14 @@ resolved filters, deck and crawl limits, row checksum and newest exported
 battle time. Repeating an export uses those limits even after more data is
 collected. Give each export a new output filename.
 
-### Offline preparation
+For comparable subsets, use the same fixed UTC bounds, population filters,
+vocabulary, catalogue and variant policy for each export. Differences in the
+sampled player network can remain even when those settings match.
 
-Rebuild a training gzip offline using the `source_path` reported by collection.
-
-```bash
-python exp.py prepare --source path/to/source.json.gz --out replay.json.gz
-python exp.py prepare --source path/to/source.json.gz --out base.json.gz --variants base --dedupe
-```
-
-For comparable subsets, inspect the source files for a shared UTC battle
-window and populated filter fields. Prepare each source with the same fixed
-date bounds, population filters, vocabulary, catalogue and variant policy.
-Keep the reports to compare exclusions and usable row counts. Differences
-in the sampled player network can remain even when those settings match.
-Balancing and model experiments are optional steps after preparation.
-
-By default, preparation uses the source's recorded catalogue snapshot and
-projects as collection does: `--vocab catalogue --names catalogue --variants levels`.
-Without a snapshot it falls back to `--vocab pinned --names observed --variants legacy`.
-Any of the three flags overrides its default. If a name is
-missing, the selected catalogue can resolve it by ID. To reprocess with a newer
-cached snapshot, pass its full ID to `--catalogue`. Use `--names catalogue` to
-prefer names from that snapshot for known IDs. Use `--catalogue none` for an
-explicit names-only replay. A missing referenced snapshot is an error.
+When a name is missing, the selected catalogue can resolve it by ID. Use
+`--names catalogue` to prefer names from that snapshot for known IDs. Use
+`--catalogue none` for names-only projection. A missing referenced snapshot is
+an error.
 
 `--variants legacy` maps positive evolution levels to `Evo` tokens and counts
 unfamiliar variant metadata.
@@ -486,8 +465,7 @@ preserves numeric variant levels. Training uses the embedded mapping.
 Each saved row needs eight distinct base cards and exactly one usable tower
 troop. Repeated compositions count by default, including repeats by the same
 player. `--dedupe` keeps the first row for each unordered card-token set and
-tower pair. The source gzip is preserved, and a prepared output requires
-`--replace` to overwrite an existing file.
+tower pair.
 
 `--vocab` also accepts a saved ordered mapping from `data/raw/catalogue/vocabularies/`
 or a separate file with the same fields as `cards.json`. The gzip header embeds the

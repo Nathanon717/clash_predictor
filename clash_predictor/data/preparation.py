@@ -1,17 +1,10 @@
-"""Rebuild training datasets from saved observations without API access."""
+"""Project stored battle observations into training datasets."""
 
 import hashlib
 import json
-import sqlite3
-import sys
-from collections import Counter
-from contextlib import closing
-from itertools import islice
 
-from clash_predictor.data import population
-from clash_predictor.data.catalogue import load_snapshot
-from clash_predictor.data.dataset import DECK_SCHEMA, dataset_path, open_dataset, save_dataset
-from clash_predictor.data.observations import SOURCE_SCHEMA, canonical_source_line, project_observations
+from clash_predictor.data.dataset import DECK_SCHEMA
+from clash_predictor.data.observations import SOURCE_SCHEMA, canonical_source_line
 from clash_predictor.vocab import PINNED_MAPPING, Vocabulary, mapping_digest, variant_token
 
 
@@ -38,15 +31,6 @@ def catalogue_mapping(snapshot, policy):
                        "tower_troops": towers}).export()
 
 
-def merge_mappings(*mappings):
-    """Union vocabularies in catalogue order, so a growing catalogue keeps every earlier token."""
-    vocabularies = [Vocabulary(mapping) for mapping in mappings]
-    playable = sorted(set().union(*(v.playable for v in vocabularies)))
-    towers = sorted(set().union(*(v.towers for v in vocabularies)))
-    return Vocabulary({"tokens": playable + towers, "playable_tokens": playable,
-                       "tower_troops": towers}).export()
-
-
 def projection_defaults(snapshot, vocab=None, variants=None, names=None):
     """Default to the selected catalogue with numeric levels, or the pinned legacy projection without one."""
     vocab = vocab or ("catalogue" if snapshot else "pinned")
@@ -70,7 +54,7 @@ def projection_metadata(source_digest, snapshot, mapping=PINNED_MAPPING, *,
 
 
 class TrainingStage:
-    """Disk-backed projection shared by collection and offline preparation."""
+    """Disk-backed training rows with optional composition deduplication."""
     def __init__(self, db, deduplicate):
         self.db = db
         self.deduplicate = deduplicate
@@ -104,16 +88,6 @@ class TrainingStage:
                 "deck_rows_sha256": self.digest.hexdigest()}
 
 
-def add_arguments(parser):
-    parser.add_argument("--source", required=True, help="saved observation gzip")
-    parser.add_argument("--out", required=True, help="output training gzip")
-    population.add_arguments(parser)
-    parser.add_argument("--catalogue", default="source",
-                        help="source, none, or the full ID of a cached catalogue snapshot")
-    add_projection_arguments(parser)
-    parser.add_argument("--replace", action="store_true", help="replace an existing output")
-
-
 def add_projection_arguments(parser):
     parser.add_argument("--vocab",
                         help="catalogue (default with a snapshot), pinned (default without one), "
@@ -137,73 +111,3 @@ def resolve_projection(snapshot, args):
     else:
         mapping = PINNED_MAPPING if vocab == "pinned" else load_mapping(vocab)
     return mapping, variants, names
-
-
-def run(args):
-    try:
-        selection = population.Population.from_args(args)
-        source = dataset_path(args.source).resolve()
-        output = dataset_path(args.out).absolute()
-        if source == output.resolve():
-            raise ValueError("source and output must be different files")
-        with open_dataset(source) as (meta, observations), closing(sqlite3.connect("")) as db:
-            report, provenance = _prepare(args, selection, source, output, meta, observations, db)
-    except (sqlite3.Error, OSError, EOFError, ValueError, TypeError, KeyError, OverflowError) as error:
-        print(f"Preparation failed: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps({**report, "path": str(output), "vocab_hash": provenance["vocab_hash"],
-                      "mapping_sha256": provenance["mapping_sha256"],
-                      "catalogue_snapshot_id": provenance["catalogue_snapshot_id"]}, indent=2))
-    return 0
-
-
-def _prepare(args, selection, source, output, meta, observations, db):
-    if meta.get("source_schema") != SOURCE_SCHEMA or "deck_count" in meta:
-        raise ValueError(f"expected source observations with schema {SOURCE_SCHEMA}")
-    catalogue_id = meta["catalogue_snapshot_id"] if args.catalogue == "source" else args.catalogue
-    snapshot = None if catalogue_id in (None, "none") else load_snapshot(catalogue_id)
-    mapping, variants, names = resolve_projection(snapshot, args)
-    stage = TrainingStage(db, args.dedupe)
-    db.execute("CREATE TABLE identities (id TEXT PRIMARY KEY)")
-    digest = hashlib.sha256()
-    selection_rejections, excluded, coverage = Counter(), Counter(), Counter()
-    population_coverage = population.PopulationCoverage()
-    source_count = selected_count = projected = 0
-    while batch := list(islice(observations, 256)):
-        selected = []
-        source_count += len(batch)
-        for observation in batch:
-            digest.update(canonical_source_line(observation))
-            identity = observation.get("id")
-            if isinstance(identity, str) and identity.strip():
-                if not db.execute("INSERT OR IGNORE INTO identities VALUES (?)", (identity,)).rowcount:
-                    raise ValueError("duplicate observation ID in source")
-            fields = population.BattleFields(observation)
-            reason = selection.rejection(fields)
-            if reason:
-                selection_rejections[reason] += 1
-            else:
-                selected.append(observation)
-                population_coverage.record(fields)
-        selected_count += len(selected)
-        decks, omitted, items = project_observations(
-            selected, snapshot, mapping, variant_policy=variants, names=names)
-        projected += len(decks)
-        excluded.update(omitted)
-        coverage.update(items)
-        stage.add(decks)
-    crawl = meta.get("crawl_stats", {})
-    if not isinstance(crawl, dict) or crawl.get("accepted", source_count) != source_count:
-        raise ValueError("source row count disagrees with crawl_stats.accepted")
-    report = {"source_path": str(source), "source_count": source_count,
-              "selected": selected_count, "selection_rejections": dict(selection_rejections),
-              "population_filters": selection.settings,
-              "population_coverage": population_coverage.report(),
-              "projected": projected, "projection_exclusions": dict(excluded),
-              "catalogue_coverage": dict(coverage), "collapsed": projected - stage.count,
-              **stage.metadata()}
-    provenance = projection_metadata(
-        digest.hexdigest(), snapshot, mapping, variant_policy=variants, names=names,
-        deduplicated=args.dedupe)
-    save_dataset(stage.rows(), output, meta={**provenance, **report}, replace=args.replace)
-    return report, provenance

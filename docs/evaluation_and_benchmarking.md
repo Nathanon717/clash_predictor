@@ -159,7 +159,7 @@ Inspect battle type, recorded arena, new and returning players, and base
 sets seen or unseen in usable training. Unknown players are separate.
 These overlapping slices describe the scored sample. Arena is no proof
 of rank. Run separate `--split player` and `--split deck` manifests and
-retrain for stricter generalization checks. Use `prepare` filters for
+retrain for stricter generalization checks. Use `exp.py export` filters for
 other cohorts. No player or time metadata enters a model.
 
 ## Decide whether a gain is credible

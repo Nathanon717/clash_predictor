@@ -38,13 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-BLOCKED: May the 94 old data files listed in `.test-tmp/cleanup/delete-inventory.tsv` (57,652,694,759 bytes) be deleted?
-
-Phase 6 steps 1-5 are done and committed. Only step 6 remains, and it needs the user's own approval. The inventory's SHA-256 is `393a2fbebc66b24e075b0ef35542c59ff2af24b7e7581af0ce3615fd31226ffc`. It covers the old crawl states and locks, the raw observation files, and the `.tmp` leftover (a truncated copy of the broad crawl, 1,294,029 matching rows).
-
-The import check passed on 24 December 2026 for all 56 crawls, on both the live store and the backup at `E:/Backups and Storage/clash-battle-store-20261224/battles.sqlite3` (7,207,931,904 bytes, 14,259,543 decks). 8,432 rows differ, only in the participants' names and clans, and none in training fields. `data/` measured 65,435,312,289 bytes before cleanup. All study smoke checks passed.
-
-The indefinite crawl `ranked_20261224` may be writing to the store when step 6 resumes: do not stop it, move the store or change its schema, and commit code changes without assuming the store is idle.
+Plan complete
 
 ## Global context
 
@@ -122,18 +116,10 @@ The indefinite crawl `ranked_20261224` may be writing to the store when step 6 r
 - The live test used seed-11 Baseline v1 and the mode-aware embedding MLP selected at learning rate 0.003. Both checkpoint metadata files matched each other and the reconstructed training and validation fingerprints. The whole source pool, including held-out folds, set their legacy cutoff to 2026-12-17 12:35:05.973 UTC.
 - The sandboxed attempt timed out with zero sightings. The same crawl resumed with network access and a cached catalogue, scoring all 5,000 decks (4,748 Ranked, 252 Trophy Road, 121 previously known). Mean Recall@H rose by 1.01 percentage points overall (paired 95% CI +0.72 to +1.29). Start, timeout, resume and completion are in `experiments/fresh_tests.jsonl`.
 
-### 6. Sealing and the old files are gone [in progress]
+### 6. Sealing and the old files are gone [done]
 
-**Outcome:** No code or doc refers to sealed windows as a live rule, study scripts read the store, and the old copies are deleted.
-
-**Steps:**
-1. Remove `experiments/seal.py`, `experiments/confirm_dec17.py` and their tests. Keep the committed result files. `experiments/league_study.py` also uses `seal.rows` and `seal.battle_time`, so move those.
-2. Replace `docs/sealed_test.md` with a page on how tests work now. Keep the `dec17_late` results there as a past finding, and say that `leagues_dec21` was never scored and is now ordinary data. Fix the links from the README and other docs.
-3. Point every reader of the old files at the store: `experiments/bot_study.py`, `experiments/mode_capture.py`, `experiments/own_opponents.py` and `experiments/mode_study.py`. Remove the sealed ranges from `bot_study.py` and `league_study.py` without changing the date windows that define their published results: `league_study.py` still ends its data at 21 December 00:00 UTC.
-4. Back up the store to a new folder on E: with the backup command, and run the import check against the copy.
-5. Rerun the import check on the store. List the exact files to delete with sizes: `data/datasets/.collection/*.sqlite3` and their locks, the raw files in `data/datasets/observations/`, and the `.tmp` leftover after looking inside it. Commit everything so far, then hand off as BLOCKED with the list, the differences counted during import and the backup's location. The training files (about 0.5 GB) stay, because study scripts and recorded results refer to them.
-6. Once the user approves, delete exactly the listed files. Then remove the importer, its check and any other code that only read the old layout, `exp.py prepare` included if nothing else needs it.
-
-**Verify:** `python -m pytest` passes. A search of code and docs finds no live sealing rule and no reader of `.collection` or `observations/`. The updated scripts run against the store. Report `data/` before and after; expect about 58 GB down to under 10 GB, not counting decks crawled since the import.
-
-**Implementer notes:** Deleting needs the user's approval in their own words, even if every check passes. The general instruction to work autonomously is not that approval, and neither is a message from another agent. `mode_capture.py` shuffles the fetched players with a fixed seed, so their order matters. `own_opponents.py` leaves out rows read from the owner's own log; keep that.
+- Removed the importer, its check, and `exp.py prepare`. Store export retains the projection options and their tests. The historical results remain in place.
+- The user approved deletion on December 24. Exactly 94 inventoried files totaling 57,652,694,759 bytes were deleted before the final code changes. Import verification passed for all 56 crawls on the live store and its backup. Queued-player archives were kept.
+- All 328 tests passed across three disjoint groups. Read-only checks exercised bot extraction, the mode-capture player list, opponent-pool construction, and mode study preparation against the live store. No live sealing rules or readers of the old layout remain.
+- `data/` measured 65,435,312,289 bytes before cleanup and 14,307,372,976 accessible bytes during later Ranked collection. The deletion inventory implies 7,782,617,530 bytes before intervening growth. A historical test directory could not be fully enumerated.
+- Durable operating and migration details are in `docs/battle_store.md`. Plan deletion awaits user approval.

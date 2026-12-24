@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from clash_predictor import cli
-from clash_predictor.data import dataset, encoding, inspection, preparation
-from clash_predictor.data.observations import SOURCE_SCHEMA
+from clash_predictor.data import battle_export, dataset, encoding, inspection
+from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.splitting import Corpus, export_training
 from clash_predictor.experiments import evaluation, training
 from clash_predictor.models import load_model
@@ -181,7 +181,7 @@ def test_level_projection_replay_across_batches(tmp_path, monkeypatch, command):
     snapshot = {"snapshot_id": "cached", "entries": {
         "cards": {str(i): {"name": name, "maxEvolutionLevel": 2 if i == 1 else 0}
                   for i, name in enumerate(CARDS, 1)}, "towers": {"20": {"name": TOWER}}}}
-    monkeypatch.setattr(preparation, "load_snapshot", lambda _: snapshot)
+    monkeypatch.setattr(battle_export, "load_snapshot", lambda _: snapshot)
     template = {"arena": {"name": "Arena"}, "game_mode": {"name": "Ladder"},
                 "battle_type": "PvP", "support_cards": [{"id": 20}],
                 "cards": [{"id": i} for i in range(1, 9)]}
@@ -191,14 +191,15 @@ def test_level_projection_replay_across_batches(tmp_path, monkeypatch, command):
         row["id"] = f"#P{i}_20260101T000000.000Z"
         row["cards"][0]["evolutionLevel"] = i % 3
         observations.append(row)
-    src, dest = tmp_path / "observations.gz", tmp_path / "training.gz"
-    header = {"source_schema": SOURCE_SCHEMA, "catalogue_snapshot_id": "cached"}
-    dataset.save_dataset(observations, src, meta=header)
-    args = ("prepare", "--source", src, "--out", dest, "--vocab", "catalogue",
-            "--variants", "levels", "--dedupe")
+    src, dest = tmp_path / "store.sqlite3", tmp_path / "training.gz"
+    with BattleStore(src) as store:
+        crawl = store.create_crawl("projection")
+        store.add_batch(crawl, [*observations, observations[0]])
+    args = ("export", "--store", src, "--out", dest, "--catalogue", "cached",
+            "--vocab", "catalogue", "--variants", "levels", "--dedupe")
     report = json.loads(command(*args, expected=0))
-    assert (report["deck_count"], report["collapsed"]) == (3, 517)
     decks, meta = dataset.load_dataset(dest, with_meta=True)
+    assert (report["deck_count"], meta["collapsed"], meta["source_count"]) == (3, 517, 520)
     assert [d["cards"][0] for d in decks] == ["Knight", "Evo Knight", "Evo[2] Knight"]
     assert all(d["type"] == "PvP" for d in decks)
     assert inspection.inspect_dataset(dest)["issues"] == []
@@ -207,9 +208,9 @@ def test_level_projection_replay_across_batches(tmp_path, monkeypatch, command):
     assert vocab.interpretation["variant_policy"] == "levels"
     assert len(encoding.encode_sequences(decks, "both", vocab)) == 24
     assert encoding.encode_sequences(decks[2:], "ignore", vocab) == encoding.encode_sequences(decks[:1], "ignore", vocab)
-    dataset.save_dataset([*observations, observations[0]], src, meta=header)
-    assert "duplicate" in command(*args, "--replace", expected=1)
-    assert dataset.load_dataset(dest) == decks
+    repeat = tmp_path / "repeat.gz"
+    command("export", "--store", src, "--out", repeat, "--repeat", dest, expected=0)
+    assert dataset.load_dataset(repeat, with_meta=True) == (decks, meta)
 
 
 @pytest.mark.parametrize("mode", ["both", "ignore", "default"])
