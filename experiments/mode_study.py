@@ -11,6 +11,7 @@ import random
 
 import numpy as np
 
+from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.dataset import is_valid_deck
 from clash_predictor.data.splitting import Corpus, DeckView
 from clash_predictor.vocab import Vocabulary, variant_token, vocabulary_from_metadata
@@ -53,22 +54,19 @@ def prepare():
             if mode == "ladder" or randomizer.random() < 0.10:
                 dst.write(line)
         assert digest.hexdigest() == header["deck_rows_sha256"]
-        raw = SOURCE.parent / "observations" / Path(header["source_path"]).name
-        wars = ROOT / "wars.jsonl.gz"
-        if not wars.exists():
-            with gzip.open(raw) as stream, gzip.open(wars, "wb", compresslevel=2) as cache:
-                next(stream)
-                for line in stream:
-                    if b'"riverRacePvP"' in line:
-                        cache.write(line)
         vocab = vocabulary()
-        with gzip.open(wars) as stream:
-            for line in stream:
-                r = json.loads(line)
+        name = SOURCE.name.removesuffix(".json.gz")
+        with BattleStore(readonly=True) as store:
+            _, crawls = store.export_limits((name,))
+            crawl_id, through = crawls[name]
+            for saved in store.iter_observations(crawl_id, through=through):
+                r = saved.observation
+                if r["battle_type"] != "riverRacePvP":
+                    continue
                 day = r["id"].split("_")[1][:8]
                 if day not in DAYS:
                     continue
-                assert r["battle_type"] == "riverRacePvP" and not r["support_cards"]
+                assert not r["support_cards"]
                 row = dict(id=r["id"], mode=r["game_mode"]["name"], type=r["battle_type"],
                            tower_troop=UNKNOWN, cards=[variant_token(c["name"], c["evolutionLevel"])
                                                       for c in r["cards"]])

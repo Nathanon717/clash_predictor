@@ -5,8 +5,7 @@ Supercell fills Trophy Road with bots. It labelled an opponent a bot with
 **1,000 or more battles and no star points**. It checked that rule against the
 opponent's own battle log: a match against a real person also appears in that
 person's log, and a match against a bot does not. The two agreed 95% of the time.
-We reproduced both checks on our crawls with `experiments/bot_study.py`. Battles in
-the sealed window were excluded.
+We reproduced both checks on our crawls with `experiments/bot_study.py`. The published samples used December crawls.
 
 ## Method
 

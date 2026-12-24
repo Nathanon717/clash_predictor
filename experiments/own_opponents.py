@@ -9,10 +9,10 @@ crawl never reads the owner's log.
       Fetch the owner's battle log and append new battles to data/raw/own_battles.jsonl.
       The log keeps only the latest battles, so run it at least every few hours of play.
 
-  python -m experiments.own_opponents score [--model PATH ...] [--pool FILE ...]
+  python -m experiments.own_opponents score [--model PATH ...] [--pool CRAWL ...]
       For each logged Ranked or Trophy Road battle, the pool is every observation
-      collected before that battle started, from the observation files, without
-      rows read from the owner's log. Contexts are uniform random reveals of the
+      collected before that battle started, from the selected store crawls,
+      excluding sightings read from the owner's log. Contexts are uniform random reveals of the
       opponent's deck, EVAL_DRAWS per reveal count, as in the studies.
 
 Arms: popularity; exact pooled retrieval (no answer without a match); retrieval
@@ -22,7 +22,6 @@ goes to experiments/local/own/summary.json.
 """
 
 import argparse
-import gzip
 import hashlib
 import json
 import subprocess
@@ -35,12 +34,12 @@ import requests
 
 from clash_predictor.config import API_BASE, OWN_TAG, get_api_key
 from clash_predictor.data import collection
+from clash_predictor.data.battle_store import STORE_PATH, BattleStore
 from clash_predictor.data.catalogue import utc_now
 from clash_predictor.data.observations import build_observation, legacy_deck
 from clash_predictor.data.task import EVAL_DRAWS, EVAL_SEED
 
 BATTLES = Path("data/raw/own_battles.jsonl")
-OBSERVATIONS = Path("data/datasets/observations")
 OUT = Path("experiments/local/own")
 TYPES = {"pathOfLegend": "ranked", "PvP": "ladder"}
 
@@ -110,57 +109,63 @@ def own_contexts():
 
 # Pool ------------------------------------------------------------------------
 
-def pool_files(paths):
-    if paths:
-        return [Path(p) for p in paths]
-    return sorted(p for p in OBSERVATIONS.glob("*.json.gz") if not p.name.startswith("."))
+def build_pool(crawls=None, store_path=STORE_PATH):
+    """Use each deck's earliest eligible sighting in the selected crawl prefixes."""
+    with BattleStore(store_path, readonly=True) as store:
+        if not crawls:
+            crawls = [name for name, in store._db.execute("SELECT name FROM crawls ORDER BY name")]
+        _, limits = store.export_limits(crawls)
+        path = Path(store_path).resolve()
+        fingerprint = hashlib.sha256(json.dumps(
+            [str(path), path.stat().st_ctime_ns, OWN_TAG, list(limits.items())]
+        ).encode()).hexdigest()[:16]
+        cache = OUT / f"pool_{fingerprint}.npz"
+        if cache.exists():
+            with np.load(cache, allow_pickle=False) as data:
+                return {key: data[key] for key in data.files}, list(limits)
+        pool = _read_pool(store, limits)
+    OUT.mkdir(parents=True, exist_ok=True)
+    np.savez(cache, **pool)
+    return pool, list(limits)
 
 
-def build_pool(files):
-    """Every unique Ranked or Trophy Road observation not read from the owner's log, by collection time."""
-    fingerprint = hashlib.sha256(json.dumps(
-        [(p.as_posix(), p.stat().st_size, p.stat().st_mtime_ns) for p in files]).encode()).hexdigest()[:16]
-    cache = OUT / f"pool_{fingerprint}.npz"
-    if cache.exists():
-        with np.load(cache, allow_pickle=False) as data:
-            return {key: data[key] for key in data.files}
-    names, players, seen = {}, {}, set()
+def _read_pool(store, limits):
+    names, players, seen = {}, {}, {}
     cards, collected, owners = [], [], []
     counts = Counter()
-    for path in files:
-        with gzip.open(path) as src:
-            header = json.loads(next(src))
-            assert header.get("_meta"), path
-            for line in src:
-                obs = json.loads(line)
-                counts["read"] += 1
-                if obs["battle_type"] not in TYPES:
-                    continue
-                if obs["opponent"]["tag"] == OWN_TAG:
-                    counts["own_log"] += 1
-                    continue
-                if obs["id"] in seen:
-                    counts["duplicate"] += 1
-                    continue
-                seen.add(obs["id"])
-                try:
-                    deck = legacy_deck(obs["id"], None, None, obs["cards"], obs["support_cards"])
-                except ValueError:
-                    counts["unsupported"] += 1
-                    continue
-                cards.append([names.setdefault(c, len(names)) for c in deck["cards"]])
-                collected.append(_ms(obs["collected_at"]))
-                owners.append(players.setdefault(obs["player"]["tag"], len(players)))
-        print(f"  read {path.name}: {counts['read']:,} rows so far", flush=True)
+    for name, (crawl_id, through) in limits.items():
+        for saved in store.iter_observations(crawl_id, through=through):
+            obs = saved.observation
+            counts["read"] += 1
+            if obs["battle_type"] not in TYPES:
+                continue
+            side = (obs.get("log") or {}).get("side")
+            log_owner = obs["player"] if side == "owner" else obs["opponent"]
+            if log_owner["tag"] == OWN_TAG:
+                counts["own_log"] += 1
+                continue
+            when = _ms(obs["collected_at"])
+            if saved.deck_id in seen:
+                i = seen[saved.deck_id]
+                collected[i] = min(collected[i], when)
+                counts["duplicate"] += 1
+                continue
+            try:
+                deck = legacy_deck(obs["id"], None, None, obs["cards"], obs["support_cards"])
+            except ValueError:
+                counts["unsupported"] += 1
+                continue
+            seen[saved.deck_id] = len(collected)
+            cards.append([names.setdefault(c, len(names)) for c in deck["cards"]])
+            collected.append(when)
+            owners.append(players.setdefault(obs["player"]["tag"], len(players)))
+        print(f"  read {name}: {counts['read']:,} rows so far", flush=True)
     order = np.argsort(np.array(collected, dtype=np.int64), kind="stable")
-    pool = {"cards": np.array(cards, dtype=np.int16)[order],
+    return {"cards": np.array(cards, dtype=np.int16).reshape(-1, 8)[order],
             "collected": np.array(collected, dtype=np.int64)[order],
             "player": np.array(owners, dtype=np.int32)[order],
             "names": np.array(list(names)), "players": np.array(list(players)),
             "counts": np.array(json.dumps(counts))}
-    OUT.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, **pool)
-    return pool
 
 
 def _deck_keys(cards):
@@ -268,8 +273,8 @@ def score(args):
     battles, skipped = own_contexts()
     if not battles:
         raise SystemExit(f"no Ranked or Trophy Road battles in {BATTLES}; run the log command first")
-    files = pool_files(args.pool)
-    pool = Pool(build_pool(files))
+    data, crawls = build_pool(args.pool, args.store)
+    pool = Pool(data)
     rng = np.random.default_rng(EVAL_SEED)
     contexts, meta = [], []
     for b in battles:
@@ -319,7 +324,7 @@ def score(args):
         "code_revision": _revision(), "scored_at": utc_now(), "battles": len(battles),
         "skipped": dict(skipped), "opponents": int(opponents.max() + 1),
         "modes": dict(Counter(b["mode"] for b in battles)),
-        "pool_files": [p.name for p in files], "pool_rows": len(pool.collected),
+        "pool_crawls": crawls, "pool_rows": len(pool.collected),
         "draws_per_reveal": EVAL_DRAWS, "models": [str(p) for p in args.model],
         "seen_player_pct": round(100 * np.mean([pool.first_player.get(b["opponent"], pool.cutoff(b["time"]))
                                                < pool.cutoff(b["time"]) for b in battles]), 1),
@@ -355,6 +360,7 @@ if __name__ == "__main__":
     scorer = sub.add_parser("score")
     scorer.add_argument("--model", action="append", default=[], type=Path,
                         help="checkpoint for the model arms (repeat for seeds, averaged)")
-    scorer.add_argument("--pool", action="append", help="observation file (default: all of them)")
+    scorer.add_argument("--store", type=Path, default=STORE_PATH)
+    scorer.add_argument("--pool", action="append", help="crawl name (default: all crawls)")
     args = parser.parse_args()
     log() if args.action == "log" else score(args)

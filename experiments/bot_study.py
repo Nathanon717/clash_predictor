@@ -6,7 +6,7 @@ log check applies directly: a real player's match is in their own log too, a bot
 is not. Its profile rule (1,000+ battles and no star points) needs player profiles,
 which `profiles` fetches for a stratified sample of deck owners.
 
-    python -m experiments.bot_study extract broad_20261216.json.gz --out rows.jsonl
+    python -m experiments.bot_study extract broad_20261216 --out rows.jsonl
     python -m experiments.bot_study profiles --rows rows.jsonl --out profiles.json
     python -m experiments.bot_study report --rows rows.jsonl --profiles profiles.json
     python -m experiments.bot_study predictability --rows rows.jsonl
@@ -15,7 +15,6 @@ which `profiles` fetches for a stratified sample of deck owners.
 import argparse
 import json
 import random
-import sqlite3
 import sys
 import time
 from collections import Counter, defaultdict
@@ -24,9 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
-STATE = Path("data/datasets/.collection")
-# Battles in the sealed window are never explored (docs/sealed_test.md).
-SEALED = ("2026-12-17T12:35:06", "2026-12-18T00:00:00")
+from clash_predictor.data.battle_store import BattleStore
+
 LADDER = "PvP"
 PROFILE_FIELDS = ("battleCount", "starPoints", "expLevel", "expPoints", "totalExpPoints",
                   "trophies", "bestTrophies", "wins", "losses", "totalDonations")
@@ -37,15 +35,13 @@ def standard_level(card):
     return None if level is None or top is None else level + 16 - top
 
 
-def rows(db):
-    for (payload,) in db.execute("select payload from observations order by seq"):
-        o = json.loads(payload)
+def rows(observations):
+    for saved in observations:
+        o = saved.observation
         if (o.get("log") or {}).get("side") == "owner":
             # A saved owner deck replaces the mirrored row that the in_log label needs.
             raise ValueError("this study needs a crawl that kept only opponents' decks")
         stamp = o["battle_time"]
-        if SEALED[0] <= stamp < SEALED[1]:
-            continue
         levels = [x for x in map(standard_level, o["cards"]) if x is not None]
         p, q = o["player"], o["opponent"]
         yield {
@@ -61,14 +57,19 @@ def rows(db):
 
 
 def extract(name, out):
-    db = sqlite3.connect(f"file:{STATE / (name + '.sqlite3')}?mode=ro", uri=True)
-    fetched = [t for (t,) in db.execute("select tag from players where state='done'")]
-    with open(out, "w") as f:
-        f.write(json.dumps({"source": name, "fetched": fetched}) + "\n")
-        for n, row in enumerate(rows(db)):
-            f.write(json.dumps(row) + "\n")
-            if n % 250000 == 0:
-                print(n, file=sys.stderr)
+    name = name.removesuffix(".json.gz")
+    with BattleStore(readonly=True) as store:
+        _, crawls = store.export_limits((name,))
+        crawl_id, through = crawls[name]
+        fetched = store.fetched_players(crawl_id)
+        if not fetched:
+            raise ValueError(f"{name} has no fetched players in the store")
+        with open(out, "w") as f:
+            f.write(json.dumps({"source": name, "fetched": fetched}) + "\n")
+            for n, row in enumerate(rows(store.iter_observations(crawl_id, through=through))):
+                f.write(json.dumps(row) + "\n")
+                if n % 250000 == 0:
+                    print(n, file=sys.stderr)
 
 
 def load(path):
@@ -250,8 +251,7 @@ def report(path, profiles_path):
 def predictability(path, pool_before="2026-12-16", query_before="2026-12-17", seed=0, n=3000):
     """Co-occurrence retrieval recall of hidden cards, bot-like versus human ladder decks.
 
-    Pool: ladder battles before pool_before. Queries: battles up to query_before, so the
-    Dec 17 dev-test fold and the sealed window are never touched.
+    Pool: ladder battles before pool_before. Queries: battles from pool_before until query_before.
     """
     head, obs = load(path)
     obs = label(head, [o for o in obs if o["type"] == LADDER])

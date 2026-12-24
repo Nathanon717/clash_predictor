@@ -1,4 +1,4 @@
-﻿"""Run a paired model comparison on a new, resumable battle-log crawl."""
+"""Run a paired model comparison on a new, resumable battle-log crawl."""
 
 import argparse
 import json

@@ -462,6 +462,13 @@ class BattleStore:
         finally:
             self._db.rollback()
 
+    def fetched_players(self, crawl_id):
+        """Return fetched player tags in the crawl's original queue order."""
+        return [_untag_key(tag) for tag, in self._db.execute(
+            "SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = 'done' ORDER BY seq",
+            (crawl_id,),
+        )]
+
     def iter_observations(self, crawl_id=None, *, batch_size=1000, through=None):
         """Stream a fixed prefix in insertion or crawl sighting order.
 

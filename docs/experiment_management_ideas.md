@@ -1,7 +1,7 @@
 # Experiment management research ideas
 
 These proposals concern how to spend a research budget. Use development
-folds throughout and keep the final benchmark sealed.
+folds throughout and confirm final comparisons on a [fresh test](fresh_test.md).
 
 ## When does early elimination favor the wrong objective?
 

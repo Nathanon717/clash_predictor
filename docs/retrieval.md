@@ -113,7 +113,7 @@ reads an arbitrary prediction pool. Live lookup cannot detect a held-out
 row supplied as training data. Missing IDs preclude replay guarantees.
 Use time splits for future play, player splits for unseen owners and deck
 splits for novel base sets. Inspect recurrence and coverage before comparing
-results. Keep test sealed while selecting policies.
+results. Select policies on validation and compare them on a [fresh test](fresh_test.md).
 
 One-off file queries stream through a temporary SQLite ID ledger. Allow
 temporary disk proportional to distinct IDs. Repeated queries use 32-bit

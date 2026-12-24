@@ -86,7 +86,7 @@ owner-clustered 95% intervals:
 | 7 | +0.015 [−0.052, +0.081] | +0.085 [+0.016, +0.154] | −0.057 [−0.126, +0.011] |
 
 The test fold had already been scored by five studies
-([sealed test](sealed_test.md)), so the small test changes above do not
+([historical confirmation](fresh_test.md#historical-result-from-dec-22-2026)), so the small test changes above do not
 rank the variants.
 
 Fast v1, screening only (use `--precision bf16 --lr 0.005 --max-iter 38 --patience 39` on GPUs without FP8):

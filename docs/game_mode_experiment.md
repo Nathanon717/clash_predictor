@@ -101,7 +101,7 @@ This comparison is not yet fair. The two dedicated models trained on twice the d
 ## Known game mode as an input
 
 The embedding variant's gain over Baseline v1 was confirmed on the
-[sealed window](sealed_test.md): +0.513 points, 98.33% interval [+0.483, +0.544].
+[historical confirmation window](fresh_test.md#historical-result-from-dec-22-2026): +0.513 points, 98.33% interval [+0.483, +0.544].
 
 Run from the repository root with CUDA, the local scale study pool and the
 saved [Baseline v1](baseline.md) metadata and scores.

@@ -4,7 +4,6 @@ import argparse
 import gzip
 import json
 import random
-import sqlite3
 import time
 import zlib
 from collections import Counter
@@ -14,16 +13,24 @@ from threading import local
 
 import requests
 
+from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.collection import BattleLogClient, get_api_key
 from clash_predictor.vocab import variant_token
+
+
+def source_players():
+    name = "broad_20261216"
+    with BattleStore(readonly=True) as store:
+        _, crawls = store.export_limits((name,))
+        return store.fetched_players(crawls[name][0])
 
 
 def main(follow):
     folder = Path("experiments/local/modes")
     folder.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect("file:data/datasets/.collection/broad_20261216.json.gz.sqlite3?mode=ro",
-                         uri=True) as db:
-        players = [tag for tag, in db.execute("SELECT tag FROM players WHERE state='done' ORDER BY seq")]
+    players = source_players()
+    if not players:
+        raise ValueError("broad_20261216 has no fetched players in the store")
     random.Random(42).shuffle(players)
     suffix = "_follow" if follow else ""
     visited = set()

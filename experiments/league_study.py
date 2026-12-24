@@ -4,8 +4,7 @@
   python -m experiments.league_study status   progress, timings and time left
   python -m experiments.league_study report   reprint the report from finished scores
 
-Data: leagues_L1..L7.json.gz (Dec 19-21), before the sealed leagues_dec21
-window (Dec 21 00:00 UTC onwards), which is never read. Every league gets the
+Data: leagues_L1..L7.json.gz, through Dec 20 UTC. Every league gets the
 same time boundaries, then a random sample per fold (seed 11) down to the
 smallest league, so all seven folds have equal sizes:
 
@@ -39,7 +38,6 @@ Intervals are conditional on the fits, owner-clustered across all test folds.
 
 import argparse
 import ctypes
-import gzip
 import json
 import math
 import os
@@ -51,13 +49,12 @@ from pathlib import Path
 
 import numpy as np
 
-from experiments import seal
+from clash_predictor.data.dataset import open_dataset
 from experiments.baseline import precision
 
 LEAGUES = tuple(range(1, 8))
 SOURCES = {n: Path(f"data/datasets/leagues_L{n}.json.gz") for n in LEAGUES}
-SEALED = "leagues_dec21"
-VAL_START, TEST_START, SEAL_START = "2026-12-20T18:00:00", "2026-12-20T21:00:00", "2026-12-21T00:00:00"
+VAL_START, TEST_START, TEST_END = "2026-12-20T18:00:00", "2026-12-20T21:00:00", "2026-12-21T00:00:00"
 SIZES = {"train": 287_009, "val": 56_696, "test": 50_178}
 FOLD_SEED = 11
 SEEDS = (11, 22, 33)
@@ -137,22 +134,25 @@ class Data:
     def __init__(self, sizes=SIZES):
         from clash_predictor.data.splitting import Corpus, DeckView
         from experiments.mode_study import vocabulary
-        sealed, _ = seal.load(SEALED)
-        sealed = set(sealed)
         self.league_of = []
         counts = {}
+
+        end_stamp = TEST_END.replace("-", "").replace(":", "")
 
         def rows():
             for league, path in SOURCES.items():
                 kept = 0
-                for row in seal.rows(path):
-                    if seal.battle_time(row["id"]) >= SEAL_START[:19]:
-                        continue
-                    assert row["id"] not in sealed and row["type"] == "pathOfLegend", row["id"]
-                    row["type"] = "ranked"
-                    self.league_of.append(league)
-                    kept += 1
-                    yield row
+                with open_dataset(path) as (header, source):
+                    if not header:
+                        raise ValueError(f"missing dataset header: {path}")
+                    for row in source:
+                        if row["id"].rsplit("_", 1)[1] >= end_stamp:
+                            continue
+                        assert row["type"] == "pathOfLegend", row["id"]
+                        row["type"] = "ranked"
+                        self.league_of.append(league)
+                        kept += 1
+                        yield row
                 counts[league] = kept
 
         self.corpus = Corpus(rows())
@@ -161,9 +161,9 @@ class Data:
         data = self.corpus.data
         league = self.league_of[data["ordinal"]]
         times = data["time"]
-        assert times.max() < ms(SEAL_START)
+        assert times.max() < ms(TEST_END)
         bounds = {"train": (None, ms(VAL_START)), "val": (ms(VAL_START), ms(TEST_START)),
-                  "test": (ms(TEST_START), ms(SEAL_START))}
+                  "test": (ms(TEST_START), ms(TEST_END))}
         self.folds = {}
         for n in LEAGUES:
             for fold, (lo, hi) in bounds.items():
@@ -431,7 +431,7 @@ def report(data, seeds):
     owners = _owner_codes(data)
     test_n = {n: len(data.folds["test", n]) for n in LEAGUES}
     res = {"leagues": {}, "seeds": list(seeds), "sizes": SIZES,
-           "boundaries": dict(val=VAL_START, test=TEST_START, sealed_from=SEAL_START)}
+           "boundaries": dict(val=VAL_START, test=TEST_START, test_end=TEST_END)}
     model_test = {}   # (arm, n) -> per-deck recall (decks, 7), seed mean
     seed_means = {}   # (arm, n) -> per-seed Mean Recall@H
     for arm in ARMS:
@@ -550,7 +550,7 @@ def render(res):
                      f"{'+' if v['expected_sign'] > 0 else '-'} | {sp} | {'yes' if v['supported'] else 'no'} |")
     lines += ["", "Intervals are conditional on these fits; seed spread is in results.json "
               "(dedicated_seeds). Every result here is from the study's own test fold; confirmation "
-              "needs the sealed leagues_dec21 window and a decision rule written first.", ""]
+              "needs a fresh test on battles collected after the study data.", ""]
     return "\n".join(lines)
 
 
@@ -682,7 +682,7 @@ def run(args):
         data = Data(sizes)
         data.save_folds(OUT / "folds.npz")
         (OUT / "folds.json").write_text(json.dumps(dict(
-            sizes=sizes, source_rows=data.source_counts, boundaries=[VAL_START, TEST_START, SEAL_START],
+            sizes=sizes, source_rows=data.source_counts, boundaries=[VAL_START, TEST_START, TEST_END],
             train_sets={a: len(ix) for a, ix in data.train_sets.items()},
             epochs={a: args.epochs or epochs_for(len(ix)) for a, ix in data.train_sets.items()}), indent=1))
         progress.done("prepare")

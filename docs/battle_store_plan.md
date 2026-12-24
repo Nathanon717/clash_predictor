@@ -38,7 +38,18 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 6
+Phase 6 in progress, steps 4?5. The handoff count called for a fresh session. The study changes and sharded checker are committed, and all 327 pytest tests passed in three disjoint groups. Mode-capture player order, the bot extract and the owner's retrieval pool passed their store smoke checks. The mode and league study checks are in the detached smoke job. The documented broad audit replay matched its published deck-row hash. No data has been deleted and the Ranked crawl has not started.
+
+The backup is `E:/Backups and Storage/clash-battle-store-20261224/battles.sqlite3` (7,207,931,904 bytes). Detached PID 4340 verifies both databases, backup first, with three read-only shards each. See `.test-tmp/cleanup/import-checks.log` and the shard logs and reports alongside it. If interrupted, resume from the repo root with `python -u -c "import runpy; runpy.run_path('.test-tmp/cleanup/import_checks.py')"`. The supervisor validates complete coverage and writes `backup-combined.json` and `live-combined.json`. Detached study PID 29880 logs to `.test-tmp/cleanup/study-checks.log`.
+
+The exact 94 deletion candidates and byte sizes are in `.test-tmp/cleanup/delete-inventory.tsv` (SHA-256 `393a2fbebc66b24e075b0ef35542c59ff2af24b7e7581af0ce3615fd31226ffc`). They total 57,652,694,759 bytes. The temporary gzip is a truncated copy of the broad crawl with 1,294,029 matching complete rows. The pre-cleanup inventory measured 65,435,312,289 bytes before the local audit replay export. The prior import recorded 8,432 differing rows, each differing on the two participants' names and clans, with zero training-field differences.
+
+Wait for the detached checks, then record their totals and stop at step 5 as BLOCKED for explicit deletion approval. Include the inventory and backup location in that handoff and state that a Ranked crawl may be writing to the store when step 6 resumes. The orchestrator owns starting that crawl after the BLOCKED handoff.
+
+```load
+run git status --short
+run tail -n 12 .test-tmp/cleanup/import-checks.log .test-tmp/cleanup/study-checks.log
+```
 
 ## Global context
 
@@ -116,7 +127,7 @@ Next: Phase 6
 - The live test used seed-11 Baseline v1 and the mode-aware embedding MLP selected at learning rate 0.003. Both checkpoint metadata files matched each other and the reconstructed training and validation fingerprints. The whole source pool, including held-out folds, set their legacy cutoff to 2026-12-17 12:35:05.973 UTC.
 - The sandboxed attempt timed out with zero sightings. The same crawl resumed with network access and a cached catalogue, scoring all 5,000 decks (4,748 Ranked, 252 Trophy Road, 121 previously known). Mean Recall@H rose by 1.01 percentage points overall (paired 95% CI +0.72 to +1.29). Start, timeout, resume and completion are in `experiments/fresh_tests.jsonl`.
 
-### 6. Sealing and the old files are gone
+### 6. Sealing and the old files are gone [in progress]
 
 **Outcome:** No code or doc refers to sealed windows as a live rule, study scripts read the store, and the old copies are deleted.
 

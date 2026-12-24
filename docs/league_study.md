@@ -6,8 +6,7 @@ leagues are easier, and how does behaviour change with league number?
 ## Setup
 
 - Data: `leagues_L1..L7.json.gz`, 600,000 Ranked decks per league, battles
-  Dec 19 to Dec 21. Everything from Dec 21 00:00 UTC on is sealed as
-  `leagues_dec21` (see [sealed_test.md](sealed_test.md)) and was not read.
+  from Dec 19 through Dec 20 UTC. The study ends at Dec 21 00:00 UTC.
 - Folds, the same boundaries for every league, then a random sample (seed 11)
   down to the smallest league: train before Dec 20 18:00 (287,009 decks),
   validation 18:00 to 21:00 (56,696), test 21:00 to 24:00 (50,178). No
@@ -155,7 +154,7 @@ Written before the run, Holm over four. Every p was below 1e-6.
 - All of this is from one 3-hour test block, scored once. The large effects
   (league trend, dedicated versus pooled models) are far beyond the intervals.
   The small hybrid differences (L1 +1.34, L7 +0.95, the rest within ±0.3)
-  need the sealed window before they decide anything.
+  need replication on a [fresh test](fresh_test.md).
 - Pf ran 13 epochs at the same budget. It may gain with longer training, which
   would narrow item 3, though Pf and Pm models differ by only 0.3 points.
 - The test window directly follows training, so a model in production, which
@@ -166,8 +165,7 @@ Written before the run, Holm over four. Every p was below 1e-6.
 
 ## Next
 
-- Agree a decision rule for `leagues_dec21` before scoring it. Candidates:
-  dedicated hybrid against the Pf hybrid in L1 and L7, the only hybrid gaps
-  near one point.
+- Compare the dedicated hybrid against the Pf hybrid in L1 and L7 on a
+  fresh test. These were the only hybrid gaps near one point.
 - Per-league retrieval pools in front of the Pf model, which would separate
   the pool's effect from the model's.

@@ -356,7 +356,13 @@ def main():
     parser.add_argument("--league-timing", action="store_true", help="use only the timing crawls")
     parser.add_argument("--batch-size", type=int, default=1000)
     parser.add_argument("--after", help="resume a check after a crawl saved in its report")
+    parser.add_argument("--shard", nargs=2, type=int, metavar=("INDEX", "COUNT"),
+                        help="check one of COUNT size-balanced crawl groups (INDEX starts at 1)")
     args = parser.parse_args()
+    if args.shard:
+        index, count = args.shard
+        if args.command != "check" or not args.report or not 1 <= index <= count:
+            parser.error("--shard requires check, an explicit --report and 1 <= INDEX <= COUNT")
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
     if args.league_timing and args.store.resolve() == STORE_PATH.resolve():
@@ -364,6 +370,16 @@ def main():
     store = args.store.resolve()
     root = args.datasets.resolve()
     runs = sources(root, args.league_timing)
+    if args.shard:
+        if count > len(runs):
+            parser.error("--shard COUNT cannot exceed the number of crawls")
+        loads = [0] * count
+        assignments = {}
+        for name, files in sorted(runs, key=lambda run: run[1][0].rows, reverse=True):
+            slot = min(range(count), key=loads.__getitem__)
+            assignments[name] = slot
+            loads[slot] += files[0].rows
+        runs = [(name, files) for name, files in runs if assignments[name] == index - 1]
     if args.command == "import":
         if args.after or args.report:
             parser.error("--after and --report are for check only")

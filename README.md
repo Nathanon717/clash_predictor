@@ -162,11 +162,11 @@ datasets, population slices, paired uncertainty, limitations and the final
 test procedure. [Research ideas](docs/evaluation_and_benchmarking_ideas.md)
 are separate.
 
-### Sealed test windows and real opponents
+### Fresh tests and real opponents
 
 The Dec 17 05:00–12:35 test fold has been scored by several studies and now
-works as a second validation set. [Sealed test windows](docs/sealed_test.md)
-lists the windows frozen for confirmation, their decision rules and every look.
+works as a second validation set. [Fresh tests](docs/fresh_test.md) describe
+how to score models on battles newer than their source data.
 
 The owner's own battles are the real target distribution: crawl test players
 recur in the retrieval pool more than a random opponent does. Log them and
@@ -178,8 +178,9 @@ python -m experiments.own_opponents score --model PATH
 ```
 
 The battle log keeps only recent battles, so run `log` at least every few
-hours of play. `score` reads every observation file once into a cached pool
-under `experiments/local/own/`. Rows read from the owner's log are left out.
+hours of play. `score` reads store sightings into a cached pool under
+`experiments/local/own/`. Use `--pool CRAWL` to select named crawls. The pool uses
+each deck's first eligible sighting and excludes sightings from the owner's log.
 
 ## Local research files
 

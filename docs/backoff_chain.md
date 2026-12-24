@@ -6,7 +6,7 @@ revealed cards. Training on those cases alone made it worse at them.
 
 Numbers are from the scale study's validation fold, 10,000 decks per mode
 ([split](baseline.md#data-and-protocol)), except for one confirmation. The
-k = 1 chain was scored once on the [sealed window](sealed_test.md) of 17
+k = 1 chain was scored once on the [historical confirmation window](fresh_test.md#historical-result-from-dec-22-2026) of 17
 December, 12:35 to 24:00 UTC. It gained **+0.454** [+0.425, +0.484] over the
 earlier route, 44.233 against 43.778 (98.33% interval).
 
@@ -128,8 +128,7 @@ reports changes from the first checkpoint listed. Results stay in
 
 - Add the chain to the prediction API, which still uses pooled retrieval and
   has no mode argument.
-- Repeat the confirmation on a later window. The gain is under the 0.5 points
-  the [sealed test rules](sealed_test.md) ask for from a single window.
+- Repeat the +0.454-point comparison on a [fresh test](fresh_test.md).
 - Fit a mode-aware MLP on all decks with square-root weights, three seeds,
   and score it as the last rung. Expect about +0.1 overall.
 - Reduce misses with a larger or fresher pool and

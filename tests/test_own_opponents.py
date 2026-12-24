@@ -1,9 +1,9 @@
-import gzip
 import json
 
 import pytest
 
 from clash_predictor.config import OWN_TAG
+from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.observations import build_observation
 from experiments import own_opponents as own
 
@@ -25,10 +25,10 @@ def observation(owner, player, stamp, collected, cards=DECK):
 
 
 @pytest.fixture
-def files(tmp_path, monkeypatch):
+def store_path(tmp_path, monkeypatch):
     monkeypatch.setattr(own, "OUT", tmp_path / "out")
     monkeypatch.setattr(own, "BATTLES", tmp_path / "own.jsonl")
-    pool = tmp_path / "pool.json.gz"
+    pool = tmp_path / "battles.sqlite3"
     rows = [
         # Collected before the second own battle only.
         observation("#X1", "#OPP", "20261219T000000.000Z", "2026-12-19T01:00:00.000Z"),
@@ -39,9 +39,14 @@ def files(tmp_path, monkeypatch):
         observation(OWN_TAG, "#OWNLOG", "20261218T000000.000Z", "2026-12-18T01:00:00.000Z",
                     cards=list("ABCDEFGY")),
     ]
-    with gzip.open(pool, "wt", encoding="utf-8") as out:
-        out.write(json.dumps({"_meta": True}) + "\n")
-        out.writelines(json.dumps(row) + "\n" for row in rows)
+    with BattleStore(pool) as store:
+        crawl = store.create_crawl("sample")
+        store.add_batch(crawl, rows)
+        later = store.create_crawl("first_in_name_order")
+        store.add(later, {**rows[0], "collected_at": "2026-12-19T10:00:00.000Z"})
+        own_log = {**rows[2], "player": rows[2]["opponent"], "opponent": rows[2]["player"],
+                   "id": OWN_TAG + "_20261218T000000.000Z", "log": {"side": "owner"}}
+        store.add(later, own_log)
     with own.BATTLES.open("w", encoding="utf-8") as out:
         for stamp in ("20261219T003000.000Z", "20261219T020000.000Z"):
             entry = {"fetched_at": "2026-12-19T03:00:00.000Z",
@@ -52,8 +57,10 @@ def files(tmp_path, monkeypatch):
     return pool
 
 
-def test_pool_is_frozen_before_each_battle_and_excludes_the_owners_log(files):
-    pool = own.Pool(own.build_pool([files]))
+def test_pool_is_frozen_before_each_battle_and_excludes_the_owners_log(store_path):
+    data, crawls = own.build_pool(store_path=store_path)
+    assert crawls == ["first_in_name_order", "sample"]
+    pool = own.Pool(data)
     assert len(pool.collected) == 2
     early, late = (pool.cutoff(own._ms(t)) for t in ("2026-12-19T00:30:00.000Z",
                                                      "2026-12-19T02:00:00.000Z"))
@@ -66,9 +73,9 @@ def test_pool_is_frozen_before_each_battle_and_excludes_the_owners_log(files):
     assert not pool.deck_seen(list("ABCDEFGZ"), late)
 
 
-def test_score_reports_recurrence_and_retrieval_gain(files):
+def test_score_reports_recurrence_and_retrieval_gain(store_path):
     class Args:
-        model, pool = [], [str(files)]
+        model, pool, store = [], ["sample"], store_path
 
     own.score(Args)
     summary = json.loads((own.OUT / "summary.json").read_text())

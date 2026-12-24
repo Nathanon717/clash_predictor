@@ -122,12 +122,11 @@ partitions are suitable for exploratory inference, with no clean holdout claim.
 
 ## Reproduce the workflow
 
-Run from the checkout. The capture, snapshots and generated gzips are local
-and ignored by Git. Substitute another saved source on a different machine.
-Use a fresh output name when rebuilding.
+Run from the checkout with the imported `broad-live` crawl in the battle store
+and its catalogue snapshot cached. Use a fresh output name when rebuilding.
 
 ```sh
-python exp.py prepare --source audit-20261216-000334/observations/broad-live.json.gz.c1e6bf674e0b470a9263819d27ba594a.10000.json.gz --out broad_20261216_levels.json.gz --vocab catalogue --names catalogue --variants levels
+python exp.py export --crawl broad-live --catalogue 9785a397157ce52e040c7996c7d610fce20ac0bc727170ba5b832559ccdc1abc --out broad_20261216_levels.json.gz --vocab catalogue --names catalogue --variants levels
 python exp.py inspect --dataset broad_20261216_levels.json.gz
 python exp.py split --dataset broad_20261216_levels.json.gz --battle-type pathOfLegend --val-from 2026-12-14 --test-from 2026-12-15
 python exp.py split --dataset historical/new_set_50k.json.gz --compare historical/1million.json.gz
