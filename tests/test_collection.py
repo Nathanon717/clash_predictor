@@ -1653,3 +1653,22 @@ def test_fresh_short_or_interrupted_crawl_resumes_same_sightings(
         _, limits = store.export_limits(["test-resume"])
         assert limits["test-resume"][1] == 2
         assert store.deck_count == 2
+
+
+def test_queue_lookups_do_not_scan_every_player():
+    with BattleStore(":memory:") as store:
+        work = CrawlState(store, store.create_crawl("queue"))
+        frontier = collection.Frontier(work, [f"#P{index:04d}" for index in range(5000)])
+        steps = [0]
+
+        def step():
+            steps[0] += 1
+
+        frontier.lanes.update(range(1, 8))
+        store._db.set_progress_handler(step, 100)
+        for _ in range(8):
+            assert frontier.pop()
+        frontier.pending()
+        frontier.recycle(None)
+        # A scan of the players takes hundreds of these 100-instruction steps per lookup.
+        assert steps[0] < 200

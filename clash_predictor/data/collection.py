@@ -514,7 +514,8 @@ class Frontier:
 
     def pending(self):
         return [_untag_key(tag) for tag, in self.db.execute(
-            "SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = 'pending' ORDER BY seq",
+            """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
+               WHERE crawl_id = ? AND state = 'pending' ORDER BY seq""",
             (self.id,),
         )]
 
@@ -540,7 +541,8 @@ class Frontier:
                 return
             if before is None:
                 tags = self.db.execute(
-                    "SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = 'failed' LIMIT 100",
+                    """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
+                       WHERE crawl_id = ? AND state = 'failed' LIMIT 100""",
                     (self.id,),
                 ).fetchall()
             else:
@@ -557,8 +559,10 @@ class Frontier:
     def _lane_head(self, lane, states):
         for state in states:
             row = self.db.execute(
-                """SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = ? AND league IS ?
-                   ORDER BY seq LIMIT 1""",
+                # Left to itself, SQLite walks the primary key, which takes longer
+                # with every player the crawl has found.
+                """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
+                   WHERE crawl_id = ? AND state = ? AND league IS ? ORDER BY seq LIMIT 1""",
                 (self.id, state, lane),
             ).fetchone()
             if row:
