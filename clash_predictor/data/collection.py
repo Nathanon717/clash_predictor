@@ -46,6 +46,8 @@ COMMIT_INTERVAL_S = 1
 PROGRESS_INTERVAL_S = 5
 REFETCH_AFTER = timedelta(hours=4)
 RETRY_WAIT_S = 60
+# Pauses spent on one seed request before it is given up as that request's own fault.
+SEED_PAUSES = 3
 HEALTHY_LOGS = {"fetched", "empty_log"}
 
 
@@ -126,7 +128,7 @@ class BattleLogClient:
         self.concurrency = Concurrency(max_workers)
         self.active = 0
         self.throttled_until = 0
-        self.requests = self.retries = 0
+        self.requests = self.retries = self.answers = 0
         self.errors = Counter()
         self.player_outcomes = Counter()
         self.measured = local()
@@ -183,6 +185,7 @@ class BattleLogClient:
 
     def _get(self, path, session, *, attempts, leaderboard=False):
         ready_at = 0
+        answers = self.answers
         for attempt in range(attempts):
             timeout = self._begin_request(ready_at, attempt > 0)
             if timeout is None:
@@ -209,6 +212,8 @@ class BattleLogClient:
                     if leaderboard:
                         rows = rows.get("items") if isinstance(rows, dict) else None
                     if isinstance(rows, list):
+                        with self.lock:
+                            self.answers += 1
                         return ("fetched" if rows else "empty_log"), rows
                     outcome, retryable = "malformed_response", False
                 elif status in (401, 403):
@@ -234,8 +239,10 @@ class BattleLogClient:
                     ready_at = time.monotonic() + delay
                     if outcome == "throttled":
                         self.throttled_until = max(self.throttled_until, ready_at)
+                    # Other requests succeeding meanwhile means one bad log, not an outage.
                     if (self.pause_on_failure and outcome not in {"bad_tag", "unavailable"}
-                            and (not retryable or attempt + 1 == attempts)):
+                            and (not retryable or attempt + 1 == attempts)
+                            and (self.answers == answers or outcome == "authentication_failed")):
                         self.unavailable.set()
                         self.slot_free.notify_all()
             if not retryable:
@@ -636,7 +643,16 @@ class SeedDiscovery:
 
     def choose(self, *, explore=False):
         attempted = {tag for tag in self.pool.sources if self.frontier.attempted(tag)}
+        attempted.update(probe["tag"] for probe in self.probes if "pauses" in probe)
         return self.pool.choose(attempted, explore=explore)
+
+    def _give_up(self):
+        """Count a pause against the pending request; True once it has had its share."""
+        if not self.client.unavailable.is_set() or self.client.authentication_failed.is_set():
+            return False
+        self.pending["pauses"] = self.pending.get("pauses", 0) + 1
+        self.checkpoint()
+        return self.pending["pauses"] >= SEED_PAUSES
 
     def _leaderboard(self, path):
         if self.pending is None:
@@ -646,7 +662,7 @@ class SeedDiscovery:
         outcome, items, counts = _probe_request(
             self.client, lambda session: self.client.leaderboard(path, session)
         )
-        if outcome == "cancelled" or self.client.halted():
+        if outcome == "cancelled" or self.client.halted() and not self._give_up():
             return False
         tags = [seeds.player_tag(item.get("tag"))
                 for item in (items or ())[:seeds.LEADERBOARD_LIMIT] if isinstance(item, dict)]
@@ -689,7 +705,8 @@ class SeedDiscovery:
             self.client, lambda session: self.client.fetch(tag, session, attempts=1)
         )
         self.client.record_player(outcome)
-        if (outcome == "cancelled" or self.client.remaining() == 0 or self.client.unavailable.is_set()
+        if (outcome == "cancelled" or self.client.remaining() == 0
+                or self.client.unavailable.is_set() and not self._give_up()
                 or outcome == "authentication_failed" and not diagnostic):
             return None
         return {**self.pending, "outcome": outcome}, battles, counts
@@ -1317,7 +1334,6 @@ def _crawl_named(work, config, selection):
         if stats["status"] == "api_failure":
             print(f"API unavailable; retrying in {RETRY_WAIT_S}s", file=sys.stderr, flush=True)
             time.sleep(RETRY_WAIT_S)
-            continue
         frontier = Frontier(work, ())
         if not frontier:
             before = (datetime.now(timezone.utc) - REFETCH_AFTER).isoformat(timespec="milliseconds")
@@ -1329,9 +1345,10 @@ def _crawl_named(work, config, selection):
                 discovery = saved.get("discovery")
                 if discovery is not None and not discovery["pending"]:
                     discovery.update(requests=0, leaderboards=[], probes=[])
-                print(f"No players due for another fetch; waiting {RETRY_WAIT_S}s",
-                      file=sys.stderr, flush=True)
-                time.sleep(RETRY_WAIT_S)
+                if stats["status"] != "api_failure":
+                    print(f"No players due for another fetch; waiting {RETRY_WAIT_S}s",
+                          file=sys.stderr, flush=True)
+                    time.sleep(RETRY_WAIT_S)
 
 
 def run(args, *, store_path=None):

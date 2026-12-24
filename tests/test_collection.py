@@ -1476,3 +1476,59 @@ def test_unlimited_crawl_preserves_large_queue_during_outage(cli, api, tmp_path,
     assert waits == 12 and stats["new_decks"] == 1
     assert set(players[:7]) <= set(recovery_calls)
     assert players[-2] in recovery_calls
+
+
+def test_unlimited_crawl_skips_a_log_that_always_fails(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    players = [f"#P{index:04d}" for index in range(20)]
+    monkeypatch.setattr(collection, "leaderboard_players", lambda *_: players)
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    begin_request = collection.BattleLogClient._begin_request
+    monkeypatch.setattr(collection.BattleLogClient, "_begin_request",
+                        lambda self, ready_at, retry: begin_request(self, 0, retry))
+    others = threading.Event()
+
+    def broken():
+        assert others.wait(10)
+        return Response(status=503)
+
+    def last():
+        others.set()
+        return Response(payload=[])
+
+    replies = {tag: Response(payload=[]) for tag in players}
+    replies[players[0]] = broken
+    replies[players[5]] = last
+    replies[players[-1]] = lambda: Response(payload=[battle(players[-2])])
+    install(replies)
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        assert len(waits) <= 3
+
+    monkeypatch.setattr(collection.time, "sleep", wait)
+    code, stats = cli(tmp_path / "broken", "--leaderboard", "global", "--workers", "4",
+                      "--max-store-gb", "0.0000501", automatic=True)
+    assert code == 0 and stats["status"] == "size_limit"
+    assert stats["new_decks"] == 1
+
+
+def test_unlimited_crawl_gives_up_on_a_seed_that_always_fails(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    install({LADDER_BOARD: Response(payload={"items": [{"tag": "#BAD"}, {"tag": "#START"}]}),
+             "#BAD": lambda: Response(status=503),
+             "#START": Response(payload=[battle("#P1")])})
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        assert len(waits) <= collection.SEED_PAUSES + 2
+
+    monkeypatch.setattr(collection.time, "sleep", wait)
+    code, stats = cli(tmp_path / "seed", "--mode", "ladder", "--mode", "ranked",
+                      "--max-store-gb", "0.0000501", automatic=True)
+    assert code == 0 and stats["status"] == "size_limit"
+    assert stats["new_decks"] == 1
+    assert "#BAD" in [tag for tag, _, _ in calls]
