@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-BLOCKED: May I run two more short verification crawls in the real store to confirm the revised layout stays within 600 bytes per new deck?
+Next: Phase 5
 
 ## Global context
 
@@ -66,6 +66,10 @@ BLOCKED: May I run two more short verification crawls in the real store to confi
 - [Phase 2] Keep the legacy raw files and states until the approved cleanup. The import verification report, including difference counts and examples needed before deletion, is git-ignored at `data/datasets/battles.sqlite3.legacy-check.json`.
 
 - [Phase 3] Training exports carry `newest_battle_time` for the latest row actually emitted, or null when none has a timestamp.
+
+- [Phase 4] Orchestrator decision, under the user's autonomy ruling: short live verification crawls into the real store that a phase's steps call for need no further approval. The long Ranked crawl is still the orchestrator's to start.
+- [Phase 4] Orchestrator decision: the paced replay (99.2%) shows only that the collector keeps up with the API, not that the 90% check passed. The unpaced result (45% of the old speed, before log sharing) must be measured again on the final code and reported as it is. Profile it once and take cheap wins, such as SQLite cache size. The phase may close below 90% unpaced if the collector sustains at least twice the live rate (5,000 decks/s) on a full-store copy, with the shortfall recorded for the user.
+- [Phase 4] Orchestrator decision: the unlimited crawl must survive a long outage that starts with a large queue. A test must show the queue is not worked through as failures while the API is down, and that crawling resumes with those players once it returns.
 
 ## Phases
 
@@ -95,29 +99,15 @@ BLOCKED: May I run two more short verification crawls in the real store to confi
 - `exp.py export` in `clash_predictor/data/battle_export.py` pins the deck and sighting limits. Crawl arguments are processed in order and each deck uses its first sighting across them. Replay checks the source and training row digests before publishing.
 - The full suite passed 334 tests. The ladder, Ranked and six-run League 1 exports matched all three legacy training checksums exactly using their recorded catalogue snapshot. Scoped and unscoped replay matched after adding new decks and sightings of existing decks.
 
-### 4. Crawls write to the store [in progress]
+### 4. Crawls write to the store [done]
 
-**Outcome:** `python collect.py` and `python exp.py collect` save straight to the store, skip what it already has, and no longer create a database, raw file or training file per crawl.
-
-**Steps:**
-1. Replace `Work` in `clash_predictor/data/collection_state.py` with the store. Each crawl gets a name, and `--resume NAME` continues it with its saved settings. As now, an OS-held lock stops two processes from running the same crawl.
-2. Remove `--out`, `--extend`, `--replace` and `--dedupe`, along with the publish step and the baseline import. Finishing a crawl marks it finished and drops its leftover queue in small batches, keeping the fetched players.
-3. `--target` counts newly saved decks. Report new decks and already known decks separately.
-4. A log counts towards the 80-log dry limit only if it gives the crawl no new sighting. Known decks are not a reason to stop.
-5. Add `--max-store-gb N`. At each commit, compare the store's size (`page_count` × `page_size`, 1 GB = 10^9 bytes) with N, and once it is passed, stop cleanly with its own status and exit code 0. The crawl stays unfinished, so `--resume` with a higher limit continues it.
-6. With `--max-store-gb` and no `--target`, nothing else ends the crawl by itself. API and network failures are waited out and retried. When the players run out, it reads again those it fetched longest ago, whose logs hold new battles by then, and waits if all of them were read in the last few hours.
-7. Move `crawl_leagues.py` onto the store: its per-league totals become queries over its own crawls.
-8. Update the README's collection section and the tests that assume per-crawl files.
-9. Run a short live crawl twice under two names, into the real store. The second should report known decks and save none of them again.
-
-**Verify:** `python -m pytest` passes, including interrupt and resume, a crawl that meets only known decks, a deck found by two crawls, stopping at the size limit and resuming with a higher one, and an unlimited crawl that survives an API outage and an empty queue. The live check in step 9 behaves as described, with at most 600 bytes of growth per new deck. Replaying the same fake logs through the old code (from a `git worktree`, writing to a temporary folder) and the new code against a temporary copy of the full store, the new one handles at least 90% of the old one's decks/s.
-
-**Implementer notes:** `clash_predictor/data/collection.py` is about 1,500 lines and `tests/test_collection.py` about 1,700; read `_start_run`, `_publish`, `CrawlProgress.consume` and `_keep_owner_decks` first. `_keep_owner_decks` skips known decks before checking the filters; a sighting needs the filters checked first. Keep the current behaviour of committing every 25 logs or every second, but not its open transaction: today one stays open from commit to commit, which would lock out a second crawl. Compression can take a quarter of a core at full speed, so keep it off the request threads. Today an outage ends a crawl within about a minute: failed players count as read and as dry logs, and because the dry count is saved, resuming ends at once as "exhausted". The size leaves out the WAL because a long read can inflate it for a while; empty it with a checkpoint when a crawl stops. The queue counts towards the size, so keep its rows small: the last big crawl found 3.2 million players from 375,000 logs. A crawl without a size limit that meets only known decks must still end through its time limit or an empty queue.
-
-- Both collection entry points write named crawls directly to the shared store. The league driver reads imported and new crawl totals there. The final suite passed 320 tests.
-- A 50,000-deck fake replay with eight workers and 125 ms per request measured 2,514 decks/s on the new collector and 2,534 on the previous collector (99.2%). A preliminary unpaced 100,000-deck replay before sharing log metadata measured 6,587 versus 14,753 decks/s.
-- The two authorized live crawls read the same 240 players. The first saved 9,994 new decks and saw 684 known decks. The second saw 10,678 known decks, all overlapping the first crawl, with zero new decks. The original store grew 610 bytes per new deck on the first crawl and 738 across both.
-- Sharing log metadata reduced the same live sightings to 575 bytes per new deck across both crawls on a temporary full-store copy, with every observation matching. This verifies the revised layout on replay. The real-store size result for the revised layout still needs two authorized short live crawls. The ignored harness at `.test-tmp/collector-verify/live.py` accepts a leaderboard offset (use `240` to sample different players). The temporary store copies and benchmark worktree were removed.
+- Both collection entry points write named, resumable crawls directly to the shared store. The league driver reads imported and new crawl totals there.
+- The suite passed 322 tests. Both entry points preserved all 500 queued players during 12 simulated one-minute API outage waits and resumed fetching after recovery. Empty-frontier recycling and size-limit resume also passed.
+- Two final live crawls read the same 240 players. The first saved 9,848 decks and saw 1,094 known decks. The second saw 10,942 known decks, all overlapping the first crawl, with zero new decks.
+- Sharing the fetched log metadata across both perspectives and discarding finished checkpoints brought pair growth down from 603 to 604 bytes in earlier live samples to 585.2 bytes per new deck. The final first crawl alone used 534.0 bytes per new deck.
+- On a temporary full-store copy the final paced replay (50,000 decks, eight workers, 125 ms per request) ran at 3,110 decks/s versus 3,159 (98.5%). The final unpaced replay (100,000 decks) ran at 6,586 versus 8,764 (75.1%). It missed 90% and met the approved 5,000 decks/s threshold.
+- The profile led to reuse of compressed sighting metadata and parsed battle timestamps. One 32 MiB SQLite cache trial reached 6,924 decks/s. The reported final results use the default cache.
+- Temporary store copies and the replay worktree were removed. The indefinite Ranked crawl remains for the orchestrator after the plan is complete.
 
 ### 5. A test crawls its own data
 

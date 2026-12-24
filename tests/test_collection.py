@@ -198,8 +198,8 @@ def test_failure_preserves_existing(cli, api, tmp_path, monkeypatch, response, m
         monkeypatch.setattr(collection.time, "monotonic", lambda: now[0])
 
         class ControlledClient(collection.BattleLogClient):
-            def __init__(self, *args):
-                super().__init__(*args)
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
                 self.stopped.wait = self.advance
 
             def advance(self, delay):
@@ -1432,6 +1432,47 @@ def test_unlimited_crawl_retries_unavailable_bootstrap(cli, api, tmp_path, monke
                       "--max-store-gb", "0.0000501", automatic=True)
     assert code == 0 and stats["status"] == "size_limit"
     assert stats["new_decks"] == 1
-    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, RANKED_BOARD,
-                                           LADDER_BOARD, RANKED_BOARD, "#START"]
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, RANKED_BOARD, RANKED_BOARD, "#START"]
     assert waits == [collection.RETRY_WAIT_S]
+
+
+def test_unlimited_crawl_preserves_large_queue_during_outage(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    players = [f"#P{index:04d}" for index in range(500)]
+    monkeypatch.setattr(collection, "leaderboard_players", lambda *_: players)
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    begin_request = collection.BattleLogClient._begin_request
+    monkeypatch.setattr(collection.BattleLogClient, "_begin_request",
+                        lambda self, ready_at, retry: begin_request(self, 0, retry))
+    waits = 0
+    recovery_calls = []
+
+    def respond(tag):
+        if waits < 12:
+            return Response(status=503)
+        recovery_calls.append(tag)
+        return Response(payload=[battle(players[-1])]) if tag == players[-2] else Response(payload=[])
+
+    install({tag: lambda tag=tag: respond(tag) for tag in players})
+
+    def wait(seconds):
+        nonlocal waits
+        assert seconds == collection.RETRY_WAIT_S
+        with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
+            states = dict(store._db.execute(
+                "SELECT state, count(*) FROM crawl_players WHERE state != 'excluded' GROUP BY state"
+            ))
+        assert set(states) == {"pending", "relevant"}
+        assert sum(states.values()) == len(players)
+        assert states["pending"] <= 7
+        assert len({tag for tag, _, _ in calls}) <= 7
+        waits += 1
+        assert waits <= 12
+
+    monkeypatch.setattr(collection.time, "sleep", wait)
+    code, stats = cli(tmp_path / "outage", "--leaderboard", "global", "--workers", "4",
+                      "--max-store-gb", "0.0000501", automatic=True)
+    assert code == 0 and stats["status"] == "size_limit"
+    assert waits == 12 and stats["new_decks"] == 1
+    assert set(players[:7]) <= set(recovery_calls)
+    assert players[-2] in recovery_calls

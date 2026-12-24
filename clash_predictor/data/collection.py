@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from queue import Empty, Queue
 from statistics import median
 from threading import Condition, Event, Lock, Thread, local
@@ -113,11 +114,13 @@ class Concurrency:
 
 
 class BattleLogClient:
-    def __init__(self, deadline, headers, max_workers=STARTING_CONCURRENCY):
+    def __init__(self, deadline, headers, max_workers=STARTING_CONCURRENCY, *, pause_on_failure=False):
         self.deadline = deadline
         self.headers = headers
         self.stopped = Event()
         self.authentication_failed = Event()
+        self.unavailable = Event()
+        self.pause_on_failure = pause_on_failure
         self.lock = Lock()
         self.slot_free = Condition(self.lock)
         self.concurrency = Concurrency(max_workers)
@@ -135,6 +138,10 @@ class BattleLogClient:
     def remaining(self):
         return None if self.deadline is None else max(0, self.deadline - time.monotonic())
 
+    def halted(self):
+        return (self.remaining() == 0 or self.authentication_failed.is_set()
+                or self.unavailable.is_set())
+
     def window(self):
         """Logs to keep in flight: one per running request plus spares for idle workers."""
         with self.lock:
@@ -150,7 +157,8 @@ class BattleLogClient:
         while True:
             with self.lock:
                 remaining = self.remaining()
-                if self.stopped.is_set() or self.authentication_failed.is_set() or remaining == 0:
+                if (self.stopped.is_set() or self.authentication_failed.is_set()
+                        or self.unavailable.is_set() or remaining == 0):
                     return None
                 delay = max(ready_at, self.throttled_until) - time.monotonic()
                 if delay <= 0 and self.active >= self.concurrency.limit:
@@ -226,6 +234,10 @@ class BattleLogClient:
                     ready_at = time.monotonic() + delay
                     if outcome == "throttled":
                         self.throttled_until = max(self.throttled_until, ready_at)
+                    if (self.pause_on_failure and outcome not in {"bad_tag", "unavailable"}
+                            and (not retryable or attempt + 1 == attempts)):
+                        self.unavailable.set()
+                        self.slot_free.notify_all()
             if not retryable:
                 break
         return outcome, None
@@ -280,20 +292,17 @@ def _battle_logs(frontier, client, max_workers, refill, flush):
         in_flight += 1
         jobs.put(tag)
 
-    def halted():
-        return client.remaining() == 0 or client.authentication_failed.is_set()
-
     try:
         for tag in frontier.pending():
             dispatch(tag)
-        while not halted():
+        while not client.halted():
             while in_flight < client.window():
                 # Logs still in flight may refill an empty frontier without a reseed.
                 if in_flight and not frontier:
                     flush(needs_frontier=True)
                     if not frontier:
                         break
-                if not refill() or halted():
+                if not refill() or client.halted():
                     return
                 tag = frontier.pop()
                 if tag is None:
@@ -303,7 +312,7 @@ def _battle_logs(frontier, client, max_workers, refill, flush):
                 dispatch(tag)
             if not in_flight:
                 flush()
-                if frontier and not halted():
+                if frontier and not client.halted():
                     continue
                 return
             remaining = client.remaining()
@@ -312,7 +321,7 @@ def _battle_logs(frontier, client, max_workers, refill, flush):
             except Empty:
                 flush(timed=True)
                 continue
-            if halted():
+            if client.halted():
                 return
             in_flight -= 1
             if isinstance(result[1], Exception):
@@ -366,7 +375,14 @@ def leaderboard_players(scope, headers, attempts=5):
 
 
 def _battle_timestamp(value):
-    if not isinstance(value, str) or not BATTLE_TIME.fullmatch(value):
+    if not isinstance(value, str):
+        raise ValueError("invalid battle timestamp")
+    return _parse_battle_timestamp(value)
+
+
+@lru_cache(maxsize=4096)
+def _parse_battle_timestamp(value):
+    if not BATTLE_TIME.fullmatch(value):
         raise ValueError("invalid battle timestamp")
     timestamp = datetime.strptime(value, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
     return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -630,7 +646,7 @@ class SeedDiscovery:
         outcome, items, counts = _probe_request(
             self.client, lambda session: self.client.leaderboard(path, session)
         )
-        if outcome in {"cancelled", "authentication_failed"} or self.client.remaining() == 0:
+        if outcome == "cancelled" or self.client.halted():
             return False
         tags = [seeds.player_tag(item.get("tag"))
                 for item in (items or ())[:seeds.LEADERBOARD_LIMIT] if isinstance(item, dict)]
@@ -642,8 +658,7 @@ class SeedDiscovery:
         return True
 
     def probe(self, limit, stage, *, manual=False, diagnostic=False):
-        if (self.frontier.work.limited or self.client.remaining() == 0
-                or self.client.authentication_failed.is_set()):
+        if self.frontier.work.limited or self.client.halted():
             return None
         if self.pending and "path" in self.pending:
             if not self._leaderboard(self.pending["path"]):
@@ -674,7 +689,7 @@ class SeedDiscovery:
             self.client, lambda session: self.client.fetch(tag, session, attempts=1)
         )
         self.client.record_player(outcome)
-        if (outcome == "cancelled" or self.client.remaining() == 0
+        if (outcome == "cancelled" or self.client.remaining() == 0 or self.client.unavailable.is_set()
                 or outcome == "authentication_failed" and not diagnostic):
             return None
         return {**self.pending, "outcome": outcome}, battles, counts
@@ -862,7 +877,7 @@ class CrawlProgress:
                 if self.automatic and probe["eligible"]:
                     starting_tags.append(probe["tag"])
                 discovery.finish(probe, counts)
-            if client.remaining() == 0 or client.authentication_failed.is_set():
+            if client.halted():
                 return
             self.startup_done = True
             checkpoint()
@@ -1032,7 +1047,8 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
             status = "api_failure"
         else:
             headers = {"Authorization": f"Bearer {key}"}
-            client = BattleLogClient(deadline, headers, max_workers)
+            client = BattleLogClient(deadline, headers, max_workers,
+                                     pause_on_failure=progress.unlimited)
             if catalogue["status"] == "not_checked":
                 remaining = client.remaining()
                 catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
@@ -1053,7 +1069,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
             healthy = {"fetched", "empty_log"} | ({"bad_tag"} if automatic or fixed else set())
             if work.limited:
                 status = "size_limit"
-            elif client.authentication_failed.is_set():
+            elif client.authentication_failed.is_set() or client.unavailable.is_set():
                 status = "api_failure"
             elif work.accepted == target or (diagnostic and any(
                 probe["eligible"] for probe in discovery.probes
@@ -1301,6 +1317,7 @@ def _crawl_named(work, config, selection):
         if stats["status"] == "api_failure":
             print(f"API unavailable; retrying in {RETRY_WAIT_S}s", file=sys.stderr, flush=True)
             time.sleep(RETRY_WAIT_S)
+            continue
         frontier = Frontier(work, ())
         if not frontier:
             before = (datetime.now(timezone.utc) - REFETCH_AFTER).isoformat(timespec="milliseconds")
@@ -1312,10 +1329,9 @@ def _crawl_named(work, config, selection):
                 discovery = saved.get("discovery")
                 if discovery is not None and not discovery["pending"]:
                     discovery.update(requests=0, leaderboards=[], probes=[])
-                if stats["status"] != "api_failure":
-                    print(f"No players due for another fetch; waiting {RETRY_WAIT_S}s",
-                          file=sys.stderr, flush=True)
-                    time.sleep(RETRY_WAIT_S)
+                print(f"No players due for another fetch; waiting {RETRY_WAIT_S}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(RETRY_WAIT_S)
 
 
 def run(args, *, store_path=None):

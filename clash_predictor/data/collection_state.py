@@ -69,6 +69,7 @@ class CrawlState:
         batch = self.store._prepare_batch(
             (observation for observation, _ in self.pending.values()),
             known={key: deck_id for key, (_, deck_id) in self.pending.items() if deck_id is not None},
+            share_logs=True,
         ) if self.pending else ()
         checkpoint = zlib.compress(_json(self.state).encode("ascii"), level=1)
         with self.store._write():
@@ -84,8 +85,9 @@ class CrawlState:
 
     def finish(self, status, stats, finished_at):
         self.db.execute(
-            "UPDATE crawls SET status = ?, stats = ?, finished_at = ? WHERE crawl_id = ?",
-            (status, _json(stats), finished_at, self.id),
+            """UPDATE crawls SET status = ?, stats = ?, finished_at = ?,
+               checkpoint = CASE WHEN ? IS NULL THEN checkpoint ELSE NULL END WHERE crawl_id = ?""",
+            (status, _json(stats), finished_at, finished_at, self.id),
         )
         if finished_at is not None:
             self.clear_queue()

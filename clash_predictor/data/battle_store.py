@@ -137,8 +137,12 @@ def _microseconds(time):
 
 
 def _compress(value, dictionary):
+    return _compress_json(_json(value), dictionary)
+
+
+def _compress_json(value, dictionary):
     compressor = zlib.compressobj(6, zdict=dictionary)
-    return compressor.compress(_json(value).encode("ascii")) + compressor.flush()
+    return compressor.compress(value.encode("ascii")) + compressor.flush()
 
 
 def _decompress(payload, dictionary):
@@ -308,7 +312,7 @@ class BattleStore:
         with self._write():
             return self._add_prepared_batch(crawl_id, batch)
 
-    def _prepare_batch(self, observations, *, known=None):
+    def _prepare_batch(self, observations, *, known=None, share_logs=False):
         versions = set()
         prepared = []
         for row in observations:
@@ -326,19 +330,35 @@ class BattleStore:
             prepared.append((columns, *self._split(row, versions)))
         self._register_cards(versions)
         dictionary = self._codecs[1]
+        compressed_logs = {}
+
+        def encode_sighting(sighting):
+            if not sighting:
+                return None
+            if not share_logs:
+                return _compress(sighting, dictionary)
+            log = sighting.get("log")
+            owner = isinstance(log, dict) and log.get("side") == "owner"
+            if owner:
+                sighting = {**sighting, "log": {**log, "side": "opponent"}}
+            key = _json(sighting)
+            if key not in compressed_logs:
+                compressed_logs[key] = _compress_json(key, dictionary)
+            return compressed_logs[key], owner
+
         return [
             (columns, None if deck is None else _compress([deck, {
                 group: [(self._card_ids[details], dynamic) for details, dynamic in items]
                 for group, items in encoded.items()
-            }], dictionary), _compress(sighting, dictionary) if sighting else None)
+            }], dictionary), encode_sighting(sighting))
             for columns, deck, sighting, encoded in prepared
         ]
 
     def _add_prepared_batch(self, crawl_id, batch, *, share_logs=False):
         results = []
         # Live logs yield many decks with identical sighting metadata. An
-        # integer payload points to that crawl's shared bytes. Legacy BLOBs
-        # are still read directly.
+        # integer payload points to that crawl's shared bytes. Its sign
+        # distinguishes owner sightings. Legacy BLOBs are read directly.
         log_ids = {}
         if share_logs:
             self._db.execute(_LOG_SCHEMA)
@@ -365,17 +385,18 @@ class BattleStore:
                     "SELECT deck_id FROM decks WHERE identity_time = ? AND owner = ?", columns[:2]
                 ).fetchone()[0]
             if share_logs and sighting is not None:
+                sighting, owner = sighting
                 if sighting not in log_ids:
-                    self._db.execute(
+                    inserted = self._db.execute(
                         """INSERT INTO crawl_log_payloads(crawl_id, payload) VALUES (?, ?)
                            ON CONFLICT(crawl_id, payload) DO NOTHING""",
                         (crawl_id, sighting),
                     )
-                    log_ids[sighting], = self._db.execute(
+                    log_ids[sighting] = inserted.lastrowid if inserted.rowcount else self._db.execute(
                         "SELECT log_id FROM crawl_log_payloads WHERE crawl_id = ? AND payload = ?",
                         (crawl_id, sighting),
-                    ).fetchone()
-                sighting = log_ids[sighting]
+                    ).fetchone()[0]
+                sighting = -log_ids[sighting] if owner else log_ids[sighting]
             seen = self._db.execute(
                 """INSERT INTO sightings VALUES (?, ?, ?, ?)
                    ON CONFLICT(crawl_id, deck_id) DO NOTHING""",
@@ -416,10 +437,13 @@ class BattleStore:
                 # A returned row can be mutated without changing subsequent reads.
                 restored.append({**json.loads(self._card_details[version]), **dynamic})
             deck[group] = restored
+        owner = isinstance(sighting, int) and sighting < 0
         if isinstance(sighting, int):
-            sighting = self._log_payload(sighting)
+            sighting = self._log_payload(abs(sighting))
         if sighting is not None:
             deck.update(_decompress(sighting, dictionary))
+            if owner:
+                deck["log"]["side"] = "owner"
         return deck
 
     def export_limits(self, names):
