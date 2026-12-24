@@ -306,22 +306,6 @@ def test_compact_role_checks_and_unsupported_decks(mode):
     assert len(fast.rows) == (6 if mode == "ignore" else 5)
 
 
-def test_extension_rejects_modified_or_reinterpreted_rows(tmp_path):
-    from clash_predictor.data.collection import _import_baseline
-    from unittest.mock import Mock
-
-    path = tmp_path / "f.gz"
-    metadata = PINNED_VOCAB.metadata()
-    dataset.save_dataset(rows(), path, meta={**metadata, "deck_rows_sha256": "wrong"})
-    with pytest.raises(ValueError, match="deck_rows_sha256"):
-        _import_baseline(Mock(), path, None, None, "digest")
-    metadata.pop("mapping_sha256")
-    metadata["mapping"]["variant_policy"] = "base"
-    dataset.save_dataset(rows(), path, meta=metadata)
-    with pytest.raises(ValueError, match="projection policy"):
-        _import_baseline(Mock(), path, None, None, "digest")
-
-
 def test_retrieval_counts_replays_once_and_checks_digest(tmp_path, command):
     path = tmp_path / "pool.gz"
     data = rows()

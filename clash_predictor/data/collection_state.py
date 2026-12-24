@@ -1,105 +1,107 @@
-"""Disk-backed crawl state and export staging."""
-
+import hashlib
 import json
 import sqlite3
+import zlib
 from contextlib import closing, contextmanager
 
-
-SCHEMA_VERSION = 1
-
-SCHEMA = """
-CREATE TABLE config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
-CREATE TABLE players (
-    seq INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE,
-    state TEXT NOT NULL, league INTEGER
-);
-CREATE INDEX player_queue ON players (state, seq);
-CREATE INDEX player_lane ON players (state, league, seq);
-CREATE TABLE seed_pool (tag TEXT PRIMARY KEY, payload TEXT NOT NULL);
-CREATE TABLE seen (id TEXT PRIMARY KEY);
-CREATE TABLE observations (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-CREATE TABLE baseline (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-"""
+from clash_predictor.data.battle_store import _identity_keys, _json
 
 
 @contextmanager
 def output_lock(directory, name):
-    """Hold an OS-backed SQLite lock even across separate export transactions."""
+    """Hold an OS-backed SQLite lock even across separate transactions."""
     directory.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(directory / f"{name}.lock", timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
-                raise ValueError("another collector owns this output") from error
+            if str(error) == "database is locked":
+                raise ValueError("another collector owns this crawl") from error
             raise
         yield
 
 
-class Work:
-    def __init__(self, db):
-        self.db = db
-        version, = db.execute("PRAGMA user_version").fetchone()
-        if version == 0:
-            with db:
-                db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};")
-        elif version != SCHEMA_VERSION:
-            raise ValueError(f"unsupported collection state version {version}")
-        columns = {row[1] for row in db.execute("PRAGMA table_info(players)")}
-        if "league" not in columns:
-            # State from before per-league lanes: its queued players start unassigned.
-            with db:
-                db.execute("ALTER TABLE players ADD COLUMN league INTEGER")
-                db.execute("CREATE INDEX player_lane ON players (state, league, seq)")
-        self.accepted = db.execute("SELECT count(*) FROM observations").fetchone()[0]
+def crawl_lock(store_path, name):
+    key = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    return output_lock(store_path.parent / f".{store_path.name}.locks", key)
 
-    def get(self, key):
-        row = self.db.execute("SELECT payload FROM config WHERE key = ?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
 
-    def put(self, key, value):
-        self.db.execute("INSERT OR REPLACE INTO config VALUES (?, ?)", (key, json.dumps(value)))
+class CrawlState:
+    """A named crawl's checkpoint and uncommitted sightings."""
 
-    def reset(self):
-        for table in ("config", "players", "seed_pool", "seen", "observations", "baseline"):
-            self.db.execute(f"DELETE FROM {table}")
-        self.accepted = 0
+    def __init__(self, store, crawl_id, max_bytes=None):
+        self.store = store
+        self.db = store._db
+        self.id = crawl_id
+        self.max_bytes = max_bytes
+        self.limited = False
+        progress, self.saved, self.sightings = self.db.execute(
+            "SELECT checkpoint, new_decks, sightings FROM crawls WHERE crawl_id = ?", (crawl_id,)
+        ).fetchone()
+        self.state = json.loads(zlib.decompress(progress)) if progress else {}
+        self.accepted = self.saved
+        self.pending = {}
+        self.check_size()
 
-    def seed_entries(self):
-        return {tag: json.loads(row) for tag, row in self.db.execute("SELECT tag, payload FROM seed_pool")}
+    def check_size(self):
+        if self.max_bytes is not None:
+            self.limited = self.store.size_bytes > self.max_bytes
 
-    def update_seed_entries(self, entries, changed):
-        self.db.executemany("DELETE FROM seed_pool WHERE tag = ?",
-                            ((tag,) for tag in changed if tag not in entries))
-        self.db.executemany("INSERT OR REPLACE INTO seed_pool VALUES (?, ?)",
-                            ((tag, json.dumps(entries[tag])) for tag in changed if tag in entries))
+    def stage(self, observation):
+        """Return whether this is a first sighting and provisionally a new deck."""
+        identity = observation["id"]
+        if identity in self.pending:
+            return False, False
+        row = self.db.execute(
+            """SELECT d.deck_id, s.deck_id FROM decks d
+               LEFT JOIN sightings s ON s.deck_id = d.deck_id AND s.crawl_id = ?
+               WHERE d.identity_time = ? AND d.owner = ?""",
+            (self.id, *_identity_keys(identity)),
+        ).fetchone()
+        if row and row[1] is not None:
+            return False, False
+        self.pending[identity] = (observation, row[0] if row else None)
+        new = row is None
+        self.accepted += new
+        return True, new
 
-    def has_id(self, identity):
-        return self.db.execute("SELECT 1 FROM seen WHERE id = ?", (identity,)).fetchone() is not None
+    def commit(self, apply_frontier):
+        batch = self.store._prepare_batch(
+            (observation for observation, _ in self.pending.values()),
+            known={key: deck_id for key, (_, deck_id) in self.pending.items() if deck_id is not None},
+        ) if self.pending else ()
+        checkpoint = zlib.compress(_json(self.state).encode("ascii"), level=1)
+        with self.store._write():
+            results = self.store._add_prepared_batch(self.id, batch, share_logs=True) if batch else ()
+            apply_frontier()
+            self.db.execute("UPDATE crawls SET checkpoint = ? WHERE crawl_id = ?",
+                            (checkpoint, self.id))
+        self.saved += sum(result.new_deck for result in results)
+        self.sightings += sum(result.new_sighting for result in results)
+        self.accepted = self.saved
+        self.pending.clear()
+        self.check_size()
 
-    def remember_id(self, identity):
-        self.db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (identity,))
+    def finish(self, status, stats, finished_at):
+        self.db.execute(
+            "UPDATE crawls SET status = ?, stats = ?, finished_at = ? WHERE crawl_id = ?",
+            (status, _json(stats), finished_at, self.id),
+        )
+        if finished_at is not None:
+            self.clear_queue()
 
-    def append(self, observation):
-        self.db.execute("INSERT INTO seen VALUES (?)", (observation["id"],))
-        self.db.execute("INSERT INTO observations (payload) VALUES (?)", (json.dumps(observation),))
-        self.accepted += 1
-
-    def add_baseline(self, row):
-        self.db.execute("INSERT INTO baseline (payload) VALUES (?)", (json.dumps(row),))
-
-    def observation_batches(self, size=256):
-        cursor = self.db.execute("SELECT payload FROM observations ORDER BY seq")
-        while batch := cursor.fetchmany(size):
-            yield [json.loads(payload) for payload, in batch]
-
-    def observations(self):
-        for batch in self.observation_batches():
-            yield from batch
-
-    def baseline_count(self):
-        return self.db.execute("SELECT count(*) FROM baseline").fetchone()[0]
-
-    def baseline(self):
-        for payload, in self.db.execute("SELECT payload FROM baseline ORDER BY seq"):
-            yield json.loads(payload)
+    def clear_queue(self):
+        # Repeat on resume if a process exited after marking the crawl finished.
+        after = 0
+        while True:
+            batch = self.db.execute(
+                """SELECT seq FROM crawl_players WHERE crawl_id = ? AND seq > ?
+                   AND fetched_at IS NULL ORDER BY seq LIMIT 5000""",
+                (self.id, after),
+            ).fetchall()
+            if not batch:
+                return
+            with self.store._write():
+                self.db.executemany("DELETE FROM crawl_players WHERE crawl_id = ? AND seq = ?",
+                                    ((self.id, seq) for seq, in batch))
+            after = batch[-1][0]

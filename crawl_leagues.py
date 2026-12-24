@@ -4,76 +4,51 @@
     python crawl_leagues.py status    per-league totals and the league being crawled
     python crawl_leagues.py stop      finish the current round, then exit
 
-Each league has its own output, ``leagues_L<n>.json.gz``. A round brings every
-league up to the next multiple of ``--batch`` decks, league 1 first. The first
-batch of a league starts its output; later ones extend it, so they skip every
-observation ID collected before. An interrupted batch resumes from its saved
-state. A league whose crawl runs dry gives way to the next one and is retried
-until it reaches the round's goal, so every round ends with equal totals.
+Each league has a series of named crawls in the shared battle store. A round
+brings every league up to the next multiple of ``--batch`` decks, league 1 first.
+Interrupted crawls resume with their saved settings. A league that runs dry
+gives way to the next and is retried until it reaches the round's goal.
 """
 
 import argparse
-import gzip
 import json
-import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from clash_predictor.config import DATASET_DIR
+from clash_predictor.data.battle_store import STORE_PATH, BattleStore
 
 ROOT = Path(__file__).resolve().parent
-DATASETS = ROOT / DATASET_DIR
-STATE = DATASETS / ".collection"
+STORE = ROOT / STORE_PATH
+STATE = STORE.parent / ".league-crawls"
 RETRY_API_S = 60
 STALL_S = 600
 
 
-def output_name(prefix, league):
-    return f"{prefix}_L{league}.json.gz"
-
-
-def _run_config(name):
-    path = STATE / f"{name}.sqlite3"
-    if not path.exists():
-        return None, None
-    with closing(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)) as db:
-        try:
-            row = db.execute("SELECT payload FROM config WHERE key = 'run'").fetchone()
-            config = json.loads(row[0]) if row else None
-            live = None
-            if config and not config.get("complete"):
-                live, = db.execute("SELECT count(*) FROM observations").fetchone()
-        except sqlite3.OperationalError:
-            return None, None
-    return config, live
-
-
-def _published_history(name):
-    path = DATASETS / name
-    if not path.exists():
-        return []
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        meta = json.loads(f.readline() or "{}")
-    return meta.get("collection_history") or [] if meta.get("_meta") else []
-
-
-def league_total(name):
-    """Accepted observations across every run of this output, and the unfinished run's share."""
-    config, live = _run_config(name)
-    entries = [*_published_history(name)]
-    if config:
-        entries += [*config.get("history", []), *config.get("unpublished_history", [])]
-    runs = {}
-    for entry in entries:
-        runs.setdefault(entry.get("collection_run_id"), entry.get("accepted") or 0)
-    total = sum(runs.values())
-    if live is not None and config["run_id"] not in runs:
-        total += live
-    return total, live, config
+def league_total(prefix, league):
+    """Count the driver's imported and new crawls for one league."""
+    stem = f"{prefix}_L{league}_"
+    if not STORE.exists():
+        return 0, None, f"{stem}1"
+    with BattleStore(STORE, readonly=True) as store:
+        rows = store._db.execute(
+            """SELECT name, finished_at, new_decks, sightings,
+                      json_type(settings, '$.legacy_sources')
+               FROM crawls WHERE substr(name, 1, ?) = ? ORDER BY crawl_id""",
+            (len(stem), stem),
+        ).fetchall()
+    total, unfinished, serial = 0, None, 0
+    for name, finished, new_decks, sightings, legacy in rows:
+        suffix = name[len(stem):]
+        if not suffix.isascii() or not suffix.isdecimal():
+            continue
+        serial = max(serial, int(suffix))
+        total += sightings if legacy else new_decks
+        if finished is None:
+            unfinished = name
+    return total, unfinished, f"{stem}{serial + 1}"
 
 
 def round_goal(totals, batch):
@@ -99,16 +74,13 @@ class Driver:
         tmp.replace(self.status_path)
 
     def collect(self, league, goal):
-        name = output_name(self.args.prefix, league)
-        total, live, config = league_total(name)
-        if config and not config.get("complete"):
-            command = ["--resume"]
+        total, unfinished, name = league_total(self.args.prefix, league)
+        if unfinished:
+            command = ["--resume", unfinished]
         else:
-            command = ["--target", str(goal - total), "--mode", "ranked", "--league", str(league),
-                       "--max-battle-age", str(self.args.max_age)]
-            if config or (DATASETS / name).exists():
-                command.insert(0, "--extend")
-        command = [sys.executable, "collect.py", "--out", name, *command]
+            command = ["--name", name, "--target", str(goal - total), "--mode", "ranked",
+                       "--league", str(league), "--max-battle-age", str(self.args.max_age)]
+        command = [sys.executable, "collect.py", *command]
         print(f"\n== league {league}: {total:,}/{goal:,} -> {' '.join(command[1:])}", flush=True)
         self.write_status(state="crawling", league=league, goal=goal)
         process = subprocess.Popen(command, cwd=ROOT)
@@ -120,17 +92,16 @@ class Driver:
 
     def run(self):
         leagues = self.args.leagues
-        names = [output_name(self.args.prefix, league) for league in leagues]
         while True:
-            totals = [league_total(name)[0] for name in names]
+            totals = [league_total(self.args.prefix, league)[0] for league in leagues]
             if round_complete(totals, self.args.batch) and self.stop_path.exists():
                 self.stop_path.unlink()
                 print(f"Round complete at {totals[0]:,} decks per league; stopped as requested.")
                 return 0
             goal = round_goal(totals, self.args.batch)
             before = sum(totals)
-            for league, name in zip(leagues, names):
-                while league_total(name)[0] < goal:
+            for league in leagues:
+                while league_total(self.args.prefix, league)[0] < goal:
                     code = self.collect(league, goal)
                     if code == 2:
                         print(f"API failure; retrying league {league} in {RETRY_API_S}s", flush=True)
@@ -142,7 +113,7 @@ class Driver:
                     elif code != 0:
                         print(f"collect.py exited with {code}; stopping", file=sys.stderr)
                         return code
-            if sum(league_total(name)[0] for name in names) == before:
+            if sum(league_total(self.args.prefix, league)[0] for league in leagues) == before:
                 print(f"No league gained decks this pass; waiting {STALL_S}s", flush=True)
                 self.write_status(state="waiting", league=None, goal=goal)
                 time.sleep(STALL_S)
@@ -151,10 +122,10 @@ class Driver:
 def status(args):
     driver = Driver(args)
     saved = json.loads(driver.status_path.read_text()) if driver.status_path.exists() else {}
-    rows = [(league, *league_total(output_name(args.prefix, league))[:2]) for league in args.leagues]
+    rows = [(league, *league_total(args.prefix, league)[:2]) for league in args.leagues]
     totals = [total for _, total, _ in rows]
     goal = round_goal(totals, args.batch)
-    for league, total, live in rows:
+    for league, total, _ in rows:
         marker = " <- crawling" if saved.get("state") == "crawling" and saved.get("league") == league else ""
         print(f"league {league}: {total:>11,}{marker}")
     print(f"total:    {sum(totals):>11,}")
@@ -177,7 +148,7 @@ def stop(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--prefix", default="leagues", help="output name prefix (default: leagues)")
+    ap.add_argument("--prefix", default="leagues", help="crawl name prefix (default: leagues)")
     ap.add_argument("--leagues", type=int, nargs="+", default=list(range(1, 8)))
     ap.add_argument("--batch", type=int, default=100_000, help="decks per league per round")
     sub = ap.add_subparsers(dest="command", required=True)

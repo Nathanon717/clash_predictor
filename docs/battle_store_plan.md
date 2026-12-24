@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 4
+BLOCKED: May I run two more short verification crawls in the real store to confirm the revised layout stays within 600 bytes per new deck?
 
 ## Global context
 
@@ -95,7 +95,7 @@ Next: Phase 4
 - `exp.py export` in `clash_predictor/data/battle_export.py` pins the deck and sighting limits. Crawl arguments are processed in order and each deck uses its first sighting across them. Replay checks the source and training row digests before publishing.
 - The full suite passed 334 tests. The ladder, Ranked and six-run League 1 exports matched all three legacy training checksums exactly using their recorded catalogue snapshot. Scoped and unscoped replay matched after adding new decks and sightings of existing decks.
 
-### 4. Crawls write to the store
+### 4. Crawls write to the store [in progress]
 
 **Outcome:** `python collect.py` and `python exp.py collect` save straight to the store, skip what it already has, and no longer create a database, raw file or training file per crawl.
 
@@ -113,6 +113,11 @@ Next: Phase 4
 **Verify:** `python -m pytest` passes, including interrupt and resume, a crawl that meets only known decks, a deck found by two crawls, stopping at the size limit and resuming with a higher one, and an unlimited crawl that survives an API outage and an empty queue. The live check in step 9 behaves as described, with at most 600 bytes of growth per new deck. Replaying the same fake logs through the old code (from a `git worktree`, writing to a temporary folder) and the new code against a temporary copy of the full store, the new one handles at least 90% of the old one's decks/s.
 
 **Implementer notes:** `clash_predictor/data/collection.py` is about 1,500 lines and `tests/test_collection.py` about 1,700; read `_start_run`, `_publish`, `CrawlProgress.consume` and `_keep_owner_decks` first. `_keep_owner_decks` skips known decks before checking the filters; a sighting needs the filters checked first. Keep the current behaviour of committing every 25 logs or every second, but not its open transaction: today one stays open from commit to commit, which would lock out a second crawl. Compression can take a quarter of a core at full speed, so keep it off the request threads. Today an outage ends a crawl within about a minute: failed players count as read and as dry logs, and because the dry count is saved, resuming ends at once as "exhausted". The size leaves out the WAL because a long read can inflate it for a while; empty it with a checkpoint when a crawl stops. The queue counts towards the size, so keep its rows small: the last big crawl found 3.2 million players from 375,000 logs. A crawl without a size limit that meets only known decks must still end through its time limit or an empty queue.
+
+- Both collection entry points write named crawls directly to the shared store. The league driver reads imported and new crawl totals there. The final suite passed 320 tests.
+- A 50,000-deck fake replay with eight workers and 125 ms per request measured 2,514 decks/s on the new collector and 2,534 on the previous collector (99.2%). A preliminary unpaced 100,000-deck replay before sharing log metadata measured 6,587 versus 14,753 decks/s.
+- The two authorized live crawls read the same 240 players. The first saved 9,994 new decks and saw 684 known decks. The second saw 10,678 known decks, all overlapping the first crawl, with zero new decks. The original store grew 610 bytes per new deck on the first crawl and 738 across both.
+- Sharing log metadata reduced the same live sightings to 575 bytes per new deck across both crawls on a temporary full-store copy, with every observation matching. This verifies the revised layout on replay. The real-store size result for the revised layout still needs two authorized short live crawls. The ignored harness at `.test-tmp/collector-verify/live.py` accepts a leaderboard offset (use `240` to sample different players). The temporary store copies and benchmark worktree were removed.
 
 ### 5. A test crawls its own data
 

@@ -242,8 +242,8 @@ python -m pytest           # run the offline suite
 
 ```bash
 python collect.py diagnose --mode ladder --arena "Ultimate Clash Pit" --max-time 30
-python collect.py --out arena.json.gz --target 500 --mode ladder --arena "Ultimate Clash Pit" --max-time 120
-python exp.py collect --out broad.json.gz --target 10000 --max-time 300
+python collect.py --name arena --target 500 --mode ladder --arena "Ultimate Clash Pit" --max-time 120
+python exp.py collect --name broad --target 10000 --max-time 300
 ```
 
 Start with a diagnostic to see whether available logs contain the population
@@ -267,7 +267,7 @@ populations and historical date ranges can exhaust the available logs.
 
 ```bash
 python exp.py diagnose --mode ranked --max-time 30
-python collect.py --out controlled.json.gz --target 500 --seed "#TAG1" --seed "#TAG2" --workers 1
+python collect.py --name controlled --target 500 --seed "#TAG1" --seed "#TAG2" --workers 1
 ```
 
 Repeat `--seed` to supply all starting tags explicitly and disable automatic
@@ -284,7 +284,8 @@ found, 2 for an API or argument error, and 3 for timeout.
 Automatic discovery uses up to 12 requests before the crawl and 24 across
 startup and reseeding combined, including leaderboard requests. The crawl
 favors relevant opponents while periodically following other branches. It
-stops after 80 consecutive crawl logs without a new eligible observation.
+stops after 80 consecutive successfully read logs without a first sighting for
+that crawl. A deck already in the store can still be a first sighting.
 The `seed_discovery` report records starting tags, probe sources and yield,
 leaderboard outcomes, and the exhaustion reason. The local pool stores up to
 500 players and ages suitability evidence as battle logs rotate.
@@ -302,8 +303,8 @@ back to the other lanes only while every selected lane and its reserve is empty.
 
 `python crawl_leagues.py run` crawls Ranked decks from the last two days in
 equal rounds: 100,000 for league 1, then league 2, and so on through league 7,
-then the next 100,000 each, indefinitely. Each league extends its own
-`leagues_L<n>.json.gz`, so later batches skip earlier IDs. A league that runs
+then the next 100,000 each, indefinitely. It saves each batch as a named crawl
+and reads per-league totals from the shared store. A league that runs
 dry is retried after the others until it reaches the round's goal. Rerun the
 command to resume after Ctrl+C. `python crawl_leagues.py status` prints the
 per-league totals, and `python crawl_leagues.py stop` ends the crawl once the
@@ -314,89 +315,40 @@ An ID combines a player with a battle time, so reading both players' logs still
 saves each player once per battle. A log holds many battles by its owner, so
 owners' decks repeat more than opponents' do.
 
-`--target` counts structurally valid observations in the requested population,
-including decks with unfamiliar cards, towers, or variants. The training gzip
-keeps its existing JSONL layout. Its rows project into a vocabulary built from
-the run's catalogue snapshot, with numeric evolution levels and catalogue names,
-and the gzip header embeds that mapping. Without any catalogue snapshot the run
-falls back to the pinned vocabulary. `--extend` keeps every token of a catalogue
-baseline and adds the current catalogue's new ones, so the vocabulary grows with
-the game; a pinned baseline stays pinned. `--dedupe` collapses identical compositions in the training gzip.
-`--extend` starts a fresh crawl and can revisit previously checked players.
-It skips IDs from the existing training gzip and from earlier source exports,
-including observations omitted by projection or composition deduplication.
-Keep those source gzips alongside the training dataset. Extension checks the
-recorded population settings and training vocabulary, and keeps prior runs
-in `collection_history`. A relative-age filter resolves against the new
-extension's start time. When older datasets lack source history or population
-metadata, the report lists the missing provenance in `extension_warnings`.
-A gzip with no source history can supply only IDs still present in training.
-Use `--replace` to start over with the same output name.
-
-The final JSON reports accepted source rows, projected rows, composition
-collapses, and total saved training rows separately. It also reports structural
-rejections, projection exclusions, and item-level catalogue coverage. Exit
-codes are 0 for reaching the source target, 1 for exhaustion, 2 for API or CLI
-errors, 3 for timeout, 4 for output or checkpoint errors, and 130 for Ctrl+C.
-Exhausted or timed-out crawls publish a partial training gzip if they projected
-new rows. API failures leave existing training data untouched. When a run
-exports accepted rows, it publishes the source gzip before the training gzip.
+Each crawl writes to `data/datasets/battles.sqlite3`. The store keeps each deck
+once and records its first eligible sighting in each crawl, including the log
+details. The final JSON reports `new_decks`, `known_decks`, and their sum
+`sightings`. `--target` counts only newly saved decks and defaults to 50,000.
+Give a crawl a `--name` or use the generated name printed when it starts.
+Export training data separately with `python exp.py export --crawl NAME --out FILE`.
 
 ```bash
-python exp.py collect --out broad.json.gz --resume --max-time 300
-python collect.py --out broad.json.gz --extend --target 10000 --max-time 300
+python exp.py collect --resume broad --max-time 300
+python collect.py --name ranked --mode ranked --max-store-gb 50
+python collect.py --resume ranked --max-store-gb 60
 ```
 
-Both commands resume the run saved for that output. The SQLite state in
-`.collection/` beside the output keeps accepted rows, discovered players,
-unfinished logs, original filters with their resolved UTC dates, seed
-decisions and the catalogue snapshot. Resume inherits the target, seed
-settings, worker count and deduplication policy. Pass `--workers` with
-`--resume` to change the worker count. `--max-time` sets the crawl
-cap for this invocation. Keep the state directory and referenced catalogue
-snapshot until the output has been published successfully. An exhausted
-frontier ends the run. Use `--extend` for another crawl after completion.
-Keep `.collection/` if the exhausted run produced only a source gzip. Its
-checkpoint links those raw IDs to the next extension. Each output permits
-one collection writer at a time.
+Resume keeps the original population filters and their resolved UTC dates,
+along with the remaining queue, seed decisions, and target. You can update
+`--workers`, `--max-time`, and `--max-store-gb` on resume. A crawl that
+reaches its target or exhausts its search is finished and drops its remaining
+queue. Use a new name to start another crawl.
 
-Use the first command after an interruption or a timeout. After the run is
-finished, the extension example requests 10,000 additional observations.
-For a filtered dataset, repeat the original population filters on extension.
+The collector checkpoints every 25 completed logs or every second, and can
+checkpoint sooner when it needs players for the next requests. Resume
+refetches dispatched logs that missed the last checkpoint. The crawl also
+checks the card catalogue at startup and reports which snapshot it found.
+Pass that snapshot to `exp.py export --catalogue` to use its card names and
+numeric evolution levels in the training dataset.
 
-The collector commits finished logs every 25 logs or every second. Ctrl+C
-usually keeps all of them, and a killed process loses at most that batch. Resume
-refetches dispatched logs that did not commit, and those logs may have rotated
-since the previous attempt. Committed rows and their counters are retained.
-Request totals include committed work from prior attempts and activity in
-the current invocation. An interrupted or failed gzip export can be retried
-from the same state. Progress reports show collected and remaining counts,
-throughput and queued players. The final JSON records the stop reason.
+`--max-store-gb` checks the database size in decimal GB after commits. If the
+store passes the limit, the crawl pauses with status `size_limit` and exit code
+0. With a size limit and no target, the crawl retries API errors and revisits
+its oldest fetched players after four hours. It waits when no players are due.
 
-The reported `source_path` points into an `observations/` directory beside
-the output gzip. Source files are gzip JSONL with a leading metadata row
-identifying the schema and catalogue snapshot. `player` is the observed deck's
-owner and `opponent` the player they faced. `log.side` is `owner` when the deck
-belongs to the player whose log was read, and `opponent` otherwise. Older source
-files hold only opponents' decks and lack the field. Battle time comes from `battleTime` and collection time is the
-local receive-and-process time, both in UTC. Arena, game mode, league, trophies
-and trophy changes come from battle and participant fields. The result is
-computed from crowns when both counts are available, and any API-supplied
-result is stored separately. Cards and support cards keep their API fields,
-including levels and variant metadata. Missing optional fields are null.
-An explicit empty support list stays empty. The default training projection
-keeps numeric evolution levels (`Evo Knight`, `Evo[2] Knight`). The legacy
-pinned format maps positive levels to `Evo` tokens where those tokens exist.
-
-Collection checks the catalogue at startup. The final JSON reports added,
-missing, renamed or changed entries by ID. Catalogue checks are separate from
-the battle-log request counts. If the endpoint is unavailable or the response
-is incomplete, collection warns and uses the last successful snapshot when
-available. Save `data/raw/catalogue/` with your source files to retain the
-referenced snapshots and their first-seen dates across catalogue changes.
-`refresh_cards.py` now updates this local cache. The committed `cards.json`
-is the pinned legacy vocabulary for historical datasets, benchmarks and model
-indices. New collections and preparations use the catalogue instead.
+Exit codes are 0 for reaching the target or passing the size limit, 1 for
+exhaustion, 2 for API or CLI errors, 3 for timeout, 4 for storage or checkpoint
+errors, and 130 for Ctrl+C.
 
 ### Population filters
 
@@ -407,7 +359,7 @@ the crawl starts, and players discovered in excluded battles can still lead to
 eligible observations.
 
 ```bash
-python collect.py --out ladder.json.gz --mode ladder --arena "Ultimate Clash Pit" --trophies 6000:7000
+python collect.py --name ladder --mode ladder --arena "Ultimate Clash Pit" --trophies 6000:7000
 python exp.py prepare --source path/to/source.json.gz --out december.json.gz --mode ladder --mode ranked --battle-from 2026-12-01 --battle-to 2026-12-15
 ```
 
@@ -435,7 +387,7 @@ pass its recorded bounds as `--battle-from` and `--battle-to`. They also record
 `population_coverage` with mode, arena, trophy and league counts, counts of
 missing fields, and the actual UTC battle span. Ranked match-level league
 counts appear separately for inspection. Coverage describes the selected
-source rows before projection and composition deduplication. With `--extend`,
+source rows before projection and composition deduplication. For older extended datasets,
 coverage describes the current crawl and earlier training rows stay in the
 combined gzip. Use a fresh output or `--replace` for a filtered training file
 when the previous output used a different population.
@@ -540,7 +492,7 @@ tower pair. The source gzip is preserved, and a prepared output requires
 or a separate file with the same fields as `cards.json`. The gzip header embeds the
 ordered mapping, its role lists and hash, the selected catalogue and variant
 policy, a digest of all input source rows, and counts for selection, conversion,
-exclusions and deduplication. On collection with `--extend`, the source path and digest refer to
+exclusions and deduplication. For older extended datasets, the source path and digest refer to
 the new observations for that run, and the deck count covers the combined gzip.
 
 ### Research splits and experiments

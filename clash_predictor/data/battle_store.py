@@ -50,6 +50,12 @@ _DICTIONARY = (
     b'"log":{"size":25,"oldest":"2026-12-20T12:34:56.789Z",'
     b'"newest":"2026-12-20T12:34:56.789Z","side":"opponent"}}'
 )
+_LOG_SCHEMA = """CREATE TABLE IF NOT EXISTS crawl_log_payloads (
+    log_id INTEGER PRIMARY KEY,
+    crawl_id INTEGER NOT NULL REFERENCES crawls,
+    payload BLOB NOT NULL,
+    UNIQUE (crawl_id, payload)
+)"""
 _SCHEMA = (
     """CREATE TABLE codecs (
         version INTEGER PRIMARY KEY, dictionary BLOB NOT NULL
@@ -104,6 +110,16 @@ def _tag_key(tag):
     return number
 
 
+def _untag_key(key):
+    if isinstance(key, str):
+        return key
+    letters = []
+    while key != 1:
+        letters.append(_TAG_ALPHABET[key & 15])
+        key >>= 4
+    return "#" + "".join(reversed(letters))
+
+
 def _identity_keys(identity):
     owner, separator, time = identity.rpartition("_")
     if not (separator and owner.startswith("#") and len(owner) > 1 and time):
@@ -152,6 +168,7 @@ class BattleStore:
         self.path = Path(path)
         self._card_ids = {}
         self._card_details = {}
+        self._log_payload = lru_cache(maxsize=256)(self._load_log_payload)
         if readonly:
             target = self.path.resolve().as_uri() + "?mode=ro"
         else:
@@ -162,7 +179,8 @@ class BattleStore:
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
             if not readonly:
-                self._enable_wal()
+                if target != ":memory:":
+                    self._enable_wal()
                 self._initialize()
             version, = self._db.execute("PRAGMA user_version").fetchone()
             if version != _SCHEMA_VERSION:
@@ -208,6 +226,7 @@ class BattleStore:
         self.close()
 
     def close(self):
+        self._log_payload.cache_clear()
         self._db.close()
 
     @contextmanager
@@ -289,11 +308,16 @@ class BattleStore:
         with self._write():
             return self._add_prepared_batch(crawl_id, batch)
 
-    def _prepare_batch(self, observations):
+    def _prepare_batch(self, observations, *, known=None):
         versions = set()
         prepared = []
         for row in observations:
             identity = _identity_keys(row["id"])
+            deck_id = known.get(row["id"]) if known else None
+            if deck_id is not None:
+                sighting = {key: row[key] for key in _SIGHTING_FIELDS if key in row}
+                prepared.append((deck_id, None, sighting, {}))
+                continue
             fields = BattleFields(row)
             battle_type = row.get("battle_type")
             columns = (*identity, _microseconds(fields.battle_time), fields.mode,
@@ -303,15 +327,21 @@ class BattleStore:
         self._register_cards(versions)
         dictionary = self._codecs[1]
         return [
-            (columns, _compress([deck, {
+            (columns, None if deck is None else _compress([deck, {
                 group: [(self._card_ids[details], dynamic) for details, dynamic in items]
                 for group, items in encoded.items()
             }], dictionary), _compress(sighting, dictionary) if sighting else None)
             for columns, deck, sighting, encoded in prepared
         ]
 
-    def _add_prepared_batch(self, crawl_id, batch):
+    def _add_prepared_batch(self, crawl_id, batch, *, share_logs=False):
         results = []
+        # Live logs yield many decks with identical sighting metadata. An
+        # integer payload points to that crawl's shared bytes. Legacy BLOBs
+        # are still read directly.
+        log_ids = {}
+        if share_logs:
+            self._db.execute(_LOG_SCHEMA)
         crawl = self._db.execute("SELECT sightings FROM crawls WHERE crawl_id = ?",
                                  (crawl_id,)).fetchone()
         if crawl is None:
@@ -319,18 +349,33 @@ class BattleStore:
         seq, = crawl
         new_decks = new_sightings = 0
         for columns, payload, sighting in batch:
-            inserted = self._db.execute(
-                """INSERT INTO decks
-                   (identity_time, owner, battle_time, mode, battle_type, arena, trophies,
-                    owner_league, battle_league, codec, payload)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                   ON CONFLICT(identity_time, owner) DO NOTHING""",
-                (*columns, payload),
-            )
-            new_deck = bool(inserted.rowcount)
-            deck_id = inserted.lastrowid if new_deck else self._db.execute(
-                "SELECT deck_id FROM decks WHERE identity_time = ? AND owner = ?", columns[:2]
-            ).fetchone()[0]
+            if isinstance(columns, int):
+                deck_id, new_deck = columns, False
+            else:
+                inserted = self._db.execute(
+                    """INSERT INTO decks
+                       (identity_time, owner, battle_time, mode, battle_type, arena, trophies,
+                        owner_league, battle_league, codec, payload)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                       ON CONFLICT(identity_time, owner) DO NOTHING""",
+                    (*columns, payload),
+                )
+                new_deck = bool(inserted.rowcount)
+                deck_id = inserted.lastrowid if new_deck else self._db.execute(
+                    "SELECT deck_id FROM decks WHERE identity_time = ? AND owner = ?", columns[:2]
+                ).fetchone()[0]
+            if share_logs and sighting is not None:
+                if sighting not in log_ids:
+                    self._db.execute(
+                        """INSERT INTO crawl_log_payloads(crawl_id, payload) VALUES (?, ?)
+                           ON CONFLICT(crawl_id, payload) DO NOTHING""",
+                        (crawl_id, sighting),
+                    )
+                    log_ids[sighting], = self._db.execute(
+                        "SELECT log_id FROM crawl_log_payloads WHERE crawl_id = ? AND payload = ?",
+                        (crawl_id, sighting),
+                    ).fetchone()
+                sighting = log_ids[sighting]
             seen = self._db.execute(
                 """INSERT INTO sightings VALUES (?, ?, ?, ?)
                    ON CONFLICT(crawl_id, deck_id) DO NOTHING""",
@@ -351,6 +396,12 @@ class BattleStore:
                              (new_decks,))
         return results
 
+    def _load_log_payload(self, log_id):
+        payload, = self._db.execute(
+            "SELECT payload FROM crawl_log_payloads WHERE log_id = ?", (log_id,)
+        ).fetchone()
+        return payload
+
     def _decode(self, codec, payload, sighting):
         dictionary = self._codecs[codec]
         deck, groups = _decompress(payload, dictionary)
@@ -365,6 +416,8 @@ class BattleStore:
                 # A returned row can be mutated without changing subsequent reads.
                 restored.append({**json.loads(self._card_details[version]), **dynamic})
             deck[group] = restored
+        if isinstance(sighting, int):
+            sighting = self._log_payload(sighting)
         if sighting is not None:
             deck.update(_decompress(sighting, dictionary))
         return deck

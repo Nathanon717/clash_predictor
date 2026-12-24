@@ -1,5 +1,4 @@
 import gzip
-import hashlib
 import json
 import runpy
 import subprocess
@@ -13,6 +12,8 @@ import pytest
 import requests
 
 from clash_predictor.data import catalogue, collection, dataset, population, seeds
+from clash_predictor.data.battle_store import BattleStore
+from clash_predictor.data.collection_state import CrawlState, crawl_lock
 from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation
 from clash_predictor.data.preparation import catalogue_mapping
 from clash_predictor.vocab import PINNED_MAPPING, evolvable_cards, full_vocab, hash_tokens
@@ -105,8 +106,11 @@ def cli(request, monkeypatch, capsys):
         else:
             if program == "exp.py":
                 command.append("collect")
-            command.extend(["--out", str(path)])
-        if not automatic:
+            monkeypatch.setattr(collection, "STORE_PATH", path.parent / "battles.sqlite3")
+            resume = "--resume" in args
+            command.extend(["--resume" if resume else "--name", path.name])
+            args = tuple(arg for arg in args if arg != "--resume")
+        if not automatic and "--resume" not in command:
             command.extend(["--seed", "#AAA"])
         command.extend(args)
         monkeypatch.setattr(sys, "argv", command)
@@ -118,32 +122,39 @@ def cli(request, monkeypatch, capsys):
     return run
 
 
-def test_extend_traverses_saved_observations(cli, api, tmp_path):
+def crawl_rows(name):
+    with BattleStore(name.parent / "battles.sqlite3", readonly=True) as store:
+        _, limits = store.export_limits([name.name])
+        return [row.observation for row in store.iter_observations(limits[name.name][0])]
+
+
+def test_known_decks_retain_sightings_and_discover_opponents(cli, api, tmp_path):
     install, calls = api
     install({
         "#AAA": Response(payload=[battle("#BBB")]),
         "#BBB": Response(payload=[battle("#CCC")]),
         "#CCC": Response(payload=[]),
     })
-    path = tmp_path / "decks.gz"
-    dataset.save_dataset([collection.extract_deck(battle("#BBB"))], path)
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+    assert cli(first, "--target", "1", "--workers", "1")[0] == 0
+    calls.clear()
 
-    code, stats = cli(path, "--extend", "--target", "1", "--workers", "1")
+    code, stats = cli(second, "--target", "1", "--workers", "1")
     assert code == 0
-    assert (stats["existing"], stats["requested"], stats["accepted"],
-            stats["collapsed"], stats["saved"]) == (1, 1, 1, 0, 2)
-    assert stats["battles_skipped_dup"] == 1
-    assert (stats["players_discovered"], stats["players_fetched"], stats["players_failed"],
-            stats["players_queued"], stats["requests"], stats["retries"]) == (3, 2, 0, 1, 2, 0)
+    assert (stats["new_decks"], stats["known_decks"], stats["sightings"]) == (1, 1, 2)
     assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB"]
     assert calls[0][2] is calls[1][2]
-    decks, meta = dataset.load_dataset(path, with_meta=True)
-    assert [d["id"] for d in decks] == [f"#BBB_{STAMP}", f"#CCC_{STAMP}"]
-    assert meta["crawl_stats"]["saved"] == 2
+    decks = crawl_rows(second)
+    assert [deck["id"] for deck in decks] == [f"#BBB_{STAMP}", f"#CCC_{STAMP}"]
 
+    code, stats = cli(third, "--target", "1", "--workers", "1")
+    assert code == 1
+    assert (stats["new_decks"], stats["known_decks"], stats["sightings"]) == (0, 2, 2)
+    assert stats["seed_discovery"]["dry_logs"] == 1
+    with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
+        assert store.deck_count == 2
 
-@pytest.mark.parametrize("extra,collapsed", [([], 0), (["--dedupe"], 2)])
-def test_both_perspectives_and_repeated_builds(cli, api, tmp_path, extra, collapsed):
+def test_rejects_malformed_and_out_of_population_rows(cli, api, tmp_path):
     install, _ = api
     reverse = battle("#AAA")
     reverse["team"][0]["tag"] = "#BBB"
@@ -155,18 +166,14 @@ def test_both_perspectives_and_repeated_builds(cli, api, tmp_path, extra, collap
         "#BBB": Response(payload=[reverse]),
         "#CCC": Response(payload=[]),
     })
-    path = tmp_path / "decks.gz"
-    code, stats = cli(path, "--arena", "Selected", "--target", "3", *extra)
+    path = tmp_path / "decks"
+    code, stats = cli(path, "--arena", "Selected", "--target", "3")
     assert code == 0
-    assert stats["accepted"] == 3
-    assert stats["collapsed"] == collapsed
-    assert stats["saved"] == len(dataset.load_dataset(path)) == 3 - collapsed
+    assert stats["new_decks"] == 3
     assert stats["rejection_reasons"] == {"malformed_battle": 2, "arena": 1}
-    if not collapsed:
-        assert {d["id"] for d in dataset.load_dataset(path)} == {
-            f"#BBB_{STAMP}", f"#AAA_{STAMP}", "#BBB_20261215T010000.000Z"
-        }
-
+    assert {row["id"] for row in crawl_rows(path)} == {
+        f"#BBB_{STAMP}", f"#AAA_{STAMP}", "#BBB_20261215T010000.000Z"
+    }
 
 @pytest.mark.parametrize("response,max_time,expected,code,outcome,requests", [
     (Response(payload=[]), None, "exhausted", 1, "empty_log", 1),
@@ -200,10 +207,10 @@ def test_failure_preserves_existing(cli, api, tmp_path, monkeypatch, response, m
                 now[0] += delay
 
         monkeypatch.setattr(collection, "BattleLogClient", ControlledClient)
-    exit_code, stats = cli(path, "--extend", "--target", "2", "--workers", "1", *options)
+    exit_code, stats = cli(path, "--target", "2", "--workers", "1", *options)
     assert exit_code == code
     assert stats["status"] == expected
-    assert stats["accepted"] == stats["saved"] == stats["retries"] == 0
+    assert stats["accepted"] == stats["retries"] == 0
     assert stats["requests"] == len(calls) == requests
     if outcome is not None:
         assert stats["player_outcomes"] == {outcome: 1}
@@ -221,13 +228,13 @@ def test_partial_is_explicit_and_unflagged_output_is_protected(cli, api, tmp_pat
     code, stats = cli(path, "--target", "3")
     assert code == 1
     assert stats["status"] == "exhausted"
-    assert stats["accepted"] == stats["saved"] == 1
-    original = path.read_bytes()
+    assert stats["new_decks"] == 1
+    original = crawl_rows(path)
     code, stats = cli(path, "--target", "1")
     assert code == 4
     assert stats["status"] == "output_error"
     assert len(calls) == 2
-    assert path.read_bytes() == original
+    assert crawl_rows(path) == original
 
 
 def test_simultaneous_completions_stop_at_target(cli, api, tmp_path):
@@ -246,7 +253,7 @@ def test_simultaneous_completions_stop_at_target(cli, api, tmp_path):
     path = tmp_path / "decks.gz"
     code, stats = cli(path, "--target", "3", "--workers", "2")
     assert code == 0
-    assert stats["accepted"] == stats["saved"] == len(dataset.load_dataset(path)) == 3
+    assert stats["accepted"] == len(crawl_rows(path)) == 3
     assert stats["requests"] == 3
     assert Counter(tag for tag, _, _ in calls) == {"#AAA": 1, "#BBB": 1, "#CCC": 1}
     assert stats["players_discovered"] == (stats["players_fetched"] + stats["players_failed"]
@@ -266,7 +273,7 @@ def test_late_response_cannot_publish(cli, api, tmp_path, monkeypatch):
     path = tmp_path / "decks.gz"
     code, stats = cli(path, "--target", "1", "--workers", "1", "--max-time", "2")
     assert code == 3
-    assert stats["accepted"] == stats["saved"] == stats["players_fetched"] == 0
+    assert stats["accepted"] == stats["players_fetched"] == 0
     assert stats["players_pending"] == 1
     assert calls[0][1] == 2
     assert not path.exists()
@@ -303,10 +310,8 @@ def test_leaderboard_crawl_reads_only_listed_players(cli, api, tmp_path):
     # Opponents, #OPP1, #OPP2 and #TWO's second appearance, are never queued.
     logs = [tag for tag, _, _ in calls if tag.startswith("#")]
     assert sorted(logs) == ["#ONE", "#THREE", "#TWO"]
-    rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
+    rows = crawl_rows(path)
     assert {row["player"]["tag"] for row in rows} == {"#OPP1", "#OPP2", "#TWO"}
-    assert meta["leaderboard"]["scope"] == "countries"
-    assert meta["leaderboard"]["players"] == 3
 
 
 def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, monkeypatch):
@@ -324,13 +329,11 @@ def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, m
                       "--target", "4", "--workers", "1", automatic=True)
     assert code == 0
     assert stats["seed_discovery"]["starting_tags"] == ["#ONE", "#TWO", "#THREE"]
-    assert stats["battles_skipped_dup"] == 1
     assert stats["selection_rejections"] == {"arena": 1}
     assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#TWO", "#THREE", "#FOUR"]
-    rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
+    rows = crawl_rows(path)
     assert {row["player"]["tag"] for row in rows} == {"#TWO", "#THREE", "#FOUR", "#FIVE"}
     assert {row["arena"]["name"] for row in rows} == {"Selected"}
-    assert meta["starting_tags"] == ["#ONE", "#TWO", "#THREE"]
 
     # A newly discovered, recent opponent steers a different selection on the next run.
     calls.clear()
@@ -459,7 +462,7 @@ def test_diagnose_reports_credentials_and_suitability_without_dataset(
     probe, = stats["seed_discovery"]["probes"]
     assert (probe["outcome"], probe["eligible"]) == (outcome, int(code == 0))
     assert stats["accepted"] == 0
-    assert not list(tmp_path.rglob("*.gz"))
+    assert not (tmp_path / "battles.sqlite3").exists()
     if code == 0:
         assert stats["status"] == "ready"
     if credentials == "rejected":
@@ -486,14 +489,12 @@ def test_seed_pool_bounds_entries_and_retries_old_candidates(monkeypatch):
     assert later.choose(set(), explore=True) == "#OLD"
 
 
-def _frontier():
-    import sqlite3
-    from clash_predictor.data.collection_state import Work
-    return collection.Frontier(Work(sqlite3.connect(":memory:")), ())
+@pytest.fixture
+def frontier():
+    with BattleStore(":memory:") as store:
+        yield collection.Frontier(CrawlState(store, store.create_crawl("test")), ())
 
-
-def test_frontier_rotates_pops_across_ranked_league_lanes():
-    frontier = _frontier()
+def test_frontier_rotates_pops_across_ranked_league_lanes(frontier):
     for i in range(3):
         frontier.discover(f"#L1N{i}", relevant=True, league=1)
         frontier.discover(f"#UN{i}", relevant=True)
@@ -505,8 +506,7 @@ def test_frontier_rotates_pops_across_ranked_league_lanes():
     assert frontier.pop() is None
 
 
-def test_frontier_focus_pops_only_selected_leagues_until_they_drain():
-    frontier = _frontier()
+def test_frontier_focus_pops_only_selected_leagues_until_they_drain(frontier):
     frontier.focus = frozenset({7})
     frontier.discover("#UN", relevant=True)
     frontier.discover("#L1", relevant=True, league=1)
@@ -518,8 +518,7 @@ def test_frontier_focus_pops_only_selected_leagues_until_they_drain():
     assert frontier.pop() is None
 
 
-def test_frontier_moves_player_to_latest_league_and_refills_from_reserve():
-    frontier = _frontier()
+def test_frontier_moves_player_to_latest_league_and_refills_from_reserve(frontier):
     frontier.discover("#A", relevant=True, league=3)
     frontier.discover("#A", relevant=False, league=5)
     asked = []
@@ -535,28 +534,8 @@ def test_frontier_moves_player_to_latest_league_and_refills_from_reserve():
     assert asked == [3, 3, 5]
     assert frontier.pop() == "#R2"
     assert frontier.db.execute(
-        "SELECT league FROM players WHERE tag = '#R1'"
+        "SELECT league FROM crawl_players WHERE tag = '#R1'"
     ).fetchone() == (5,)
-
-
-def test_state_from_before_league_lanes_gains_the_column():
-    import sqlite3
-    from clash_predictor.data.collection_state import Work
-    db = sqlite3.connect(":memory:")
-    db.executescript(
-        "CREATE TABLE config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);"
-        "CREATE TABLE players (seq INTEGER PRIMARY KEY, tag TEXT NOT NULL UNIQUE, state TEXT NOT NULL);"
-        "CREATE INDEX player_queue ON players (state, seq);"
-        "CREATE TABLE seed_pool (tag TEXT PRIMARY KEY, payload TEXT NOT NULL);"
-        "CREATE TABLE seen (id TEXT PRIMARY KEY);"
-        "CREATE TABLE observations (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
-        "CREATE TABLE baseline (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
-        "INSERT INTO players (tag, state) VALUES ('#OLD', 'relevant');"
-        "PRAGMA user_version = 1;"
-    )
-    frontier = collection.Frontier(Work(db), ())
-    frontier.discover("#NEW", relevant=True, league=2)
-    assert [frontier.pop(), frontier.pop()] == ["#OLD", "#NEW"]
 
 
 def test_seed_pool_keeps_each_league_and_reserves_its_players(monkeypatch):
@@ -638,34 +617,6 @@ def test_atomic_write_preserves_previous_file(tmp_path):
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_source_survives_training_output_failure(cli, api, monkeypatch, tmp_path):
-    install, _ = api
-    install({"#AAA": Response(payload=[battle("#BBB")])})
-    path = tmp_path / "decks.json.gz"
-    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
-    original = path.read_bytes()
-    project = collection.project_observations
-
-    def checked_projection(observations, snapshot, *args, **kwargs):
-        source, = (tmp_path / "observations").glob("*.json.gz")
-        assert dataset.load_dataset(source) == observations
-        return project(observations, snapshot, *args, **kwargs)
-
-    def save(rows, name, **kwargs):
-        if name == path:
-            raise OSError("simulated training output failure")
-        return dataset.save_dataset(rows, name, **kwargs)
-
-    monkeypatch.setattr(collection, "project_observations", checked_projection)
-    monkeypatch.setattr(collection, "save_dataset", save)
-    code, stats = cli(path, "--replace", "--target", "1")
-    assert code == 4
-    assert stats["accepted"] == stats["projected"] == 1
-    assert stats["saved"] == 0
-    assert Path(stats["source_path"]).exists()
-    assert path.read_bytes() == original
-
-
 def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, tmp_path, experiment):
     install, _ = api
     vocabulary_file = Path(collection.__file__).resolve().parents[2] / "cards.json"
@@ -736,12 +687,8 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
 
     code, stats = cli(path, "--target", "3", "--workers", "1")
     assert code == 0
-    assert (stats["accepted"], stats["projected"], stats["saved"]) == (3, 1, 1)
+    assert stats["new_decks"] == 3
     assert stats["rejection_reasons"] == {"malformed_cards": 1}
-    assert stats["projection_exclusions"] == {"unsupported_variant": 1, "missing_support": 1}
-    assert stats["catalogue_coverage"] == {
-        "unknown_cards": 1, "unknown_towers": 1, "unfamiliar_variants": 1,
-    }
     report = stats["catalogue"]
     assert report["status"] == "fresh"
     assert report["changes"]["cards"] == {
@@ -754,9 +701,7 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert second["first_seen"]["cards"]["1"] == day_one
     assert second["first_seen"]["cards"]["11"] == day_two
 
-    rows, meta = dataset.load_dataset(stats["source_path"], with_meta=True)
-    assert meta["source_schema"] == "clash-royale-observation-v1"
-    assert meta["catalogue_snapshot_id"] == report["snapshot_id"]
+    rows = crawl_rows(path)
     assert [row["player"]["tag"] for row in rows] == ["#BBB", "#CCC", "#DDD"]
     good = rows[0]
     assert good["battle_time"] == "2026-12-15T00:00:00.000Z"
@@ -783,28 +728,17 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     assert rows[1]["cards"][2]["maxLevel"] == 16
     assert rows[1]["support_cards"][0]["id"] == 100
     assert rows[2]["support_cards"] is None
+    code, output = experiment("export", "--store", tmp_path / "battles.sqlite3",
+                              "--crawl", path.name, "--catalogue", report["snapshot_id"], "--out", path)
+    assert code == 0, output.err
     projected, projected_meta = dataset.load_dataset(path, with_meta=True)
     assert projected[0]["cards"][:2] == ["Evo Renamed", f"Evo[2] {names[1]}"]
     current = catalogue_mapping(second, "levels")
     assert projected_meta["vocab_hash"] == current["vocab_hash"] != vocab_hash
     assert {"New Catalogue Card", f"Evo[2] {names[1]}"} <= set(projected_meta["mapping"]["tokens"])
-    assert (projected_meta["mapping"]["variant_policy"], projected_meta["mapping"]["names"]) == (
-        "levels", "catalogue")
-    assert projected_meta["source_path"] == stats["source_path"]
-    replay = tmp_path / "replay.gz"
-    code, output = experiment("prepare", "--source", stats["source_path"], "--out", replay)
-    assert code == 0, output.err
-    rebuilt, rebuilt_meta = dataset.load_dataset(replay, with_meta=True)
-    assert rebuilt == projected
-    for key in ("mapping_sha256", "source_rows_sha256", "catalogue_snapshot_id"):
-        assert rebuilt_meta[key] == projected_meta[key]
-    pinned = tmp_path / "pinned.gz"
-    code, output = experiment("prepare", "--source", stats["source_path"], "--out", pinned,
-                              "--vocab", "pinned", "--variants", "legacy", "--names", "observed")
-    assert code == 0, output.err
-    legacy_rows, legacy_meta = dataset.load_dataset(pinned, with_meta=True)
-    assert legacy_rows[0]["cards"][:2] == [f"Evo {name}" for name in names[:2]]
-    assert legacy_meta["vocab_hash"] == vocab_hash
+    assert projected_meta["projection_exclusions"] == {
+        "unsupported_variant": 1, "missing_support": 1,
+    }
 
     now[0] = day_three
     payload[0] = {"items": source_v2["items"]}
@@ -821,7 +755,7 @@ def test_catalogue_and_source_replay(cli, api, isolated_catalogue, monkeypatch, 
     install({"#AAA": Response(payload=[source_battle("#FFF")])})
     code, offline_stats = cli(tmp_path / "offline.json.gz", "--target", "1")
     assert code == 0
-    assert offline_stats["saved"] == 1
+    assert offline_stats["new_decks"] == 1
     assert offline_stats["catalogue"] == {
         "status": "stale", "snapshot_id": report["snapshot_id"], "checked_at": day_two,
         "error": "request_failed",
@@ -896,7 +830,9 @@ def test_collect_and_prepare_select_the_same_battle_populations(
     assert stats["population_coverage"]["ranked_battle_leagues"] == {"2": 5}
     assert stats["population_coverage"]["missing_fields"] == {"trophies": 1, "ranked_league": 1}
     assert clock == []
-    broad_source = stats["source_path"]
+    broad_source = tmp_path / "source.gz"
+    dataset.save_dataset(crawl_rows(broad), broad_source,
+                         meta={"source_schema": SOURCE_SCHEMA, "catalogue_snapshot_id": None})
 
     filters = [
         "--mode", "PvP", "--mode", "Ladder", "--mode", "pathOfLegend",
@@ -923,23 +859,22 @@ def test_collect_and_prepare_select_the_same_battle_populations(
         crawled = [tag for tag, _, _ in calls]
         # League lanes take turns, so a Ranked opponent can come before #PATH.
         assert crawled[0] == "#AAA" and "#PATH" in crawled
-        assert stats["accepted"] == len(expected)
+        assert stats["new_decks"] == 0
+        assert stats["known_decks"] == len(expected)
         assert stats["selection_rejections"] == rejected
         assert stats["population_filters"]["modes"] == ["ladder", "ranked"]
         assert stats["population_filters"]["resolved_battle_from"] == "2026-12-14T12:00:00Z"
         assert stats["population_coverage"]["arenas"] == {"Selected": len(expected)}
-        live_rows, live_meta = dataset.load_dataset(live, with_meta=True)
+        live_rows = crawl_rows(live)
         assert [row["id"] for row in live_rows] == [collection.extract_deck(row)["id"] for row in expected]
         code, output = experiment("prepare", "--source", broad_source, "--out", replay, *requested)
         assert code == 0, output.err
         replay_rows, replay_meta = dataset.load_dataset(replay, with_meta=True)
-        assert replay_rows == live_rows
+        assert [row["id"] for row in replay_rows] == [row["id"] for row in live_rows]
         assert replay_meta["source_count"] == replay_meta["selected"] + sum(rejected.values())
         assert replay_meta["selection_rejections"] == rejected
-        _, source_meta = dataset.load_dataset(stats["source_path"], with_meta=True)
         for key in ("population_filters", "population_coverage"):
-            assert source_meta[key] == live_meta[key] == replay_meta[key]
-            assert population.printable(live_meta[key]) == stats[key]
+            assert population.printable(replay_meta[key]) == stats[key]
         assert len(clock) == 2 * (i + 1)
 
     code, output = experiment("prepare", "--source", broad_source, "--out", tmp_path / "date.gz",
@@ -1088,7 +1023,6 @@ def test_prepare_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
     assert rows[0]["cards"] == ["New Fixture Card", *CARDS[1:]]
     assert meta["mapping"]["tokens"] == tokens
     assert meta["vocab_hash"] == hash_tokens(tokens)
-    assert meta["catalogue_snapshot_id"] == new["snapshot_id"]
 
 @pytest.mark.parametrize("cut", ["before_checkpoint", "after_checkpoint", "in_flight"])
 def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, cut):
@@ -1113,7 +1047,8 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
         "#OTHER": Response(payload=[]),
     }
     install(logs)
-    complete = tmp_path / "complete.gz"
+    complete = tmp_path / "control" / "complete"
+    complete.parent.mkdir()
     options = ["--arena", "Selected", "--max-battle-age", "1", "--target", "4"]
     code, expected = cli(complete, *options, "--workers", "1")
     assert code == 0
@@ -1163,121 +1098,13 @@ def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, c
         assert "#CCC" in replayed and not {"#AAA", "#BBB"} & set(replayed)
     else:
         assert replayed == ["#BBB", "#CCC"]
-    assert dataset.load_dataset(resumed["source_path"]) == dataset.load_dataset(expected["source_path"])
-    assert dataset.load_dataset(path) == dataset.load_dataset(complete)
+    assert crawl_rows(path) == crawl_rows(complete)
     if cut != "in_flight":
         assert resumed["requests"] == expected["requests"]
         assert resumed["player_outcomes"] == expected["player_outcomes"]
-    for field in ("accepted", "battles_skipped_dup",
-                  "rejection_reasons", "population_filters", "population_coverage",
-                  "catalogue_coverage", "projection_exclusions"):
+    for field in ("new_decks", "known_decks", "rejection_reasons",
+                  "population_filters", "population_coverage"):
         assert resumed[field] == expected[field]
-
-
-def test_cold_audit_workflow(cli, api, experiment, monkeypatch, tmp_path):
-    from clash_predictor.data.inspection import inspect_dataset
-    from clash_predictor.vocab import Vocabulary
-
-    fixed = "2026-12-15T12:00:00.000Z"
-    monkeypatch.setattr(catalogue, "utc_now", lambda: fixed)
-    monkeypatch.setattr(collection, "utc_now", lambda: fixed)
-    monkeypatch.setattr(population, "utc_now", lambda: fixed)
-    new_card = "Unmapped Audit Card"
-    items = [{"name": name, "id": index} for index, name in enumerate(CARDS + [new_card], 1)]
-    support = {"name": TOWER, "id": 100}
-    monkeypatch.setattr(catalogue.requests, "get", lambda *args, **kwargs: Response(payload={
-        "items": items, "supportItems": [support],
-    }))
-
-    def fight(tag, *, stamp=STAMP, arena="Selected", unknown=False):
-        row = battle(tag, stamp, arena)
-        row["gameMode"] = {"name": "Ladder"}
-        owner = row["opponent"][0]
-        owner.update(cards=items[:7] + [items[-1 if unknown else 7]],
-                     supportCards=[support], startingTrophies=6500)
-        return row
-
-    install, calls = api
-    assert not seeds.POOL_PATH.exists()
-    install({
-        LADDER_BOARD: rankings("#ONE"),
-        "#ONE": Response(payload=[fight("#TWO"), fight("#OTHER", arena="Other")]),
-        "#TWO": Response(payload=[fight("#THREE"), fight("#FOUR", unknown=True)]),
-        "#THREE": Response(payload=[fight("#FIVE", stamp="20261215T010000.000Z")]),
-    })
-    consume = collection.CrawlProgress.consume
-
-    def interrupt(self, owner, outcome, battles, **kwargs):
-        result = consume(self, owner, outcome, battles, **kwargs)
-        if owner == "#TWO":
-            raise KeyboardInterrupt
-        return result
-
-    output = tmp_path / "collected.gz"
-    with monkeypatch.context() as cut:
-        cut.setattr(collection.CrawlProgress, "consume", interrupt)
-        code, stopped = cli(output, "--target", "4", "--mode", "ladder", "--arena", "Selected",
-                            "--trophies", "6500:6500", "--max-battle-age", "1",
-                            "--workers", "1", automatic=True)
-    assert code == 130 and stopped["status"] == "interrupted" and not output.exists()
-    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#TWO"]
-    calls.clear()
-    monkeypatch.setattr(population, "utc_now", lambda: "2026-12-20T12:00:00Z")
-    code, resumed = cli(output, "--resume", automatic=True)
-    assert code == 0 and resumed["saved"] == 4 and resumed["accepted"] == 4
-    assert [tag for tag, _, _ in calls] == ["#TWO", "#THREE"]
-    assert resumed["selection_rejections"] == {"arena": 1}
-    # The catalogue vocabulary covers the new card that the pinned vocabulary lacks.
-    assert resumed["projection_exclusions"] == {}
-
-    with gzip.open(resumed["source_path"], "rt", encoding="utf-8") as file:
-        source_meta, *source = map(json.loads, file)
-    assert len(source) == 4
-    assert {row["id"] for row in source} == {
-        f"#TWO_{STAMP}", f"#THREE_{STAMP}", f"#FOUR_{STAMP}", "#FIVE_20261215T010000.000Z",
-    }
-    assert {(row["arena"]["name"], row["battle_type"], row["player"]["startingTrophies"])
-            for row in source} == {("Selected", "PvP", 6500)}
-    assert source_meta["population_filters"]["resolved_battle_to"] == "2026-12-15T12:00:00Z"
-    encoded = "".join(json.dumps(row, sort_keys=True, ensure_ascii=True) + "\n" for row in source)
-    digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
-
-    code, out = experiment("inspect", "--dataset", resumed["source_path"])
-    raw = json.loads(out.out)
-    assert code == 0 and raw["kind"] == "raw" and raw["issues"] == []
-    assert raw["observed"]["distinct_ids"] == raw["observed"]["distinct_players"] == 4
-    assert raw["observed"]["distinct_builds"] == 2 and raw["observed"]["duplicate_ids"] == 0
-    assert raw["observed"]["filter_violations"] == {}
-    assert raw["observed"]["source_rows_sha256"] == digest
-    assert raw["observed"]["population"]["battle_dates_utc"] == {"2026-12-15": 4}
-    assert raw["coverage"]["catalogue_coverage"] == {}
-
-    wider = Vocabulary({"cards": [*CARDS, new_card], "evolutions": [], "tower_troops": [TOWER]})
-    model_report = inspect_dataset(resumed["source_path"], model_vocab=wider)["coverage"]
-    assert model_report["usable"] == model_report["model_coverage"]["usable"] == 4
-    narrow = Vocabulary({"cards": CARDS, "evolutions": [], "tower_troops": [TOWER]})
-    assert inspect_dataset(resumed["source_path"], model_vocab=narrow)["coverage"][
-        "model_coverage"]["usable"] == 3
-
-    prepared = tmp_path / "prepared.gz"
-    code, out = experiment("prepare", "--source", resumed["source_path"], "--out", prepared,
-                           "--mode", "ladder", "--arena", "Selected", "--battle-to",
-                           "2026-12-15T00:00:00Z", "--dedupe")
-    assert code == 0, out.err
-    with gzip.open(prepared, "rt", encoding="utf-8") as file:
-        prepared_meta, *decks = map(json.loads, file)
-    assert [deck["id"] for deck in decks] == [f"#TWO_{STAMP}", f"#FOUR_{STAMP}"]
-    assert prepared_meta["source_rows_sha256"] == digest
-    assert prepared_meta["catalogue_snapshot_id"] == source_meta["catalogue_snapshot_id"]
-    assert prepared_meta["source_count"] == 4 and prepared_meta["selected"] == 3
-    assert prepared_meta["selection_rejections"] == {"battle_time": 1}
-    assert prepared_meta["projected"] == 3 and prepared_meta["collapsed"] == 1
-    code, out = experiment("inspect", "--dataset", prepared)
-    report = json.loads(out.out)
-    assert code == 0 and report["kind"] == "prepared" and report["issues"] == []
-    assert report["observed"]["rows"] == report["coverage"]["usable"] == 2
-    code, out = experiment("predict", "--dataset", prepared, "--seen", *CARDS[:7], "--tower", TOWER)
-    assert code in (None, 0) and out.out.splitlines()[0] == "retrieval" and CARDS[-1] in out.out
 
 
 def test_inspect_legacy_reports_bad_metadata_without_writing(experiment, tmp_path):
@@ -1304,68 +1131,15 @@ def test_inspect_legacy_reports_bad_metadata_without_writing(experiment, tmp_pat
     }
 
 
-@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
-def test_export_failure_retries_without_crawling(cli, api, monkeypatch, tmp_path, failure):
-    install, calls = api
-    install({"#AAA": Response(payload=[battle("#BBB")])})
-    path = tmp_path / "decks.gz"
-    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
-    previous = path.read_bytes()
-
-    def fail_with_open_export(rows, name, **kwargs):
-        if name != path:
-            return dataset.save_dataset(rows, name, **kwargs)
-
-        def stop():
-            yield next(iter(rows))
-            raise failure("interrupted training export")
-
-        return dataset.save_dataset(stop(), name, **kwargs)
-
-    with monkeypatch.context() as interrupt:
-        interrupt.setattr(collection, "save_dataset", fail_with_open_export)
-        code, _ = cli(path, "--replace", "--target", "1")
-    assert code == (130 if failure is KeyboardInterrupt else 4)
-    assert path.read_bytes() == previous
-    source, = (tmp_path / "observations").glob("*.json.gz")
-    code, stats = cli(path, "--resume")
-    assert code == 0 and Path(stats["source_path"]) == source
-    assert len(calls) == 1
-    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#BBB_{STAMP}"]
-
-
-def test_extension_skips_unprojectable_and_deduplicated_source_ids(cli, api, tmp_path):
-    install, calls = api
-    omitted = battle("#CCC")
-    del omitted["opponent"][0]["supportCards"]
-    old = [battle("#BBB"), omitted, battle("#DDD")]
-    install({"#AAA": Response(payload=old)})
-    path = tmp_path / "decks.gz"
-    code, first = cli(path, "--target", "3", "--arena", "Selected", "--dedupe")
-    assert code == 0 and first["saved"] == 1
-    code, conflict = cli(path, "--extend", "--target", "1", "--arena", "Other")
-    assert code == 4 and "different population selection" in conflict["error"]
-    assert len(calls) == 1
-
-    install({"#AAA": Response(payload=[*old, battle("#EEE")])})
-    code, second = cli(path, "--extend", "--target", "1", "--arena", "Selected")
-    assert code == 0 and second["battles_skipped_dup"] == 3
-    assert second["existing"] == 1 and second["saved"] == 2
-    _, meta = dataset.load_dataset(path, with_meta=True)
-    assert [entry["source_path"] for entry in meta["collection_history"]] == [
-        first["source_path"], second["source_path"]
-    ]
-
-
 def test_collection_refuses_concurrent_writer(cli, api, tmp_path):
     _, calls = api
     path = tmp_path / "decks.gz"
-    with collection.output_lock(tmp_path / ".collection", path.name):
-        code, stats = cli(path, "--replace")
-    assert code == 4 and "another collector owns this output" in stats["error"]
+    with crawl_lock(tmp_path / "battles.sqlite3", path.name):
+        code, stats = cli(path)
+    assert code == 4 and "another collector owns this crawl" in stats["error"]
     assert not calls and not path.exists()
 
-def test_resume_timeout_reuses_partial_export_and_baseline(cli, api, monkeypatch, tmp_path):
+def test_resume_timeout_keeps_checkpointed_sightings(cli, api, monkeypatch, tmp_path):
     install, calls = api
     clock = [100.0]
     monkeypatch.setattr(collection.time, "monotonic", lambda: clock[0])
@@ -1376,19 +1150,16 @@ def test_resume_timeout_reuses_partial_export_and_baseline(cli, api, monkeypatch
 
     install({"#AAA": Response(payload=[battle("#BBB")]), "#BBB": late})
     path = tmp_path / "decks.gz"
-    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
-    code, partial = cli(path, "--extend", "--target", "2", "--workers", "1", "--max-time", "2")
-    assert code == 3 and partial["accepted"] == 1
-    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#OLD_{STAMP}", f"#BBB_{STAMP}"]
+    code, partial = cli(path, "--target", "2", "--workers", "1", "--max-time", "2")
+    assert code == 3 and partial["new_decks"] == 1
+    assert [row["id"] for row in crawl_rows(path)] == [f"#BBB_{STAMP}"]
 
     install({"#BBB": Response(payload=[battle("#BBB", stamp="20261215T010000.000Z"),
                                      battle("#CCC")])})
     code, resumed = cli(path, "--resume")
-    assert code == 0 and resumed["accepted"] == 2 and resumed["existing"] == 1
+    assert code == 0 and resumed["new_decks"] == 2
     assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB", "#BBB"]
-    assert len(dataset.load_dataset(partial["source_path"])) == 1
-    assert len(dataset.load_dataset(resumed["source_path"])) == 2
-    assert len(dataset.load_dataset(path)) == 3
+    assert len(crawl_rows(path)) == 2
 
 
 def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, tmp_path):
@@ -1414,23 +1185,6 @@ def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, 
     assert code == 0 and resumed["seed_discovery"]["discovery_requests"] == 2
     assert resumed["seed_discovery"]["starting_tags"] == ["#ONE"]
     assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#ONE"]
-
-
-def test_extension_retains_ids_from_raw_only_exhaustion(cli, api, tmp_path):
-    install, _ = api
-    omitted = battle("#BBB")
-    del omitted["opponent"][0]["supportCards"]
-    install({"#AAA": Response(payload=[omitted]), "#BBB": Response(payload=[])})
-    path = tmp_path / "raw-only.gz"
-    code, raw_only = cli(path, "--target", "2", "--workers", "1")
-    assert code == 1 and raw_only["accepted"] == 1 and not path.exists()
-    install({"#AAA": Response(payload=[omitted, battle("#CCC")])})
-    code, extension = cli(path, "--extend", "--target", "1")
-    assert code == 0 and extension["battles_skipped_dup"] == 1
-    _, meta = dataset.load_dataset(path, with_meta=True)
-    assert [entry["source_path"] for entry in meta["collection_history"]] == [
-        raw_only["source_path"], extension["source_path"]
-    ]
 
 
 def test_resume_recovers_sqlite_after_process_exit(cli, api, tmp_path):
@@ -1478,7 +1232,8 @@ def crash(self, owner, outcome, battles, **kwargs):
     return result
 
 collection.CrawlProgress.consume = crash
-sys.argv = ["collect.py", "--out", str(path), "--target", "2", "--workers", "1", "--seed", "#AAA"]
+collection.STORE_PATH = path.parent / "battles.sqlite3"
+sys.argv = ["collect.py", "--name", path.name, "--target", "2", "--workers", "1", "--seed", "#AAA"]
 runpy.run_path("collect.py", run_name="__main__")
 """
     process = subprocess.run([sys.executable, "-c", script, str(path)], capture_output=True,
@@ -1490,49 +1245,7 @@ runpy.run_path("collect.py", run_name="__main__")
     code, resumed = cli(path, "--resume")
     assert code == 0 and resumed["accepted"] == 2 and resumed["requests"] == 2
     assert [tag for tag, _, _ in calls] == ["#BBB"]
-    assert [row["id"] for row in dataset.load_dataset(path)] == [f"#BBB_{STAMP}", f"#DDD_{STAMP}"]
-
-
-def test_extend_grows_the_catalogue_vocabulary(cli, api, monkeypatch, tmp_path):
-    install, _ = api
-    payload = [{"items": [{"id": i, "name": name} for i, name in enumerate([*CARDS, "Old Card"], 1)],
-                "supportItems": [{"id": 100, "name": TOWER}]}]
-    monkeypatch.setattr(catalogue.requests, "get", lambda *a, **k: Response(payload=payload[0]))
-    path = tmp_path / "grown.gz"
-    install({"#AAA": Response(payload=[battle("#BBB")])})
-    code, first = cli(path, "--target", "1", "--workers", "1")
-    assert code == 0 and first["saved"] == 1
-    _, first_meta = dataset.load_dataset(path, with_meta=True)
-    assert "Old Card" in first_meta["mapping"]["tokens"]
-
-    payload[0] = {"items": [{"id": i, "name": name} for i, name in enumerate(CARDS, 1)]
-                  + [{"id": 11, "name": "New Card", "maxEvolutionLevel": 1}],
-                  "supportItems": [{"id": 100, "name": TOWER}]}
-    install({"#AAA": Response(payload=[battle("#BBB"), battle("#CCC")]),
-             "#CCC": Response(payload=[])})
-    code, second = cli(path, "--extend", "--target", "1", "--workers", "1")
-    assert code == 0 and second["saved"] == 2
-    rows, meta = dataset.load_dataset(path, with_meta=True)
-    assert [row["id"] for row in rows] == [f"#BBB_{STAMP}", f"#CCC_{STAMP}"]
-    tokens = set(meta["mapping"]["tokens"])
-    assert {"Old Card", "New Card", "Evo New Card"} <= tokens
-    assert meta["vocab_hash"] != first_meta["vocab_hash"]
-    assert (meta["mapping"]["variant_policy"], meta["mapping"]["names"]) == ("levels", "catalogue")
-
-
-def test_extend_keeps_a_pinned_baseline_on_the_pinned_vocabulary(cli, api, monkeypatch, tmp_path):
-    install, _ = api
-    payload = {"items": [{"id": i, "name": name} for i, name in enumerate(CARDS, 1)],
-               "supportItems": [{"id": 100, "name": TOWER}]}
-    monkeypatch.setattr(catalogue.requests, "get", lambda *a, **k: Response(payload=payload))
-    path = tmp_path / "pinned.gz"
-    dataset.save_dataset([collection.extract_deck(battle("#OLD"))], path)
-    install({"#AAA": Response(payload=[battle("#BBB")])})
-    code, stats = cli(path, "--extend", "--target", "1", "--workers", "1")
-    assert code == 0 and stats["saved"] == 2
-    _, meta = dataset.load_dataset(path, with_meta=True)
-    assert meta["vocab_hash"] == vocab_hash
-    assert meta["mapping"]["variant_policy"] == "legacy"
+    assert [row["id"] for row in crawl_rows(path)] == [f"#BBB_{STAMP}", f"#DDD_{STAMP}"]
 
 
 def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, tmp_path):
@@ -1558,7 +1271,7 @@ def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, t
     code, resumed = cli(path, "--resume", "--workers", "2")
     assert code == 0 and resumed["accepted"] == 6
     assert calls[before][0] == "#P4"
-    assert len({row["id"] for row in dataset.load_dataset(path)}) == 6
+    assert len({row["id"] for row in crawl_rows(path)}) == 6
 
 
 def test_stuck_log_does_not_stop_the_crawl(cli, api, tmp_path):
@@ -1651,8 +1364,8 @@ def test_each_player_is_saved_once_per_battle_from_either_log(cli, api, tmp_path
     path = tmp_path / "decks.gz"
     code, stats = cli(path, "--target", "10", "--workers", "1")
     assert code == 1 and stats["status"] == "exhausted"
-    assert stats["accepted"] == 4 and stats["battles_skipped_dup"] == 4
-    rows = [row for row in dataset.load_dataset(stats["source_path"])]
+    assert stats["new_decks"] == stats["sightings"] == 4
+    rows = crawl_rows(path)
     assert Counter(row["id"] for row in rows) == {
         f"#AAA_{STAMP}": 1, f"#BBB_{STAMP}": 1, f"#BBB_{later}": 1, f"#CCC_{later}": 1}
     by_id = {row["id"]: row for row in rows}
@@ -1662,5 +1375,63 @@ def test_each_player_is_saved_once_per_battle_from_either_log(cli, api, tmp_path
     assert by_id[f"#BBB_{STAMP}"]["log"]["side"] == "opponent"
     assert by_id[f"#BBB_{STAMP}"]["result"] == "loss"
 
-    code, again = cli(path, "--extend", "--target", "10", "--workers", "1")
-    assert again["accepted"] == 0
+    code, again = cli(tmp_path / "again", "--target", "10", "--workers", "1")
+    assert code == 1 and again["new_decks"] == 0 and again["known_decks"] == 4
+
+
+def test_store_size_limit_pauses_at_commit_and_resumes(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    install({"#AAA": Response(payload=[battle("#BBB")]),
+             "#BBB": Response(payload=[battle("#CCC")])})
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    path = tmp_path / "size"
+    code, paused = cli(path, "--target", "2", "--workers", "1", "--max-store-gb", "0.0000501")
+    assert code == 0 and paused["status"] == "size_limit"
+    assert paused["new_decks"] == 1
+    assert [tag for tag, _, _ in calls] == ["#AAA"]
+    code, resumed = cli(path, "--resume", "--max-store-gb", "0.000052")
+    assert code == 0 and resumed["status"] == "target_reached"
+    assert resumed["new_decks"] == 2
+    assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB"]
+    with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
+        assert store._db.execute("SELECT state FROM crawl_players ORDER BY seq").fetchall() == [
+            ("done",), ("done",),
+        ]
+
+
+def test_unlimited_crawl_retries_api_and_revisits_empty_frontier(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    monkeypatch.setattr(collection, "DRY_LIMIT", 1)
+    responses = iter([Response(status=403), Response(payload=[]), Response(payload=[battle("#BBB")])])
+    install({"#AAA": lambda: next(responses)})
+    waits = []
+
+    def advance(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            monkeypatch.setattr(collection, "REFETCH_AFTER", collection.timedelta(0))
+
+    monkeypatch.setattr(collection.time, "sleep", advance)
+    code, stats = cli(tmp_path / "unlimited", "--workers", "1", "--max-store-gb", "0.0000501")
+    assert code == 0 and stats["status"] == "size_limit" and stats["new_decks"] == 1
+    assert [tag for tag, _, _ in calls] == ["#AAA", "#AAA", "#AAA"]
+    assert waits == [collection.RETRY_WAIT_S] * 2
+
+
+def test_unlimited_crawl_retries_unavailable_bootstrap(cli, api, tmp_path, monkeypatch):
+    install, calls = api
+    monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
+    waits = []
+    monkeypatch.setattr(collection.time, "sleep", waits.append)
+    boards = iter([Response(status=503), rankings("#START")])
+    install({LADDER_BOARD: rankings(), RANKED_BOARD: lambda: next(boards),
+             "#START": Response(payload=[battle("#BBB")])})
+
+    code, stats = cli(tmp_path / "bootstrap", "--workers", "1",
+                      "--max-store-gb", "0.0000501", automatic=True)
+    assert code == 0 and stats["status"] == "size_limit"
+    assert stats["new_decks"] == 1
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, RANKED_BOARD,
+                                           LADDER_BOARD, RANKED_BOARD, "#START"]
+    assert waits == [collection.RETRY_WAIT_S]
