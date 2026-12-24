@@ -1,33 +1,39 @@
-import hashlib
-import json
 import sqlite3
-import zlib
 from contextlib import closing, contextmanager
 
 from clash_predictor.data.battle_store import _identity_keys, _json
 
 
 @contextmanager
-def output_lock(directory, name):
-    """Hold an OS-backed SQLite lock even across separate transactions."""
+def output_lock(directory, name, message="another collector owns this crawl"):
+    """Hold an OS-backed lock between transactions and release it on process exit."""
     directory.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(directory / f"{name}.lock", timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as error:
             if str(error) == "database is locked":
-                raise ValueError("another collector owns this crawl") from error
+                raise ValueError(message) from error
             raise
         yield
 
 
-def crawl_lock(store_path, name):
-    key = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    return output_lock(store_path.parent / f".{store_path.name}.locks", key)
+def crawl_lock(store_path):
+    store_path = store_path.resolve()
+    directory = store_path.parent / f".{store_path.name}.locks"
+    return output_lock(directory, "collection", "another collector is already crawling this store")
+
+
+def available_name(store, name):
+    candidate, serial = name, 1
+    while store._db.execute("SELECT 1 FROM crawls WHERE name = ?", (candidate,)).fetchone():
+        serial += 1
+        candidate = f"{name}-{serial}"
+    return candidate
 
 
 class CrawlState:
-    """A named crawl's checkpoint and uncommitted sightings."""
+    """Committed totals and staged sightings for one crawl."""
 
     def __init__(self, store, crawl_id, max_bytes=None, *, count_sightings=False):
         self.store = store
@@ -36,10 +42,10 @@ class CrawlState:
         self.max_bytes = max_bytes
         self.count_sightings = count_sightings
         self.limited = False
-        progress, self.saved, self.sightings = self.db.execute(
-            "SELECT checkpoint, new_decks, sightings FROM crawls WHERE crawl_id = ?", (crawl_id,)
+        self.saved, self.sightings = self.db.execute(
+            "SELECT new_decks, sightings FROM crawls WHERE crawl_id = ?", (crawl_id,)
         ).fetchone()
-        self.state = json.loads(zlib.decompress(progress)) if progress else {}
+        self.stats = {}
         self.accepted = self.saved
         self.pending = {}
         self.check_size()
@@ -70,18 +76,15 @@ class CrawlState:
         self.accepted += new
         return True, new
 
-    def commit(self, apply_frontier):
+    def commit(self, apply_players):
         batch = self.store._prepare_batch(
             (observation for observation, _ in self.pending.values()),
             known={key: deck_id for key, (_, deck_id) in self.pending.items() if deck_id is not None},
             share_logs=True,
         ) if self.pending else ()
-        checkpoint = zlib.compress(_json(self.state).encode("ascii"), level=1)
         with self.store._write():
             results = self.store._add_prepared_batch(self.id, batch, share_logs=True) if batch else ()
-            apply_frontier()
-            self.db.execute("UPDATE crawls SET checkpoint = ? WHERE crawl_id = ?",
-                            (checkpoint, self.id))
+            apply_players()
         self.saved += sum(result.new_deck for result in results)
         self.sightings += sum(result.new_sighting for result in results)
         self.accepted = self.saved
@@ -90,25 +93,19 @@ class CrawlState:
 
     def finish(self, status, stats, finished_at):
         self.db.execute(
-            """UPDATE crawls SET status = ?, stats = ?, finished_at = ?,
-               checkpoint = CASE WHEN ? IS NULL THEN checkpoint ELSE NULL END WHERE crawl_id = ?""",
-            (status, _json(stats), finished_at, finished_at, self.id),
+            "UPDATE crawls SET status = ?, stats = ?, finished_at = ? WHERE crawl_id = ?",
+            (status, _json(stats), finished_at, self.id),
         )
-        if finished_at is not None:
-            self.clear_queue()
 
-    def clear_queue(self):
-        # Repeat on resume if a process exited after marking the crawl finished.
-        after = 0
-        while True:
-            batch = self.db.execute(
-                """SELECT seq FROM crawl_players WHERE crawl_id = ? AND seq > ?
-                   AND fetched_at IS NULL ORDER BY seq LIMIT 5000""",
-                (self.id, after),
-            ).fetchall()
-            if not batch:
-                return
-            with self.store._write():
-                self.db.executemany("DELETE FROM crawl_players WHERE crawl_id = ? AND seq = ?",
-                                    ((self.id, seq) for seq, in batch))
-            after = batch[-1][0]
+
+def close_abandoned_crawls(store, finished_at):
+    store._db.execute(
+        """UPDATE crawls SET status = 'interrupted', finished_at = ?,
+                  stats = json_set(stats, '$.status', 'interrupted', '$.accepted', new_decks,
+                                   '$.new_decks', new_decks, '$.sightings', sightings,
+                                   '$.known_decks', sightings - new_decks)
+           WHERE finished_at IS NULL AND name != 'ranked_20261224'
+             AND json_type(settings, '$.fresh_test') IS NULL
+             AND json_type(settings, '$.selection') IS NOT NULL""",
+        (finished_at,),
+    )

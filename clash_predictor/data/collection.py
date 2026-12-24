@@ -1,20 +1,21 @@
 """Breadth-first battle-log crawl against the Clash Royale API."""
 
 import argparse
-import sqlite3
 import json
 import math
 import re
+import signal
+import sqlite3
 import sys
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from queue import Empty, Queue
 from statistics import median
-from threading import Condition, Event, Lock, Thread, local
+from threading import Condition, Event, Lock, Thread, current_thread, main_thread
 from uuid import uuid4
 
 import requests
@@ -23,7 +24,7 @@ from clash_predictor.config import API_BASE, EXCLUDED_TAGS, get_api_key
 from clash_predictor.data import players, population, seeds
 from clash_predictor.data.battle_store import STORE_PATH, BattleStore, _microseconds, _tag_key, _untag_key
 from clash_predictor.data.catalogue import load_snapshot, refresh_catalogue, utc_now
-from clash_predictor.data.collection_state import CrawlState, crawl_lock
+from clash_predictor.data.collection_state import CrawlState, available_name, close_abandoned_crawls, crawl_lock
 from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation, legacy_deck
 
 BATTLE_TIME = re.compile(r"[0-9]{8}T[0-9]{6}\.[0-9]{3}Z")
@@ -42,7 +43,7 @@ THROTTLE_HOLD_S = 60
 # Finished logs are committed together, whichever limit comes first.
 COMMIT_LOGS = 25
 COMMIT_INTERVAL_S = 1
-# Counting a queue of millions of players is slow, so progress lines are spaced out.
+# Space out progress reports during fast crawls.
 PROGRESS_INTERVAL_S = 5
 REFETCH_AFTER = timedelta(hours=4)
 RETRY_WAIT_S = 60
@@ -120,6 +121,7 @@ class BattleLogClient:
         self.deadline = deadline
         self.headers = headers
         self.stopped = Event()
+        self.interrupted = Event()
         self.authentication_failed = Event()
         self.unavailable = Event()
         self.pause_on_failure = pause_on_failure
@@ -132,17 +134,12 @@ class BattleLogClient:
         self.errors = Counter()
         self.player_outcomes = Counter()
         self.fetch_problems = []
-        self.measured = local()
-
-    def measure(self, request):
-        counts = self.measured.counts = Counter()
-        return (*request(), counts)
 
     def remaining(self):
         return None if self.deadline is None else max(0, self.deadline - time.monotonic())
 
     def halted(self):
-        return (self.remaining() == 0 or self.authentication_failed.is_set()
+        return (self.interrupted.is_set() or self.remaining() == 0 or self.authentication_failed.is_set()
                 or self.unavailable.is_set())
 
     def window(self):
@@ -160,8 +157,7 @@ class BattleLogClient:
         while True:
             with self.lock:
                 remaining = self.remaining()
-                if (self.stopped.is_set() or self.authentication_failed.is_set()
-                        or self.unavailable.is_set() or remaining == 0):
+                if self.stopped.is_set() or self.halted():
                     return None
                 delay = max(ready_at, self.throttled_until) - time.monotonic()
                 if delay <= 0 and self.active >= self.concurrency.limit:
@@ -171,9 +167,6 @@ class BattleLogClient:
                     self.active += 1
                     self.requests += 1
                     self.retries += retry
-                    if getattr(self.measured, "counts", None) is not None:
-                        self.measured.counts["requests"] += 1
-                        self.measured.counts["retries"] += retry
                     return 15 if remaining is None else min(15, remaining)
             self.stopped.wait(min(delay, 15) if remaining is None else min(delay, remaining, 15))
 
@@ -233,8 +226,6 @@ class BattleLogClient:
             with self.lock:
                 if not self.stopped.is_set() and self.remaining() != 0:
                     self.errors[outcome] += 1
-                    if getattr(self.measured, "counts", None) is not None:
-                        self.measured.counts[f"error:{outcome}"] += 1
                     if leaderboard and outcome == "authentication_failed":
                         self.authentication_failed.set()
                     ready_at = time.monotonic() + delay
@@ -250,14 +241,17 @@ class BattleLogClient:
                 break
         return outcome, None
 
-    def record_player(self, outcome, tag):
+    def record_player(self, outcome, tag, *, publish=None):
         with self.lock:
-            if outcome != "cancelled" and not self.stopped.is_set() and self.remaining() != 0:
-                self.player_outcomes[outcome] += 1
-                if outcome not in HEALTHY_LOGS:
-                    self.fetch_problems.append((tag, outcome, utc_now()))
-                if outcome == "authentication_failed":
-                    self.authentication_failed.set()
+            if outcome == "cancelled" or self.stopped.is_set() or self.remaining() == 0:
+                return
+            self.player_outcomes[outcome] += 1
+            if outcome not in HEALTHY_LOGS:
+                self.fetch_problems.append((tag, outcome, utc_now()))
+            if publish is not None:
+                publish()
+            if outcome == "authentication_failed":
+                self.authentication_failed.set()
 
     def take_fetch_problems(self):
         with self.lock:
@@ -270,6 +264,23 @@ class BattleLogClient:
             self.slot_free.notify_all()
 
 
+@contextmanager
+def _drain_on_interrupt(client):
+    """Stop dispatching on Ctrl+C and commit logs already returned by workers."""
+    if current_thread() is not main_thread() or signal.getsignal(signal.SIGINT) != signal.default_int_handler:
+        yield
+        return
+
+    def interrupt(_signum, _frame):
+        client.interrupted.set()
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def _fetch_logs(client, jobs, results):
     # A worker owns its session. The caller can return at the deadline even if
     # a request is stuck in a network operation that requests cannot cancel.
@@ -279,20 +290,17 @@ def _fetch_logs(client, jobs, results):
             if tag is None:
                 break
             try:
-                outcome, battles, counts = client.measure(lambda: client.fetch(tag, session))
+                outcome, battles = client.fetch(tag, session)
             except Exception as error:
-                results.put((tag, error, None, None))
+                results.put((tag, error, None))
             else:
-                client.record_player(outcome, tag)
-                results.put((tag, outcome, battles, counts))
+                client.record_player(
+                    outcome, tag, publish=lambda: results.put((tag, outcome, battles)),
+                )
 
 
 def _battle_logs(frontier, client, max_workers, refill, flush):
-    """Yield logs as they arrive while others are still downloading.
-
-    Order is only predictable with one worker. Waiting for the oldest request would
-    let a single log in a long retry stop the whole crawl.
-    """
+    """Yield completed requests in arrival order, including results queued at shutdown."""
     jobs, results = Queue(), Queue()
     workers = [
         Thread(target=_fetch_logs, args=(client, jobs, results), daemon=True)
@@ -302,50 +310,59 @@ def _battle_logs(frontier, client, max_workers, refill, flush):
         worker.start()
     in_flight = 0
 
-    def dispatch(tag):
-        nonlocal in_flight
-        in_flight += 1
-        jobs.put(tag)
-
-    try:
-        for tag in frontier.pending():
-            dispatch(tag)
-        while not client.halted():
-            while in_flight < client.window():
-                # Logs still in flight may refill an empty frontier without a reseed.
-                if in_flight and not frontier:
-                    flush(needs_frontier=True)
-                    if not frontier:
-                        break
-                if not refill() or client.halted():
-                    return
-                tag = frontier.pop()
-                if tag is None:
-                    break
-                if frontier.work.limited:
-                    return
-                dispatch(tag)
-            if not in_flight:
-                flush()
-                if frontier and not client.halted():
-                    continue
-                return
-            remaining = client.remaining()
-            try:
-                result = results.get(timeout=0.25 if remaining is None else min(0.25, remaining))
-            except Empty:
-                flush(timed=True)
-                continue
-            if client.halted():
-                return
-            in_flight -= 1
-            if isinstance(result[1], Exception):
-                raise result[1]
-            yield result
-    finally:
+    def stop():
         client.stop()
         for _ in workers:
             jobs.put(None)
+
+    def drain():
+        while True:
+            try:
+                result = results.get_nowait()
+            except Empty:
+                return
+            if not isinstance(result[1], Exception) and result[1] != "cancelled":
+                yield result
+
+    try:
+        try:
+            while not client.halted() and not client.stopped.is_set():
+                while in_flight < client.window() and not client.halted():
+                    if frontier.work.limited:
+                        break
+                    tag = frontier.pop()
+                    if tag is None:
+                        flush()
+                        if not frontier.work.limited:
+                            tag = frontier.pop()
+                        if tag is None and not in_flight and refill():
+                            tag = frontier.pop()
+                    if tag is None or frontier.work.limited or client.halted():
+                        break
+                    in_flight += 1
+                    jobs.put(tag)
+                if not in_flight or frontier.work.limited:
+                    break
+                remaining = client.remaining()
+                try:
+                    result = results.get(timeout=0.25 if remaining is None else min(0.25, remaining))
+                except Empty:
+                    flush(timed=True)
+                    continue
+                in_flight -= 1
+                if isinstance(result[1], Exception):
+                    raise result[1]
+                if result[1] != "cancelled":
+                    yield result
+        except KeyboardInterrupt:
+            stop()
+            yield from drain()
+            raise
+        stop()
+        yield from drain()
+    finally:
+        if not client.stopped.is_set():
+            stop()
 
 
 def leaderboard_players(scope, headers, attempts=5):
@@ -449,194 +466,210 @@ def extract_deck(battle):
 
 
 class Frontier:
-    """Players to crawl, queued in lanes by the Ranked league they were last seen in.
+    """Private candidates for seeds, leaderboards and fresh tests."""
 
-    Pops rotate across lanes, so a sparse league keeps its share of logs instead of
-    waiting behind a crowded one. Lane None holds players never seen in a Ranked
-    battle with a league. A league lane refills itself from opponents found in that
-    league's battles and, once drained, from ``reserve(league)`` when one is set.
-    With ``focus`` set, pops take turns across those leagues' lanes only and fall
-    back to the other lanes while every focused lane and its reserve is empty.
-    """
-
-    def __init__(self, work, tags):
+    def __init__(self, work, tags, *, manual=()):
         self.work = work
         self.db = work.db
-        self.id = work.id
-        self.reserve = None
+        self.candidates = {}
+        self.queues = {}
+        self.pending = {}
         self.focus = frozenset()
-        self.lanes = {None, *work.state.get("lanes", ())}
-        self.pops = work.state.get("pops", 0)
-        self.turn = work.state.get("lane_pops", 0)
-        self.position = self.db.execute(
-            "SELECT coalesce(max(seq), 0) FROM crawl_players WHERE crawl_id = ?", (self.id,)
-        ).fetchone()[0]
+        self.reserve = None
+        self.failed = set()
+        self.fetched = set()
+        self.manual = set(manual)
+        self.turn = 0
+        self.pops = 0
+        self.discovered = 0
         with work.store._write():
-            for tag in EXCLUDED_TAGS:
-                self.discover(tag, relevant=False)
-                self.move(tag, "excluded")
-            for tag in tags:
-                self.discover(tag, relevant=True)
+            for tag in dict.fromkeys((*EXCLUDED_TAGS, *tags)):
+                self.discover(tag, True)
 
     def discover(self, tag, relevant, league=None):
-        state = "relevant" if relevant else "other"
-        key = _tag_key(tag)
-        self.db.execute("INSERT INTO players (tag) VALUES (?) ON CONFLICT(tag) DO NOTHING", (key,))
-        self.position += 1
-        self.db.execute(
-            """INSERT INTO crawl_players (crawl_id, seq, tag, state, league)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(crawl_id, tag) DO UPDATE SET
-                   league = coalesce(excluded.league, league),
-                   seq = CASE WHEN state = 'other' AND excluded.state = 'relevant'
-                              THEN excluded.seq ELSE seq END,
-                   state = CASE WHEN state = 'other' THEN excluded.state ELSE state END
-               WHERE (excluded.league IS NOT NULL AND excluded.league IS NOT league)
-                  OR (state = 'other' AND excluded.state = 'relevant')""",
-            (self.id, self.position, key, state, league),
-        )
-        if league is not None:
-            self.lanes.add(league)
+        self.db.execute("INSERT INTO players (tag) VALUES (?) ON CONFLICT(tag) DO NOTHING", (_tag_key(tag),))
+        if tag in EXCLUDED_TAGS or tag in self.fetched or tag in self.pending or tag in self.failed:
+            return
+        previous = self.candidates.get(tag)
+        if previous is None:
+            self.discovered += 1
+        else:
+            relevant = relevant or previous[0]
+            league = league if league is not None else previous[1]
+        lane = relevant, league
+        if lane != previous:
+            if previous is not None:
+                self.queues[previous].pop(tag)
+            self.queues.setdefault(lane, {})[tag] = None
+            self.candidates[tag] = lane
 
-    def move(self, tag, state):
-        self.position += 1
-        self.db.execute(
-            "UPDATE crawl_players SET seq = ?, state = ? WHERE crawl_id = ? AND tag = ?",
-            (self.position, state, self.id, _tag_key(tag)),
-        )
+    def forget(self, tag):
+        if (lane := self.candidates.pop(tag, None)) is not None:
+            self.queues[lane].pop(tag)
 
     def attempted(self, tag):
-        row = self.db.execute(
-            "SELECT state FROM crawl_players WHERE crawl_id = ? AND tag = ?", (self.id, _tag_key(tag))
-        ).fetchone()
-        return (row is not None and row[0] in {"pending", "probe", "done", "excluded", "failed", "invalid"}
-                or self.blocked(tag))
+        return tag in self.pending or tag in self.failed or tag in self.fetched or self.blocked(tag)
 
     def blocked(self, tag):
-        return tag in EXCLUDED_TAGS or self.db.execute(
-            "SELECT 1 FROM players WHERE tag = ? AND fetch_problem = 'invalid'", (_tag_key(tag),)
-        ).fetchone() is not None
+        if tag in EXCLUDED_TAGS:
+            return True
+        row = self.db.execute(
+            "SELECT fetch_problem, last_fetched_at FROM players WHERE tag = ?", (_tag_key(tag),)
+        ).fetchone()
+        return row is not None and (row[0] == "invalid" or (
+            not self.work.count_sightings and tag not in self.manual
+            and row[1] is not None and row[1] > _refetch_before()
+        ))
 
-    def complete(self, tag, outcome, fetched_at):
-        state = "done" if outcome in HEALTHY_LOGS else "failed"
-        if outcome == "bad_tag":
-            state = "invalid"
-        self.db.execute(
-            """UPDATE crawl_players SET state = ?, fetched_at = coalesce(?, fetched_at)
-               WHERE crawl_id = ? AND tag = ?""",
-            (state, fetched_at if state == "done" else None, self.id, _tag_key(tag)),
-        )
+    def start(self, tag):
+        self.pending[tag] = self.candidates.get(tag, (True, None))
+        self.forget(tag)
 
-    def pending(self):
-        tags = [_untag_key(tag) for tag, in self.db.execute(
-            """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
-               WHERE crawl_id = ? AND state = 'pending' ORDER BY seq""",
-            (self.id,),
-        )]
-        available = []
-        for tag in tags:
-            if self.blocked(tag):
-                self.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
-            else:
-                available.append(tag)
-        return available
+    def complete(self, tag, outcome):
+        self.pending.pop(tag, None)
+        if outcome in HEALTHY_LOGS:
+            self.manual.discard(tag)
+            self.fetched.add(tag)
+        else:
+            self.failed.add(tag)
 
-    def count(self, *states):
-        if not states:
-            return self.db.execute(
-                "SELECT count(*) FROM crawl_players WHERE crawl_id = ? AND state != 'excluded'",
-                (self.id,),
-            ).fetchone()[0]
-        placeholders = ",".join("?" for _ in states)
-        return self.db.execute(
-            f"SELECT count(*) FROM crawl_players WHERE crawl_id = ? AND state IN ({placeholders})",
-            (self.id, *states),
-        ).fetchone()[0]
+    def pop(self):
+        lanes = sorted({league for _, league in self.queues} | self.focus,
+                       key=lambda league: (league is not None, league))
+        groups = ([league for league in lanes if league in self.focus],
+                  [league for league in lanes if league not in self.focus])
+        preferred = (self.pops + 1) % 4 != 0
+        for group in groups:
+            for offset in range(len(group)):
+                league = group[(self.turn + offset) % len(group)]
+                for reserve in (False, True):
+                    if reserve:
+                        if self.reserve is None or league is None:
+                            break
+                        for tag in self.reserve(league):
+                            self.discover(tag, True, league)
+                    for relevant in (preferred, not preferred):
+                        queue = self.queues.get((relevant, league), {})
+                        while queue:
+                            tag = next(iter(queue))
+                            if not self.attempted(tag):
+                                self.start(tag)
+                                self.turn += offset + 1
+                                self.pops += 1
+                                return tag
+                            self.forget(tag)
+        return None
 
-    def recycle(self, before, *, all_failed=False):
-        with self.work.store._write():
-            if all_failed:
-                self.db.execute(
-                    "UPDATE crawl_players SET state = 'relevant' WHERE crawl_id = ? AND state = 'failed'",
-                    (self.id,),
-                )
-                return
-            if before is None:
-                tags = self.db.execute(
-                    """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
-                       WHERE crawl_id = ? AND state = 'failed' LIMIT 100""",
-                    (self.id,),
-                ).fetchall()
-            else:
-                tags = self.db.execute(
-                    """SELECT tag FROM crawl_players WHERE crawl_id = ?
-                       AND (state = 'failed' OR state = 'done' AND fetched_at <= ?)
-                       ORDER BY fetched_at, seq LIMIT 100""",
-                    (self.id, before),
-                ).fetchall()
-            for tag, in tags:
-                self.move(_untag_key(tag), "relevant")
-        self.work.check_size()
+    def __len__(self):
+        return len(self.candidates)
 
-    def _lane_head(self, lane, states):
-        for state in states:
+
+def _refetch_before():
+    return players.fetch_time((population._timestamp(utc_now()) - REFETCH_AFTER).isoformat())
+
+
+class PlayerFrontier(Frontier):
+    """Select due players without building a queue from the shared table."""
+
+    def __init__(self, work, selection):
+        super().__init__(work, ())
+        self.selection = selection
+        self.empty = set()
+        modes = ("ranked",) if selection.leagues else selection.modes or tuple(population.MODES.values())
+        leagues = list(selection.leagues)
+        if "ranked" in modes and not leagues:
+            # Seek directly to each league instead of scanning all its players.
+            league = 0
             while row := self.db.execute(
-                    # The primary key would scan more rows as the crawl grows.
-                    """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
-                       WHERE crawl_id = ? AND state = ? AND league IS ? ORDER BY seq LIMIT 1""",
-                    (self.id, state, lane),
+                """SELECT league FROM players INDEXED BY players_due_ranked
+                   WHERE mode = 'ranked' AND league > ? ORDER BY league LIMIT 1""", (league,)
             ).fetchone():
-                tag = _untag_key(row[0])
-                if not self.blocked(tag):
+                league = row[0]
+                leagues.append(league)
+            leagues.append(None)
+        self.lanes = [(mode, league) for mode in modes
+                      for league in (leagues if mode == "ranked" else [None])]
+        self.unknown = not (selection.leagues or selection.arenas or selection.trophies)
+
+    def discover(self, tag, relevant, league=None):
+        self.db.execute("INSERT INTO players (tag) VALUES (?) ON CONFLICT(tag) DO NOTHING", (_tag_key(tag),))
+
+    def complete(self, tag, outcome):
+        self.pending.pop(tag, None)
+        if outcome not in HEALTHY_LOGS:
+            self.failed.add(tag)
+
+    def learn_leagues(self, facts):
+        if self.selection.leagues or self.selection.modes and "ranked" not in self.selection.modes:
+            return
+        for lane in dict.fromkeys((mode, league) for _, _, _, _, _, _, _, mode, _, league, *_ in facts
+                                  if mode == "ranked" and league is not None):
+            if lane not in self.lanes:
+                self.lanes.append(lane)
+
+    def query(self, mode, league, never):
+        index = "players_due_ranked" if mode == "ranked" else "players_due_mode"
+        filters, values = ["mode IS ?", "fetch_problem IS NOT 'invalid'"], [mode]
+        if mode == "ranked":
+            filters.append("league IS ?")
+            values.append(league)
+        if never:
+            filters.append("last_fetched_at IS NULL")
+        else:
+            filters.extend(("last_fetched_at IS NOT NULL", "last_fetched_at <= ?"))
+            values.append(_refetch_before())
+        if self.selection.arenas:
+            filters.append(f"arena IN ({','.join('?' for _ in self.selection.arenas)})")
+            values.extend(self.selection.arenas)
+        if self.selection.trophies:
+            filters.append("(" + " OR ".join("(trophies BETWEEN ? AND ?)"
+                                             for _ in self.selection.trophies) + ")")
+            for lower, upper in self.selection.trophies:
+                values.extend((0 if lower is None else lower, 2**63 - 1 if upper is None else upper))
+        where = " AND ".join(filters)
+        return (f"SELECT tag FROM players INDEXED BY {index} WHERE {where} "
+                "ORDER BY last_fetched_at, tag", values)
+
+    def _head(self, lane, never):
+        key = (*lane, never)
+        if key in self.empty:
+            return None
+        sql, params = self.query(*lane, never)
+        with closing(self.db.execute(sql, params)) as rows:
+            for tag, in rows:
+                tag = _untag_key(tag)
+                if tag not in self.pending and tag not in self.failed and tag not in EXCLUDED_TAGS:
                     return tag
-                self.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
+        self.empty.add(key)
         return None
 
     def pop(self):
-        pops = self.pops + 1
-        preferred = "other" if pops % 4 == 0 else "relevant"
-        states = (preferred, "other" if preferred == "relevant" else "relevant")
-        lanes = sorted(self.lanes | self.focus, key=lambda lane: (lane is not None, lane or 0))
-        groups = [lanes]
-        if self.focus:
-            groups = [[lane for lane in lanes if lane in self.focus],
-                      [lane for lane in lanes if lane not in self.focus]]
-        turn = self.turn
-        for group in groups:
-            for offset in range(len(group)):
-                lane = group[(turn + offset) % len(group)]
-                tag = self._lane_head(lane, states)
-                if tag is None and lane is not None and self.reserve is not None:
-                    for candidate in self.reserve(lane):
-                        self.discover(candidate, relevant=True, league=lane)
-                    tag = self._lane_head(lane, states)
-                if tag:
-                    self.pops = pops
-                    self.turn = turn + offset + 1
-                    self.move(tag, "pending")
-                    self.work.check_size()
-                    return tag
+        for lanes in (self.lanes, [(None, None)] if self.unknown else []):
+            for never in (True, False):
+                for offset in range(len(lanes)):
+                    lane = lanes[(self.turn + offset) % len(lanes)]
+                    if tag := self._head(lane, never):
+                        self.start(tag)
+                        self.turn += offset + 1
+                        return tag
+        return None
 
     def __bool__(self):
-        return self.db.execute(
-            "SELECT 1 FROM crawl_players WHERE crawl_id = ? AND state IN ('relevant', 'other') LIMIT 1",
-            (self.id,),
-        ).fetchone() is not None
-
-    def __len__(self):
-        return self.count("relevant", "other")
+        return any(self._head(lane, never) for lane in self.lanes for never in (True, False)) or (
+            self.unknown and any(self._head((None, None), never) for never in (True, False))
+        )
 
 
 def _probe_request(client, request):
     def fetch():
         with requests.Session() as session:
-            return client.measure(lambda: request(session))
+            return request(session)
 
     remaining = client.remaining()
     if remaining is None:
         return fetch()
     if remaining == 0:
-        return "cancelled", None, Counter()
+        return "cancelled", None
     results = Queue()
     def deliver():
         try:
@@ -655,24 +688,23 @@ def _probe_request(client, request):
             if isinstance(result, Exception):
                 raise result
             return result
-    return "cancelled", None, Counter()
+    return "cancelled", None
 
 
 class SeedDiscovery:
-    def __init__(self, pool, frontier, client, checkpoint, saved):
+    def __init__(self, pool, frontier, client):
         self.pool = pool
         self.frontier = frontier
         self.client = client
-        self.checkpoint = checkpoint
         self.paths = seeds.leaderboard_paths(pool.selection)
-        self.leaderboards = saved.get("leaderboards", [])
-        self.probes = saved.get("probes", [])
-        self.requests = saved.get("requests", 0)
-        self.pending = saved.get("pending")
+        self.leaderboards = []
+        self.probes = []
+        self.requests = 0
+        self.pending = None
 
-    def state(self):
-        return {"leaderboards": self.leaderboards, "probes": self.probes,
-                "requests": self.requests, "pending": self.pending}
+    def reset_budget(self):
+        self.requests = 0
+        self.paths = seeds.leaderboard_paths(self.pool.selection)
 
     def choose(self, *, explore=False):
         attempted = {tag for tag in self.pool.sources if self.frontier.attempted(tag)}
@@ -684,26 +716,24 @@ class SeedDiscovery:
         if not self.client.unavailable.is_set() or self.client.authentication_failed.is_set():
             return False
         self.pending["pauses"] = self.pending.get("pauses", 0) + 1
-        self.checkpoint()
         return self.pending["pauses"] >= SEED_PAUSES
 
     def _leaderboard(self, path):
         if self.pending is None:
             self.pending = {"path": path}
             self.requests += 1
-            self.checkpoint()
-        outcome, items, counts = _probe_request(
+        outcome, items = _probe_request(
             self.client, lambda session: self.client.leaderboard(path, session)
         )
         if outcome == "cancelled" or self.client.halted() and not self._give_up():
             return False
         tags = [seeds.player_tag(item.get("tag"))
                 for item in (items or ())[:seeds.LEADERBOARD_LIMIT] if isinstance(item, dict)]
+        self.paths = self.paths[1:]
         self.pool.add_leaderboard(tags, path)
         self.leaderboards.append({"path": path, "outcome": outcome,
                                   "candidates": len({tag for tag in tags if tag})})
         self.pending = None
-        self.checkpoint(counts)
         return True
 
     def probe(self, limit, stage, *, manual=False, diagnostic=False):
@@ -717,29 +747,27 @@ class SeedDiscovery:
                 if not self.frontier:
                     return None
                 tag = self.frontier.pop()
+                if tag is None:
+                    return None
                 source = "manual"
             else:
                 tag = self.choose(explore=len(self.probes) % 4 == 3)
                 # Give leaderboards a chance even when many historical hints remain.
                 while self.requests < limit and (tag is None or self.requests == 4):
-                    if len(self.leaderboards) >= len(self.paths):
+                    if not self.paths:
                         break
-                    if not self._leaderboard(self.paths[len(self.leaderboards)]):
+                    if not self._leaderboard(self.paths[0]):
                         return None
                     tag = self.choose()
                 if tag is None or self.requests >= limit:
                     return None
                 source = self.pool.sources[tag]
+            if not manual:
+                self.frontier.start(tag)
             self.pending = {"tag": tag, "source": source, "stage": stage}
             self.requests += 1
-            self.checkpoint()
         tag = self.pending["tag"]
-        if self.frontier.blocked(tag):
-            self.frontier.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
-            self.pending = None
-            self.checkpoint()
-            return None
-        outcome, battles, counts = _probe_request(
+        outcome, battles = _probe_request(
             self.client, lambda session: self.client.fetch(tag, session, attempts=1)
         )
         self.client.record_player(outcome, tag)
@@ -747,16 +775,15 @@ class SeedDiscovery:
                 or self.client.unavailable.is_set() and not self._give_up()
                 or outcome == "authentication_failed" and not diagnostic):
             return None
-        return {**self.pending, "outcome": outcome}, battles, counts
+        return {**self.pending, "outcome": outcome}, battles
 
-    def finish(self, probe, counts):
+    def finish(self, probe):
         self.probes.append(probe)
         self.pending = None
-        self.checkpoint(counts, probe["outcome"])
 
 
 class CrawlProgress:
-    def __init__(self, selection, pool, frontier, target, automatic, saved, expand=True):
+    def __init__(self, selection, pool, frontier, target, automatic, expand=True):
         self.selection = selection
         self.expand = expand
         self.pool = pool
@@ -764,24 +791,18 @@ class CrawlProgress:
         self.target = target
         self.automatic = automatic
         self.work = frontier.work
-        self.rejected = Counter(saved.get("rejected"))
-        self.selection_rejections = Counter(saved.get("selection_rejections"))
-        self.coverage = population.PopulationCoverage(saved.get("coverage"))
+        self.rejected = Counter()
+        self.selection_rejections = Counter()
+        self.coverage = population.PopulationCoverage()
         self.unlimited = self.work.max_bytes is not None and math.isinf(target)
         self.frontier_changes = {}
         self.player_battles = []
         self.completed = []
         self.fetch_problems = []
-        self.dry = saved.get("dry", 0)
-        self.last_reseed = saved.get("last_reseed", 0)
-        self.start_yield = saved.get("start_yield", {})
-        self.startup_done = saved.get("startup_done", False)
-
-    def state(self):
-        return {"rejected": self.rejected, "selection_rejections": self.selection_rejections,
-                "coverage": self.coverage.report(), "dry": self.dry,
-                "last_reseed": self.last_reseed, "start_yield": self.start_yield,
-                "startup_done": self.startup_done}
+        self.dry = self.last_reseed = 0
+        self.start_yield = {}
+        self.startup_done = False
+        self.player_sightings = 0
 
     def stopped(self):
         return (self.work.limited or self.work.count >= self.target
@@ -791,27 +812,29 @@ class CrawlProgress:
         was_relevant, last_league = self.frontier_changes.get(tag, (False, None))
         self.frontier_changes[tag] = (relevant or was_relevant, league if league is not None else last_league)
 
-    def apply_frontier(self, pending_probe):
-        if pending_probe and "tag" in pending_probe:
-            tag = pending_probe["tag"]
-            self.frontier.discover(tag, relevant=True, league=None)
-            self.frontier.move(tag, "probe")
-        for tag, (relevant, league) in self.frontier_changes.items():
-            self.frontier.discover(tag, relevant, league)
-        self.work.db.executemany(players.BATTLE_UPSERT, self.player_battles)
-        for tag, outcome, time in self.completed:
-            self.frontier.complete(tag, outcome, time)
-
-        # A terminal API error can halt collection before the result reaches
-        # consume(). Preserve the problem without advancing that crawl's queue.
+    def apply_players(self):
+        players.save_battle_facts(self.work.db, self.player_battles)
         for tag, outcome, time in (*self.completed, *self.fetch_problems):
             problem = None if outcome in HEALTHY_LOGS else "invalid" if outcome == "bad_tag" else "failed"
             time = players.fetch_time(time)
             self.work.db.execute(players.FETCH_UPSERT,
                                  (_tag_key(tag), time if problem is None else None, problem, time))
 
-    def flush(self, pending_probe):
-        self.work.commit(lambda: self.apply_frontier(pending_probe))
+    def flush(self):
+        if not (self.completed or self.fetch_problems):
+            return
+        self.work.commit(self.apply_players)
+        self.player_sightings += len(self.player_battles)
+        for tag, outcome, _ in self.completed:
+            self.frontier.complete(tag, outcome)
+        if isinstance(self.frontier, PlayerFrontier):
+            if self.player_battles:
+                self.frontier.empty.clear()
+                self.frontier.learn_leagues(self.player_battles)
+        else:
+            with self.work.store._write():
+                for tag, (relevant, league) in self.frontier_changes.items():
+                    self.frontier.discover(tag, relevant, league)
         self.frontier_changes.clear()
         self.player_battles.clear()
         self.completed.clear()
@@ -950,80 +973,85 @@ class CrawlProgress:
             accepted += new
         return sightings, accepted
 
-    def crawl(self, client, discovery, starting_tags, max_workers, print_every, diagnostic,
-              checkpoint):
+    def crawl(self, client, discovery, starting_tags, max_workers, print_every, diagnostic):
         started = time.monotonic()
-        if (self.automatic or diagnostic) and not self.startup_done:
-            while not self.stopped() and (
-                not self.automatic or len(starting_tags) < STARTING_PLAYERS
-            ):
-                if discovery.requests >= STARTUP_REQUESTS and not discovery.pending:
-                    break
-                result = discovery.probe(STARTUP_REQUESTS, "startup", manual=not self.automatic,
-                                         diagnostic=diagnostic)
-                if result is None:
-                    break
-                probe, battles, counts = result
-                probe.update(self.consume(probe["tag"], probe["outcome"], battles,
-                                          diagnostic=diagnostic))
-                if self.automatic and probe["eligible"]:
-                    starting_tags.append(probe["tag"])
-                discovery.finish(probe, counts)
-            if client.halted():
+        saved_at = started
+
+        def flush(timed=False):
+            nonlocal saved_at
+            if timed and time.monotonic() - saved_at < COMMIT_INTERVAL_S:
                 return
-            self.startup_done = True
-            checkpoint()
-        if diagnostic or self.stopped():
+            self.fetch_problems.extend(client.take_fetch_problems())
+            self.flush()
+            saved_at = time.monotonic()
+
+        def probe(limit, stage):
+            result = discovery.probe(limit, stage, manual=diagnostic and not self.automatic,
+                                     diagnostic=diagnostic)
+            if result is None:
+                return None
+            report, battles = result
+            report.update(self.consume(report["tag"], report["outcome"], battles,
+                                       diagnostic=diagnostic))
+            if stage != "startup":
+                self.record_log(report, report["outcome"])
+            discovery.finish(report)
+            flush()
+            return report
+
+        if not self.startup_done and (diagnostic or self.automatic and not self.frontier):
+            eligible = 0
+            while not self.stopped() and eligible < STARTING_PLAYERS:
+                if isinstance(self.frontier, PlayerFrontier) and self.frontier and not discovery.pending:
+                    break
+                report = probe(STARTUP_REQUESTS, "startup")
+                if report is None:
+                    break
+                if report["eligible"]:
+                    eligible += 1
+                    if self.automatic:
+                        starting_tags.append(report["tag"])
+            if client.halted():
+                flush()
+                return
+        self.startup_done = True
+        if diagnostic or self.stopped() or client.halted():
             client.stop()
             return
 
-        # Between logs every change is consistent, so an interrupt can keep it.
-        between_logs = True
-
         def replenish():
-            nonlocal between_logs
-            if not self.frontier or self.stopped():
-                checkpoint(flush_pending=True)
             if self.stopped():
                 return False
             if self.automatic:
-                due = self.dry - self.last_reseed >= RESEED_INTERVAL
-                if due or not self.frontier or discovery.pending:
-                    self.last_reseed = self.dry
-                    between_logs = False
-                    while discovery.requests < DISCOVERY_REQUESTS or discovery.pending:
-                        result = discovery.probe(DISCOVERY_REQUESTS, "reseed")
-                        if result is None:
-                            break
-                        probe, battles, counts = result
-                        probe.update(self.consume(probe["tag"], probe["outcome"], battles))
-                        self.record_log(probe, probe["outcome"])
-                        discovery.finish(probe, counts)
-                        if self.frontier or self.stopped():
-                            break
-                    between_logs = True
+                self.last_reseed = self.dry
+                while discovery.requests < DISCOVERY_REQUESTS or discovery.pending:
+                    if probe(DISCOVERY_REQUESTS, "reseed") is None:
+                        break
+                    if self.frontier or self.stopped():
+                        break
             return not self.stopped()
-
-        def flush(timed=False, needs_frontier=False):
-            if not needs_frontier or self.frontier_changes:
-                checkpoint(flush_pending=True, timed=timed)
 
         manual_starts = set() if self.automatic else set(starting_tags)
         initial = self.work.count
         printed_at = started
         next_progress = (initial // print_every + 1) * print_every if print_every else 0
         try:
-            with closing(_battle_logs(
-                self.frontier, client, max_workers, replenish, flush,
-            )) as logs:
-                for tag, outcome, battles, counts in logs:
-                    between_logs = False
+            with closing(_battle_logs(self.frontier, client, max_workers, replenish, flush)) as logs:
+                for tag, outcome, battles in logs:
                     result = self.consume(tag, outcome, battles)
                     if tag in manual_starts:
                         self.start_yield[tag] = {"outcome": outcome, **result}
                     self.record_log(result, outcome)
-                    checkpoint(counts, outcome, batch=not self.stopped())
-                    between_logs = True
+                    if len(self.completed) >= COMMIT_LOGS or self.stopped():
+                        flush()
+                    else:
+                        flush(timed=True)
+                    if self.stopped():
+                        client.stop()
+                    elif self.automatic and self.dry - self.last_reseed >= RESEED_INTERVAL:
+                        replenish()
+                        if self.stopped():
+                            client.stop()
                     if (print_every and self.work.count >= next_progress
                             and time.monotonic() - printed_at >= PROGRESS_INTERVAL_S):
                         printed_at = time.monotonic()
@@ -1031,16 +1059,10 @@ class CrawlProgress:
                         print(f"{self.work.accepted:,} new decks, "
                               f"{self.work.sightings - self.work.saved:,} known, "
                               f"{(self.work.count - initial) / elapsed:,.1f}/s, "
-                              f"{len(self.frontier):,} queued, "
                               f"{client.concurrency.limit} parallel", file=sys.stderr, flush=True)
                         next_progress = (self.work.count // print_every + 1) * print_every
-                    if self.stopped():
-                        break
-        except KeyboardInterrupt:
-            if between_logs:
-                checkpoint()
-            raise
-        checkpoint()
+        finally:
+            flush()
 
 
 def crawl(seed, target, arena=None, max_workers=8, max_time=None, print_every=500, *,
@@ -1052,149 +1074,139 @@ def crawl(seed, target, arena=None, max_workers=8, max_time=None, print_every=50
     with BattleStore(":memory:") as store:
         work = CrawlState(store, store.create_crawl("isolated"))
         stats, snapshot = _crawl(work, seed, target, max_workers, max_time, print_every,
-                                 selection, diagnostic)
+                                 selection, diagnostic, shared_selection=False)
         return [row.observation for row in store.iter_observations(work.id)], stats, snapshot
 
 
 def _crawl(work, seed, target, max_workers, max_time, print_every, selection, diagnostic=False,
-           leaderboard=None, retry_exhausted=False):
+           leaderboard=None, shared_selection=True):
     started = time.monotonic()
     deadline = None if max_time is None else started + max_time
+    # A busy crawl revisits the due indexes, players and recent deck pages.
+    work.db.execute("PRAGMA cache_size = -262144")
+    work.db.execute("PRAGMA wal_autocheckpoint = 16384")
     supplied = [seed] if isinstance(seed, str) else list(seed or ())
     tags = list(dict.fromkeys(seeds.player_tag(tag) for tag in supplied))
-    # A leaderboard crawl reads only the listed players' logs and never follows opponents.
     fixed = leaderboard is not None
     automatic = not supplied and not fixed
-    saved = work.state.get("checkpoint", {})
-    starting_tags = saved.get("starting_tags", [tag for tag in tags if tag])
-    frontier = Frontier(work, () if saved else (leaderboard if fixed else starting_tags))
-    frontier.focus = frozenset(selection.leagues) if selection is not None else frozenset()
-    pool = seeds.SeedPool(selection, saved.get("pool_now") or utc_now())
-    if saved:
-        pool.entries = saved["pool_entries"]
-        pool.sources = saved["pool_sources"]
-        pool.hints = {tag: set(arenas) for tag, arenas in saved["pool_hints"].items()}
-        pool.warnings = saved["pool_warnings"]
-        pool.dirty = saved["pool_dirty"]
-    if automatic:
-        frontier.reserve = pool.reserve
-        frontier.lanes.update(pool.leagues())
-    if saved and not work.limited:
-        frontier.recycle(None, all_failed=work.count_sightings)
-        if retry_exhausted:
-            frontier.recycle(utc_now())
-            saved.get("progress", {}).update(dry=0, last_reseed=0)
-            discovery_state = saved.get("discovery")
-            if discovery_state is not None and not discovery_state.get("pending"):
-                discovery_state.update(requests=0, leaderboards=[], probes=[])
-    progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}),
-                             expand=not fixed)
-    client = discovery = snapshot = None
-    committed_counts = Counter(saved.get("counts"))
-    committed_outcomes = Counter(saved.get("player_outcomes"))
-    player_outcomes = committed_outcomes.copy()
-    api_errors = {}
-    catalogue = saved.get("catalogue", {"status": "not_checked", "snapshot_id": None})
-    elapsed = saved.get("elapsed_s", 0)
+    shared = shared_selection and automatic and not work.count_sightings and not diagnostic
+    starting_tags = [tag for tag in tags if tag]
+    frontier = (PlayerFrontier(work, selection) if shared else
+                Frontier(work, leaderboard if fixed else starting_tags, manual=starting_tags))
+    pool = seeds.SeedPool(selection, utc_now())
+    if not shared:
+        frontier.focus = frozenset(selection.leagues)
+        frontier.reserve = pool.reserve if automatic else None
+    progress = CrawlProgress(selection, pool, frontier, target, automatic, expand=not fixed and not shared)
+    discovery = SeedDiscovery(pool, frontier, None)
+    client = snapshot = None
+    player_outcomes = Counter()
+    api_errors = Counter()
+    requests_made = retries = 0
+    catalogue = {"status": "not_checked", "snapshot_id": None}
     status = "target_reached"
 
-    unsaved, saved_at = 0, None
-
-    def checkpoint(counts=None, outcome=None, *, batch=False, flush_pending=False, timed=False):
-        """Commit the crawl so far; with ``batch``, only once enough logs or time have passed."""
-        nonlocal unsaved, saved_at
-        committed_counts.update(counts or {})
-        if outcome:
-            committed_outcomes[outcome] += 1
-        if flush_pending and not unsaved:
-            return
-        if timed and time.monotonic() - saved_at < COMMIT_INTERVAL_S:
-            return
-        unsaved += not flush_pending
-        if (batch and saved_at is not None and unsaved < COMMIT_LOGS
-                and time.monotonic() - saved_at < COMMIT_INTERVAL_S):
-            return
-        work.state.update(lanes=sorted(lane for lane in frontier.lanes if lane is not None),
-                          pops=frontier.pops, lane_pops=frontier.turn)
-        work.state["checkpoint"] = {
-            "starting_tags": starting_tags, "pool_now": pool.now, "pool_entries": pool.entries,
-            "pool_sources": pool.sources, "pool_warnings": pool.warnings, "pool_dirty": pool.dirty,
-            "pool_hints": {tag: sorted(arenas) for tag, arenas in pool.hints.items()},
-            "elapsed_s": elapsed + time.monotonic() - started, "counts": committed_counts,
-            "player_outcomes": committed_outcomes, "catalogue": catalogue,
-            "progress": progress.state(), "discovery": discovery.state() if discovery else {},
-        }
-        if client:
-            progress.fetch_problems.extend(client.take_fetch_problems())
-        progress.flush(discovery.pending if discovery else None)
-        pool.changed.clear()
-        unsaved, saved_at = 0, time.monotonic()
-
-    if work.limited:
-        status = "size_limit"
-    elif deadline is not None and time.monotonic() >= deadline:
-        status = "timeout"
-    elif None in tags:
-        player_outcomes["bad_tag"] += 1
-        status = "api_failure"
-    elif target > work.count:
-        try:
-            key = get_api_key()
-            if not key:
-                raise RuntimeError("no API key")
-        except RuntimeError:
-            api_errors["missing_credentials"] = 1
+    try:
+        if work.limited:
+            status = "size_limit"
+        elif deadline is not None and time.monotonic() >= deadline:
+            status = "timeout"
+        elif None in tags:
+            player_outcomes["bad_tag"] += 1
             status = "api_failure"
-        else:
-            headers = {"Authorization": f"Bearer {key}"}
-            client = BattleLogClient(deadline, headers, max_workers,
-                                     pause_on_failure=progress.unlimited)
-            if catalogue["status"] == "not_checked":
-                remaining = client.remaining()
-                catalogue_timeout = 5 if remaining is None else min(5, remaining / 2)
-                snapshot, catalogue = refresh_catalogue(headers, timeout=catalogue_timeout)
-            elif catalogue["snapshot_id"]:
-                snapshot = load_snapshot(catalogue["snapshot_id"])
-            if catalogue["status"] != "fresh":
-                print(f"Warning: catalogue {catalogue['status']} ({catalogue['error']})",
-                      file=sys.stderr)
-            discovery = SeedDiscovery(pool, frontier, client, checkpoint, saved.get("discovery", {}))
-            checkpoint()
-            progress.crawl(client, discovery, starting_tags, max_workers, print_every, diagnostic,
-                           checkpoint)
-            pool.save()
+        elif target > work.count:
+            while True:
+                try:
+                    key = get_api_key()
+                    if not key:
+                        raise RuntimeError("no API key")
+                except RuntimeError:
+                    api_errors["missing_credentials"] += 1
+                    status = "api_failure"
+                else:
+                    headers = {"Authorization": f"Bearer {key}"}
+                    client = BattleLogClient(deadline, headers, max_workers,
+                                             pause_on_failure=math.isinf(target) or shared)
+                    discovery.client = client
+                    try:
+                        if catalogue["status"] == "not_checked":
+                            remaining = client.remaining()
+                            timeout = 5 if remaining is None else min(5, remaining / 2)
+                            snapshot, catalogue = refresh_catalogue(headers, timeout=timeout)
+                            if catalogue["status"] != "fresh":
+                                print(f"Warning: catalogue {catalogue['status']} ({catalogue['error']})",
+                                      file=sys.stderr)
+                        with _drain_on_interrupt(client):
+                            progress.crawl(client, discovery, starting_tags, max_workers, print_every, diagnostic)
+                    finally:
+                        client.stop()
+                        progress.fetch_problems.extend(client.take_fetch_problems())
+                        progress.flush()
+                        requests_made += client.requests
+                        retries += client.retries
+                        api_errors.update(client.errors)
+                        player_outcomes.update(client.player_outcomes)
+                    healthy = HEALTHY_LOGS | ({"bad_tag"} if automatic or fixed else set())
+                    if client.interrupted.is_set():
+                        status = "interrupted"
+                    elif work.limited:
+                        status = "size_limit"
+                    elif work.count >= target or diagnostic and any(
+                        probe["eligible"] for probe in discovery.probes
+                    ):
+                        status = "target_reached"
+                    elif client.remaining() == 0:
+                        status = "timeout"
+                    elif client.halted() or client.player_outcomes.keys() - healthy:
+                        status = "api_failure"
+                    else:
+                        status = "exhausted"
+                pool.save()
+                if not math.isinf(target) or status not in {"api_failure", "exhausted"}:
+                    break
+                message = "API unavailable; retrying" if status == "api_failure" else "No players due; waiting"
+                print(f"{message} in {RETRY_WAIT_S}s", file=sys.stderr, flush=True)
+                time.sleep(RETRY_WAIT_S)
+                pending = frontier.pending.copy()
+                if discovery.pending and "tag" in discovery.pending:
+                    pending.pop(discovery.pending["tag"], None)
+                for tag in pending:
+                    frontier.pending.pop(tag)
+                outage = client is not None and client.halted() and not (client.player_outcomes.keys() & HEALTHY_LOGS)
+                if shared:
+                    frontier.empty.clear()
+                if status == "exhausted" or outage and (
+                    not shared or not discovery.pending and not frontier
+                ):
+                    for tag in frontier.failed:
+                        pending.setdefault(tag, (True, None))
+                    frontier.failed.clear()
+                    frontier.failed.update(probe["tag"] for probe in discovery.probes if "pauses" in probe)
+                if not shared:
+                    if status == "exhausted":
+                        for tag in tuple(frontier.fetched):
+                            if not frontier.blocked(tag):
+                                frontier.fetched.remove(tag)
+                                pending.setdefault(tag, (True, None))
+                    for tag, (relevant, league) in pending.items():
+                        frontier.discover(tag, relevant, league)
+                    for queue in frontier.queues.values():
+                        ordered = {tag: None for tag in pending if tag in queue}
+                        ordered.update(queue)
+                        queue.clear()
+                        queue.update(ordered)
+                if not discovery.pending:
+                    discovery.reset_budget()
+    except KeyboardInterrupt:
+        status = "interrupted"
+        pool.save()
 
-            player_outcomes.update(client.player_outcomes)
-            api_errors = dict(client.errors)
-            healthy = {"fetched", "empty_log"} | ({"bad_tag"} if automatic or fixed else set())
-            if work.limited:
-                status = "size_limit"
-            elif client.authentication_failed.is_set() or client.unavailable.is_set():
-                status = "api_failure"
-            elif work.count == target or (diagnostic and any(
-                probe["eligible"] for probe in discovery.probes
-            )):
-                status = "target_reached"
-            elif client.remaining() == 0:
-                status = "timeout"
-            elif client.player_outcomes.keys() - healthy:
-                status = "api_failure"
-            else:
-                status = "exhausted"
-    if snapshot is None and catalogue["snapshot_id"]:
-        snapshot = load_snapshot(catalogue["snapshot_id"])
-
-    for key, count in saved.get("counts", {}).items():
-        if key.startswith("error:"):
-            name = key.removeprefix("error:")
-            api_errors[name] = api_errors.get(name, 0) + count
     fetched = player_outcomes["fetched"] + player_outcomes["empty_log"]
     rejected = progress.rejected + progress.selection_rejections
     selected = progress.coverage.report()
-    discovery_state = discovery.state() if discovery else saved.get("discovery", {})
-    probes = discovery_state.get("probes", [])
-    leaderboards = discovery_state.get("leaderboards", [])
-    discovery_requests = discovery_state.get("requests", 0)
+    probes = discovery.probes
+    leaderboards = discovery.leaderboards
+    discovery_requests = discovery.requests
     credentials = "unverified"
     if "missing_credentials" in api_errors or "authentication_failed" in api_errors:
         credentials = "missing" if "missing_credentials" in api_errors else "rejected"
@@ -1233,15 +1245,16 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         "new_decks": work.saved,
         "known_decks": work.sightings - work.saved,
         "sightings": work.sightings,
-        "elapsed_s": round(elapsed + time.monotonic() - started, 3),
-        "players_discovered": frontier.count(),
+        "elapsed_s": round(time.monotonic() - started, 3),
+        "player_sightings": progress.player_sightings,
+        "players_discovered": None if shared else frontier.discovered,
         "players_fetched": fetched,
         "players_failed": sum(player_outcomes.values()) - fetched,
         "players_queued": len(frontier),
-        "players_pending": max(0, frontier.count() - len(frontier) - sum(player_outcomes.values())),
+        "players_pending": len(frontier.pending),
         "player_outcomes": dict(player_outcomes),
-        "requests": saved.get("counts", {}).get("requests", 0) + (client.requests if client else 0),
-        "retries": saved.get("counts", {}).get("retries", 0) + (client.retries if client else 0),
+        "requests": requests_made,
+        "retries": retries,
         "api_errors": api_errors,
         "credentials": credentials,
         "seed_discovery": seed_report,
@@ -1254,6 +1267,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         "source_schema": SOURCE_SCHEMA,
         "catalogue": catalogue,
     }
+    work.stats = stats
     return stats, snapshot
 
 
@@ -1286,13 +1300,11 @@ def _positive_gb(value):
 
 
 def add_arguments(ap):
-    naming = ap.add_mutually_exclusive_group()
-    naming.add_argument("--name", help="name for this crawl (default: generated)")
-    naming.add_argument("--resume", metavar="NAME", help="continue this crawl with its saved settings")
+    ap.add_argument("--name", help="name for this crawl (default: generated)")
     ap.add_argument("--target", type=_nonnegative_int,
                     help="new decks to save (default: 50000, or unlimited with --max-store-gb)")
     ap.add_argument("--max-store-gb", type=_positive_gb,
-                    help="pause after the shared store passes this size in decimal GB")
+                    help="stop after the shared store passes this size in decimal GB")
     add_seed_arguments(ap)
     ap.add_argument("--workers", type=_positive_int, help="most parallel log requests; a crawl starts at "
                          f"{STARTING_CONCURRENCY} and adapts (default: {DEFAULT_WORKERS})")
@@ -1313,7 +1325,7 @@ def main():
         ap = argparse.ArgumentParser(allow_abbrev=False, description="Check credentials, catalogue and candidate logs")
         add_seed_arguments(ap)
         return diagnose(ap.parse_args(sys.argv[2:]))
-    ap = argparse.ArgumentParser(allow_abbrev=False, description="BFS crawl the Clash Royale API for opponent decks")
+    ap = argparse.ArgumentParser(allow_abbrev=False, description="Collect Clash Royale decks from recent battle logs")
     ap.epilog = "Use %(prog)s diagnose to check credentials and seeds without writing to the shared store."
     add_arguments(ap)
     return run(ap.parse_args())
@@ -1340,35 +1352,6 @@ def diagnose(args):
     return code
 
 
-FILTER_ARGUMENTS = {
-    "mode": "modes", "arena": "arenas", "trophies": "trophy_ranges", "league": "ranked_leagues",
-    "battle_from": "battle_from", "battle_to": "battle_to", "max_battle_age": "max_battle_age_days",
-}
-
-
-def _resume_options(args, config):
-    if args.target is not None and args.target != config["target"]:
-        raise ValueError("--target differs from the saved crawl")
-    if args.leaderboard is not None and args.leaderboard != (config["leaderboard"] or {}).get("scope"):
-        raise ValueError("--leaderboard differs from the saved crawl")
-    if args.seed is not None and list(map(seeds.player_tag, args.seed)) != list(
-        map(seeds.player_tag, config["seed"] or ())
-    ):
-        raise ValueError("--seed differs from the saved crawl")
-    saved = config["selection"]
-    for argument, key in FILTER_ARGUMENTS.items():
-        supplied = getattr(args, argument)
-        if supplied is None:
-            continue
-        if isinstance(supplied, list):
-            supplied = list(dict.fromkeys(supplied))
-            if argument == "trophies":
-                supplied = list(map(list, supplied))
-        if supplied != saved[key]:
-            raise ValueError(f"--{argument.replace('_', '-')} differs from the saved crawl")
-    return population.Population.from_settings(saved)
-
-
 def _start_options(args, selection):
     leaderboard = None
     if args.leaderboard:
@@ -1384,122 +1367,76 @@ def _start_options(args, selection):
     }
 
 
-def _crawl_named(work, config, selection, *, retry_exhausted=False):
+def _crawl_named(work, config, selection):
     target = math.inf if config["target"] is None else config["target"]
     leaderboard = config["leaderboard"]
-    while True:
-        work.check_size()
-        if work.limited:
-            return {"status": "size_limit", "accepted": work.saved, "new_decks": work.saved,
-                    "sightings": work.sightings, "known_decks": work.sightings - work.saved}
-        if leaderboard is not None and "tags" not in leaderboard:
+    tags = None
+    status, error = None, None
+    try:
+        while leaderboard and not work.limited and target > work.count:
             try:
                 headers = {"Authorization": f"Bearer {get_api_key()}"}
                 tags = leaderboard_players(leaderboard["scope"], headers)
                 if not tags:
                     raise ValueError("the leaderboards listed no players")
-            except (RuntimeError, ValueError, requests.RequestException) as error:
+                break
+            except (RuntimeError, ValueError, requests.RequestException) as exc:
                 if not math.isinf(target):
-                    return {"status": "api_failure", "error": str(error)}
+                    status, error = "api_failure", str(exc)
+                    break
                 print(f"Leaderboard unavailable; retrying in {RETRY_WAIT_S}s", file=sys.stderr)
                 time.sleep(RETRY_WAIT_S)
-                continue
-            leaderboard.update(tags=tags, fetched_at=utc_now())
-            work.db.execute("UPDATE crawls SET settings = ? WHERE crawl_id = ?",
-                            (json.dumps(config), work.id))
-        stats, _ = _crawl(work, config["seed"], target, config["workers"], config["max_time"],
-                          500, selection, leaderboard=(leaderboard or {}).get("tags"),
-                          retry_exhausted=retry_exhausted)
-        if not math.isinf(target) or stats["status"] == "size_limit":
+                work.check_size()
+        if status is None:
+            stats, _ = _crawl(work, config["seed"], target, config["workers"], config["max_time"],
+                              500, selection, leaderboard=tags)
             return stats
-        # A fresh client clears its authentication and transport state. Sleep
-        # before retrying an outage. When the frontier runs out, try the oldest
-        # logs next, then wait if none are due.
-        if stats["status"] == "api_failure":
-            print(f"API unavailable; retrying in {RETRY_WAIT_S}s", file=sys.stderr, flush=True)
-            time.sleep(RETRY_WAIT_S)
-        frontier = Frontier(work, ())
-        if not frontier:
-            before = (datetime.now(timezone.utc) - REFETCH_AFTER).isoformat(timespec="milliseconds")
-            frontier.recycle(before.replace("+00:00", "Z"))
-            if not frontier:
-                saved = work.state.get("checkpoint", {})
-                # An unavailable bootstrap leaderboard must not leave an
-                # automatic crawl with no source of players on later passes.
-                discovery = saved.get("discovery")
-                if discovery is not None and not discovery["pending"]:
-                    discovery.update(requests=0, leaderboards=[], probes=[])
-                if stats["status"] != "api_failure":
-                    print(f"No players due for another fetch; waiting {RETRY_WAIT_S}s",
-                          file=sys.stderr, flush=True)
-                    time.sleep(RETRY_WAIT_S)
+    except KeyboardInterrupt:
+        status = "interrupted"
+    return {**work.stats, "status": status, "accepted": work.saved, "new_decks": work.saved,
+            "sightings": work.sightings, "known_decks": work.sightings - work.saved,
+            **({"error": error} if error else {})}
 
 
-def run(args, *, store_path=None):
+def run(args, *, store_path=None, discard_empty=False):
     store_path = STORE_PATH if store_path is None else store_path
-    resume = args.resume is not None
-    name = args.resume if resume else args.name
+    name = args.name
     if name is None:
         name = f"crawl-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     stats = {"status": "output_error", "crawl": name}
     try:
         if not name.strip():
             raise ValueError("crawl name must not be blank")
-        selection = None if resume else _selection(args)
-        if not resume and selection is None:
+        selection = _selection(args)
+        if selection is None:
             return EXIT_CODES["invalid_filters"]
-        with crawl_lock(store_path, name), BattleStore(store_path) as store:
+        config = _start_options(args, selection)
+        if config["target"] is None and config["max_time"] is not None:
+            raise ValueError("--max-time requires --target when using --max-store-gb")
+        with crawl_lock(store_path), BattleStore(store_path) as store:
             db = store._db
-            row = db.execute(
-                "SELECT crawl_id, settings, finished_at FROM crawls WHERE name = ?", (name,)
-            ).fetchone()
-            if resume:
-                if row is None:
-                    raise ValueError(f"unknown crawl: {name}")
-                crawl_id, settings, finished_at = row
-                config = json.loads(settings)
-                if "fresh_test" in config:
-                    raise ValueError("resume this crawl with exp.py fresh-test --resume")
-                if config.get("source_schema") != SOURCE_SCHEMA or "selection" not in config:
-                    raise ValueError("crawl has no compatible saved collection settings")
-                if finished_at is not None:
-                    CrawlState(store, crawl_id).clear_queue()
-                    raise ValueError("crawl is already finished")
-                selection = _resume_options(args, config)
-                for option in ("workers", "max_time", "max_store_gb"):
-                    supplied = getattr(args, option)
-                    if supplied is not None:
-                        config[option] = supplied
-            else:
-                if row is not None:
-                    raise ValueError("crawl name exists; use --resume for an unfinished crawl")
-                config = _start_options(args, selection)
-            if config["target"] is None and config["max_time"] is not None:
-                raise ValueError("--max-time requires --target when using --max-store-gb")
-            if resume:
-                db.execute("UPDATE crawls SET settings = ?, status = 'running' WHERE crawl_id = ?",
-                           (json.dumps(config), crawl_id))
-            else:
+            now = utc_now()
+            with store._write():
+                close_abandoned_crawls(store, now)
+                name = available_name(store, name)
                 crawl_id = store.create_crawl(name, settings=config, filters=selection.settings,
-                                              started_at=utc_now())
+                                              started_at=now)
             print(f"Crawl {name}", file=sys.stderr, flush=True)
             size = config["max_store_gb"]
             work = CrawlState(store, crawl_id, int(size * 10**9) if size is not None else None)
             try:
                 try:
                     stats = _crawl_named(work, config, selection)
-                except KeyboardInterrupt:
-                    saved, sightings = db.execute(
-                        "SELECT new_decks, sightings FROM crawls WHERE crawl_id = ?", (work.id,)
-                    ).fetchone()
-                    stats = {"status": "interrupted", "accepted": saved, "new_decks": saved,
-                             "sightings": sightings, "known_decks": sightings - saved}
+                except (OSError, EOFError, ValueError, sqlite3.Error) as error:
+                    stats = {**work.stats, "status": "output_error", "error": str(error),
+                             "accepted": work.saved, "new_decks": work.saved,
+                             "sightings": work.sightings, "known_decks": work.sightings - work.saved}
                 stats.update(crawl=name, store_bytes=store.size_bytes)
-                finished = stats["status"] in {"target_reached", "exhausted"}
-                work.finish(stats["status"], stats, utc_now() if finished else None)
+                work.finish(stats["status"], stats, utc_now())
+                if discard_empty and not work.sightings and stats["status"] in {"api_failure", "exhausted"}:
+                    db.execute("DELETE FROM crawls WHERE crawl_id = ?", (crawl_id,))
             finally:
-                # A reader or another writer can still need the WAL. Keep its
-                # normal busy timeout for writes, and checkpoint without waiting.
+                # A reader or another writer can still need the WAL.
                 db.execute("PRAGMA busy_timeout = 0")
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     except KeyboardInterrupt:

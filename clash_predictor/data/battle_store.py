@@ -216,7 +216,10 @@ class BattleStore:
         version, = self._db.execute("PRAGMA user_version").fetchone()
         if version not in (0, _SCHEMA_VERSION):
             return
-        if version and players.LADDER_COLUMNS.keys() <= self._player_columns():
+        if (version and players.LADDER_COLUMNS.keys() <= self._player_columns()
+                and players.SELECTION_INDEXES.keys() <= {row[1] for row in self._db.execute(
+                    "PRAGMA index_list(players)"
+                )}):
             return
         with self._write():
             if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -231,6 +234,9 @@ class BattleStore:
             for name, kind in players.LADDER_COLUMNS.items():
                 if name not in columns:
                     self._db.execute(f"ALTER TABLE players ADD COLUMN {name} {kind}")
+
+            for name, columns in players.SELECTION_INDEXES.items():
+                self._db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON players {columns}")
 
     def _player_columns(self):
         return {row[1] for row in self._db.execute("PRAGMA table_info(players)")}

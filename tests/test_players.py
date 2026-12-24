@@ -21,7 +21,7 @@ def _progress(store, name):
     frontier = collection.Frontier(work, ["#02"])
     selection = population.Population(modes=("clan-war",))
     return collection.CrawlProgress(selection, seeds.SeedPool(selection, "2026-12-24T00:00:00Z"),
-                                    frontier, 100, False, {})
+                                    frontier, 100, False)
 
 
 def _player(store, tag):
@@ -30,12 +30,14 @@ def _player(store, tag):
 
 
 def test_observation_fields_are_independent_and_order_invariant(tmp_path, monkeypatch):
-    def run(path, rows):
+    def run(path, rows, *, batched=False):
         with BattleStore(path) as store:
             progress = _progress(store, "fixtures")
             for row in rows:
                 progress.consume("#02", "fetched", [row])
-                progress.flush(None)
+                if not batched:
+                    progress.flush()
+            progress.flush()
             return _player(store, "#02")
 
     monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-24T00:00:00.000Z")
@@ -46,7 +48,9 @@ def test_observation_fields_are_independent_and_order_invariant(tmp_path, monkey
         _battle(1, name="New name", kind="pathOfLegend", league=5),
         _battle(2),
     ]
-    assert (result := run(tmp_path / "forward", rows)) == run(tmp_path / "reverse", reversed(rows))
+    result = run(tmp_path / "forward", rows)
+    assert result == run(tmp_path / "reverse", reversed(rows))
+    assert result == run(tmp_path / "batched", reversed(rows), batched=True)
     assert result["name"] == "New name"
     assert result["clan_tag"] is result["clan_name"] is None
     assert (result["mode"], result["league"]) == ("ladder", 5)
@@ -60,21 +64,21 @@ def test_fetch_results_and_unsupported_battle(tmp_path):
         two_on_two = _battle(0, kind="2v2")
         two_on_two["opponent"].append({"tag": "#09", "name": "Extra player"})
         progress.consume("#02", "fetched", [two_on_two])
-        progress.flush(None)
+        progress.flush()
         assert store.deck_count == 0
         assert _player(store, "#09")["name"] == "Extra player"
         assert _player(store, "#09")["mode"] is None
         fetched_at = _player(store, "#02")["last_fetched_at"]
         progress.consume("#02", "malformed_response", None)
         progress.consume("#08", "bad_tag", None)
-        progress.flush(None)
+        progress.flush()
         assert _player(store, "#02")["last_fetched_at"] == fetched_at
         assert _player(store, "#02")["fetch_problem"] == "failed"
         assert _player(store, "#08")["last_fetched_at"] is None
         assert _player(store, "#08")["fetch_problem"] == "invalid"
         assert _progress(store, "second").frontier.blocked("#08")
         progress.consume("#22", "empty_log", [])
-        progress.flush(None)
+        progress.flush()
         assert _player(store, "#22")["last_fetched_at"]
 
 
@@ -104,7 +108,7 @@ def test_trophy_road_facts_use_each_side_and_timestamp(tmp_path, monkeypatch):
             progress = _progress(store, "trophy-road")
             for row in rows:
                 progress.consume("#02", "fetched", [row])
-                progress.flush(None)
+                progress.flush()
             assert store.lookup_players("echo")[0]["arena"] == "Second Arena"
             assert store.lookup_players("echo")[0]["trophies"] == 3300
             return _player(store, "#02"), _player(store, "#08")
@@ -126,7 +130,7 @@ def test_player_lookup_matches_all_unicode_names_with_utf8_output(tmp_path):
         row["opponent"][0]["name"] = "дракон"
         progress.consume("#02", "fetched", [row])
         progress.consume("#02", "fetched", [_battle(1, name="Дракон")])
-        progress.flush(None)
+        progress.flush()
         assert [row["tag"] for row in store.lookup_players("дРаКоН")] == ["#02", "#08"]
     command = [sys.executable, "-m", "clash_predictor.data.battle_store",
                "lookup-player", "дРаКоН", "--store", str(path)]

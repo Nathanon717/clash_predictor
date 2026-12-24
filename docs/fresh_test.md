@@ -17,9 +17,10 @@ give a model and a pool the same name to score a retrieval-first hybrid.
 
 Every arm scores the same sightings and card reveals. The report includes
 Recall@H and paired intervals clustered by player. The test records the crawl
-and its results in [fresh_tests.jsonl](../experiments/fresh_tests.jsonl). To
-continue an interrupted test, rerun with the original options and replace
-`--name NAME` with `--resume NAME`.
+and its results in [fresh_tests.jsonl](../experiments/fresh_tests.jsonl). Rerun
+the command after an interruption to start a new sample. A reused name gets
+a numeric suffix. The test samples from its own candidates independently
+of last-fetch times and updates the shared player table as it collects.
 
 ## Historical result from Dec 22, 2026
 

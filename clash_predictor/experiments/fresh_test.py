@@ -15,7 +15,7 @@ import numpy as np
 
 from clash_predictor.data import collection, population
 from clash_predictor.data.battle_store import STORE_PATH, BattleStore
-from clash_predictor.data.collection_state import CrawlState, crawl_lock
+from clash_predictor.data.collection_state import CrawlState, available_name
 from clash_predictor.data.dataset import check_deck_header, dataset_path, open_dataset, player_time
 from clash_predictor.data.encoding import PackedDecks
 from clash_predictor.data.task import model_mode
@@ -46,7 +46,7 @@ class Contender:
 
 @dataclass(frozen=True)
 class FreshTest:
-    """Population and finite sighting target. Reuse the same name and settings to resume."""
+    """Population and finite sighting target for a new test."""
 
     modes: tuple[str, ...]
     size: int
@@ -257,34 +257,13 @@ def _score(rows, arms, baseline, vocab, encoding, snapshot, cutoff):
             "by_mode": {mode: report(modes == mode) for mode in sorted(set(modes))}}
 
 
-def _run(store, crawl, config, selection, resume, arms, baseline, vocab, encoding, cutoff, result):
-    db = store._db
-    row = db.execute("SELECT crawl_id, settings, status FROM crawls WHERE name = ?", (crawl,)).fetchone()
-    if row is None:
-        if resume:
-            raise ValueError("unknown fresh test to resume")
-        crawl_id = store.create_crawl(crawl, settings=config, filters=selection.settings,
-                                      started_at=registry.now())
-        previous = "running"
-    else:
-        crawl_id, stored, previous = row
-        stored = json.loads(stored)
-        leaderboard = stored.get("leaderboard")
-        expected = {**stored, "leaderboard": {"scope": leaderboard["scope"]} if leaderboard else None}
-        if not resume or expected != config or previous == "test_completed":
-            raise ValueError("resume requires the same unfinished fresh test, artifacts and settings")
-        config = stored
+def _run(store, crawl_id, config, selection, arms, baseline, vocab, encoding, cutoff, result):
     work = CrawlState(store, crawl_id, count_sightings=True)
-    stats = json.loads(db.execute("SELECT stats FROM crawls WHERE crawl_id = ?", (crawl_id,)).fetchone()[0])
-    try:
-        if work.sightings < config["target"]:
-            stats = collection._crawl_named(work, config, selection, retry_exhausted=previous == "exhausted")
-            work.finish(stats["status"], stats, None)
-    except KeyboardInterrupt:
-        work.finish("interrupted", stats, None)
-        raise
-    finally:
-        result.update(sightings=work.sightings, known_decks=work.sightings - work.saved)
+    stats = collection._crawl_named(work, config, selection)
+    work.finish(stats["status"], stats, registry.now())
+    result.update(sightings=work.sightings, known_decks=work.sightings - work.saved)
+    if stats["status"] == "interrupted":
+        raise KeyboardInterrupt
     if work.sightings != config["target"]:
         result.update(status="short", crawl_status=stats["status"])
         return
@@ -298,7 +277,7 @@ def _run(store, crawl, config, selection, resume, arms, baseline, vocab, encodin
     return work, stats
 
 
-def evaluate(contenders, test, *, baseline, resume=False, store_path=STORE_PATH, device="cpu"):
+def evaluate(contenders, test, *, baseline, store_path=STORE_PATH, device="cpu"):
     """Crawl and score all named contenders on identical sightings, paired against baseline."""
     contenders = tuple(contenders)
     names = [spec.name for spec in contenders]
@@ -316,8 +295,8 @@ def evaluate(contenders, test, *, baseline, resume=False, store_path=STORE_PATH,
         raise ValueError("workers must be a positive integer")
     if test.max_time is not None and (not math.isfinite(test.max_time) or test.max_time <= 0):
         raise ValueError("max_time must be finite and positive")
-    if (test.name is None and resume) or (test.name is not None and not NAME.fullmatch(test.name)):
-        raise ValueError("resume requires a valid fresh test name")
+    if test.name is not None and not NAME.fullmatch(test.name):
+        raise ValueError("give a valid fresh test name")
     if not test.modes or not set(test.modes).issubset(population.MODES.values()):
         raise ValueError("select at least one supported mode")
     if test.leaderboard is not None and (test.seeds or test.leaderboard not in collection.LEADERBOARD_SCOPES):
@@ -329,7 +308,7 @@ def evaluate(contenders, test, *, baseline, resume=False, store_path=STORE_PATH,
                 "trophies": [list(bounds) for bounds in test.trophies], "leagues": list(test.leagues),
                 "manual_seeds": len(test.seeds), "leaderboard": test.leaderboard,
                 "workers": test.workers, "max_time": test.max_time, "device": str(device)}
-    record = {"id": uuid4().hex, "test": name, "crawl": crawl, "resume": resume,
+    record = {"id": uuid4().hex, "test": name, "crawl": crawl,
               "contenders": manifest, "baseline": baseline, "settings": settings, "cutoff": None,
               "protocol": PROTOCOL}
     result = {"id": record["id"], "test": name, "crawl": crawl}
@@ -354,14 +333,25 @@ def evaluate(contenders, test, *, baseline, resume=False, store_path=STORE_PATH,
                   "leaderboard": {"scope": test.leaderboard} if test.leaderboard else None,
                   "source_schema": collection.SOURCE_SCHEMA,
                   "fresh_test": {"baseline": baseline, "contenders": manifest, "protocol": PROTOCOL}}
-        log_start()
-        logged = True
         stage = "crawl_or_score"
-        print(f"Fresh test {name}, cutoff {record['cutoff']}", file=sys.stderr, flush=True)
-        store_path = Path(store_path).resolve()
-        with crawl_lock(store_path, crawl), BattleStore(store_path) as store:
-            completed = _run(store, crawl, config, selection, resume, arms, baseline, vocab,
-                             encoding, cutoff, result)
+        with BattleStore(Path(store_path).resolve()) as store:
+            with store._write():
+                crawl = available_name(store, crawl)
+                name = crawl.removeprefix("test-")
+                record.update(test=name, crawl=crawl)
+                result.update(test=name, crawl=crawl)
+                crawl_id = store.create_crawl(crawl, settings=config, filters=selection.settings,
+                                              started_at=registry.now())
+            log_start()
+            logged = True
+            print(f"Fresh test {name}, cutoff {record['cutoff']}", file=sys.stderr, flush=True)
+            try:
+                completed = _run(store, crawl_id, config, selection, arms, baseline, vocab,
+                                 encoding, cutoff, result)
+            except KeyboardInterrupt:
+                store._db.execute("UPDATE crawls SET status = 'interrupted', finished_at = ? WHERE crawl_id = ?",
+                                  (registry.now(), crawl_id))
+                raise
             registry.append(JOURNAL, dict(result, ts=registry.now()))
             if completed is not None:
                 work, stats = completed
@@ -385,9 +375,7 @@ def add_arguments(parser):
     parser.add_argument("--exact-tower", metavar="NAME", action="append", default=[])
     parser.add_argument("--baseline", required=True, help="name of the paired reference contender")
     parser.add_argument("--size", type=collection._positive_int, required=True, help="sightings to score")
-    name = parser.add_mutually_exclusive_group()
-    name.add_argument("--name", help="name of a new test")
-    name.add_argument("--resume", metavar="NAME", help="resume a test with its original options")
+    parser.add_argument("--name", help="name of a new test")
     parser.add_argument("--mode", action="append", type=population._mode, required=True)
     parser.add_argument("--arena", action="append", default=[])
     parser.add_argument("--trophies", action="append", type=population._trophy_range, default=[])
@@ -411,14 +399,14 @@ def run(args):
             if field in fields:
                 raise ValueError(f"duplicate {field} for {name}")
             fields[field] = value
-    test = FreshTest(args.mode, args.size, args.name or args.resume, args.arena, args.trophies,
+    test = FreshTest(args.mode, args.size, args.name, args.arena, args.trophies,
                      args.league, args.seed, args.leaderboard, args.workers, args.max_time)
     result = evaluate([Contender(name, **fields) for name, fields in specs.items()], test,
-                      baseline=args.baseline, resume=args.resume is not None,
+                      baseline=args.baseline,
                       store_path=args.store, device=args.device)
     print(json.dumps(result, indent=2, allow_nan=False))
     if result["status"] == "short":
         print(f"Collected {result['sightings']:,} of {test.size:,} sightings "
-              f"({result['crawl_status']}). Resume with --resume {result['test']}.", file=sys.stderr)
+              f"({result['crawl_status']}). Run the command again for a new test.", file=sys.stderr)
         return 1
     return 0

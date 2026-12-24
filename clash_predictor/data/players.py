@@ -18,6 +18,11 @@ SCHEMA = (
     """CREATE INDEX IF NOT EXISTS players_name ON players (name_key, last_seen_at DESC, tag)
        WHERE name_key IS NOT NULL""",
 )
+SELECTION_INDEXES = {
+    "players_due_ranked": "(mode, league, last_fetched_at, tag)",
+    "players_due_mode": "(mode, last_fetched_at, tag)",
+}
+
 LADDER_COLUMNS = {"trophies": "INTEGER", "trophies_at": "INTEGER",
                   "arena": "TEXT", "arena_at": "INTEGER"}
 
@@ -61,7 +66,15 @@ def battle_facts(tag, participant, seen_at, mode, league, arena=None):
             arena, seen_at if arena is not None else None)
 
 
-def _battle_upsert():
+_NEW_MODE = """excluded.mode_at IS NOT NULL AND
+    (mode_at IS NULL OR (excluded.mode_at, excluded.mode) > (mode_at, mode))"""
+_NEW_LEAGUE = """excluded.league IS NOT NULL AND
+    (league IS NULL OR (excluded.league_at IS NOT NULL AND league_at IS NULL)
+     OR (excluded.league_at IS league_at AND excluded.league > league)
+     OR excluded.league_at > league_at)"""
+
+
+def _battle_upsert(*, indexed_facts=True):
     # Equal timestamps can appear in both saved perspectives. Compare the facts
     # themselves as a stable tie break. An undated league is a fallback.
     groups = (
@@ -72,12 +85,10 @@ def _battle_upsert():
             (excluded.name_at, excluded.name, coalesce(excluded.clan_tag, ''),
              coalesce(excluded.clan_name, '')) >
             (name_at, name, coalesce(clan_tag, ''), coalesce(clan_name, '')))"""),
-        (("mode", "mode_at"), """excluded.mode_at IS NOT NULL AND
-         (mode_at IS NULL OR (excluded.mode_at, excluded.mode) > (mode_at, mode))"""),
-        (("league", "league_at"), """excluded.league IS NOT NULL AND
-         (league IS NULL OR (excluded.league_at IS NOT NULL AND league_at IS NULL)
-          OR (excluded.league_at IS league_at AND excluded.league > league)
-          OR excluded.league_at > league_at)"""),
+        (("mode", "mode_at"), _NEW_MODE) if indexed_facts else
+        (("mode_at",), f"excluded.mode IS mode AND ({_NEW_MODE})"),
+        (("league", "league_at"), _NEW_LEAGUE) if indexed_facts else
+        (("league_at",), f"excluded.league IS league AND ({_NEW_LEAGUE})"),
         (("trophies", "trophies_at"), """excluded.trophies_at IS NOT NULL AND
          (trophies_at IS NULL OR (excluded.trophies_at, excluded.trophies) > (trophies_at, trophies))"""),
         (("arena", "arena_at"), """excluded.arena_at IS NOT NULL AND
@@ -96,6 +107,36 @@ def _battle_upsert():
 
 
 BATTLE_UPSERT = _battle_upsert()
+
+_BATTLE_METADATA_UPSERT = _battle_upsert(indexed_facts=False)
+_BATTLE_SELECTION_UPSERT = f"""INSERT INTO players (tag, mode, mode_at, league, league_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(tag) DO UPDATE SET
+      mode = CASE WHEN {_NEW_MODE} THEN excluded.mode ELSE mode END,
+      mode_at = CASE WHEN {_NEW_MODE} THEN excluded.mode_at ELSE mode_at END,
+      league = CASE WHEN {_NEW_LEAGUE} THEN excluded.league ELSE league END,
+      league_at = CASE WHEN {_NEW_LEAGUE} THEN excluded.league_at ELSE league_at END
+    WHERE (excluded.mode IS NOT mode AND ({_NEW_MODE}))
+       OR (excluded.league IS NOT league AND ({_NEW_LEAGUE}))"""
+
+
+def save_battle_facts(db, facts):
+    # SQLite maintains indexes for every column mentioned by UPDATE. Save the
+    # timestamps and other facts separately so a newer sighting in the same
+    # mode and league doesn't rewrite the due indexes.
+    db.executemany(_BATTLE_METADATA_UPSERT, facts)
+    latest = {}
+    for tag, _, _, _, _, _, _, mode, mode_at, league, league_at, *_ in facts:
+        if mode is None:
+            continue
+        old_mode, old_mode_at, old_league, old_league_at = latest.get(tag, (None, -1, None, -1))
+        if old_mode is None or (mode_at, mode) > (old_mode_at, old_mode):
+            old_mode, old_mode_at = mode, mode_at
+        if league is not None and (old_league is None or (league_at, league) > (old_league_at, old_league)):
+            old_league, old_league_at = league, league_at
+        latest[tag] = old_mode, old_mode_at, old_league, None if old_league is None else old_league_at
+    db.executemany(_BATTLE_SELECTION_UPSERT, ((tag, *fields) for tag, fields in latest.items()))
+
 
 _NEW_FETCH_RESULT = """fetch_problem IS NOT 'invalid' AND (
     excluded.fetch_problem IS 'invalid'

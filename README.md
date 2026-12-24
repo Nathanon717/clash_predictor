@@ -44,7 +44,7 @@ when available unless you pass `--device cpu`.
 
 The examples below assume local research files. See the [developer guide](docs/developer_experience_and_integration.md)
 for file locations, troubleshooting and the first real experiment. To obtain
-data, [collect observations](#collect-and-resume-a-crawl) or use a saved export.
+data, [collect observations](#collect-a-crawl) or use a saved export.
 
 ## Predict from a partial deck
 
@@ -239,7 +239,7 @@ python refresh_cards.py    # check and cache the live API card catalogue
 python -m pytest           # run the offline suite
 ```
 
-### Collect and resume a crawl
+### Collect a crawl
 
 ```bash
 python collect.py diagnose --mode ladder --arena "Ultimate Clash Pit" --max-time 30
@@ -253,18 +253,20 @@ Use the arena name reported by recent battle logs for your population.
 The broad example omits population filters and accepts eligible single-player
 collection-deck battles across the supported modes.
 
-Collection chooses starting players automatically when you omit `--seed`.
-It uses recent evidence in `data/raw/seed_pool.json`, the optional historical
-arena candidates in `data/raw/arena_seeds.json`, and, when applicable, global
-Ladder or Ranked leaderboards. The crawl never reads the logs of the tags in
-`EXCLUDED_TAGS` (`clash_predictor/config.py`), even as a seed or a discovered
-opponent. Those tags are the owner's own battles, kept as a real-opponent test
-set. A
-candidate's arena label or leaderboard position guides discovery. Only the
-battle log determines whether a deck qualifies. The seed sources, reachable
-opponents and available recent logs all shape the sample. Frequencies describe
-the crawl, so a change of seeds or collection date can change them. Sparse
-populations and historical date ranges can exhaust the available logs.
+Collection chooses players from the shared battle store when you omit
+`--seed` and `--leaderboard`. It prioritizes never-fetched players, then the
+oldest fetches among players due for another log. Known modes and Ranked
+leagues, and the last known Trophy Road arena and trophies, guide selection.
+Players with an unknown mode come after those with a matching mode. Filters
+on arena or trophies require a matching stored value. The actual battle is
+checked independently before its deck is admitted.
+
+When the table has nobody suitable, collection tries candidates from
+`data/raw/seed_pool.json`, optional hints from `data/raw/arena_seeds.json`,
+and applicable leaderboards. The four-hour fetch interval applies to those
+sources too. Tags in `EXCLUDED_TAGS` (`clash_predictor/config.py`) and invalid
+tags are never fetched. Sparse populations and historical date ranges can
+exhaust the available logs.
 
 ```bash
 python exp.py diagnose --mode ranked --max-time 30
@@ -273,7 +275,8 @@ python collect.py --name controlled --target 500 --seed "#TAG1" --seed "#TAG2" -
 
 Repeat `--seed` to supply all starting tags explicitly and disable automatic
 probing and reseeding. The crawler still visits opponents discovered in their
-logs. Use one worker for a predictable traversal order in controlled replays.
+logs, skipping anyone fetched in the last four hours except the supplied tags.
+Use one worker for a predictable traversal order in controlled replays.
 A crawl starts at 8 parallel requests and adapts up to `--workers` (default 32).
 It grows while responses stay fast, shrinks when latency doubles or requests
 fail, and halves on a throttled response, then waits a minute before growing.
@@ -283,31 +286,23 @@ pool. Exit codes are 0 when an eligible log is found, 1 when no suitable log is
 found, 2 for an API or argument error, and 3 for timeout.
 
 Automatic discovery uses up to 12 requests before the crawl and 24 across
-startup and reseeding combined, including leaderboard requests. The crawl
-favors relevant opponents while periodically following other branches. It
-stops after 80 consecutive successfully read logs without a first sighting for
+startup and reseeding combined, including leaderboard requests. A finite
+automatic crawl stops after 80 consecutive successfully read logs without a first sighting for
 that crawl. A deck already in the store can still be a first sighting.
 The `seed_discovery` report records starting tags, probe sources and yield,
 leaderboard outcomes, and the exhaustion reason. The local pool stores up to
 500 players and ages suitability evidence as battle logs rotate.
 
-Each Ranked league has its own lane in the crawl queue and its own bucket in
-the seed pool. A player joins the lane of the league of the latest Ranked
-battle they were seen in. Players never seen in a Ranked battle share one
-unranked lane. Pops take turns across lanes, so a sparse top league gets as
-many logs as a crowded low one. A lane refills itself from opponents found in
-its league's battles. When a lane drains, an automatic crawl refills it from
-that league's seed pool bucket, which keeps the 100 most recently active
-players of each league even when the main 500 are crowded out.
-A crawl filtered with `--league` pops only those leagues' lanes, and falls
-back to the other lanes only while every selected lane and its reserve is empty.
+Ranked selection takes turns across due leagues so a sparse top league gets
+its share even when a lower one has many more players. A `--league` filter
+restricts selection from the table to the requested leagues.
 
 `python crawl_leagues.py run` crawls Ranked decks from the last two days in
 equal rounds: 100,000 for league 1, then league 2, and so on through league 7,
 then the next 100,000 each, indefinitely. It saves each batch as a named crawl
 and reads per-league totals from the shared store. A league that runs
 dry is retried after the others until it reaches the round's goal. Rerun the
-command to resume after Ctrl+C. `python crawl_leagues.py status` prints the
+command after Ctrl+C to collect the decks still missing. `python crawl_leagues.py status` prints the
 per-league totals, and `python crawl_leagues.py stop` ends the crawl once the
 current round completes (`stop --cancel` withdraws the request).
 
@@ -323,33 +318,27 @@ details. The final JSON reports `new_decks`, `known_decks`, and their sum
 Give a crawl a `--name` or use the generated name printed when it starts.
 Export training data separately with `python exp.py export --crawl NAME --out FILE`.
 
-```bash
-python exp.py collect --resume broad --max-time 300
-python collect.py --name ranked --mode ranked --max-store-gb 50
-python collect.py --resume ranked --max-store-gb 60
-```
+Only one collector can run per store. A fresh model test can run alongside
+it. Each run gets a new crawl record. If the requested name already exists,
+the collector adds a numeric suffix. To continue collecting after a stop,
+rerun the command with the desired target for the new crawl. The shared table
+already records which players were fetched.
 
-Resume keeps the original population filters and their resolved UTC dates,
-along with the remaining queue, seed decisions, and target. You can update
-`--workers`, `--max-time`, and `--max-store-gb` on resume. A crawl that
-reaches its target or exhausts its search is finished and drops its remaining
-queue. Use a new name to start another crawl.
+The collector commits finished logs every 25 logs or every second, along
+with the players' fetch times. Ctrl+C, timeouts, API failures and size limits
+flush finished logs and close the crawl. After a process is killed, the next
+collector closes its unfinished crawl and can retry logs that weren't
+committed. The collector also checks the card catalogue at startup and
+reports the snapshot for use with `exp.py export --catalogue`.
 
-The collector checkpoints every 25 completed logs or every second, and can
-checkpoint sooner when it needs players for the next requests. Resume
-refetches dispatched logs that missed the last checkpoint. The crawl also
-checks the card catalogue at startup and reports which snapshot it found.
-Pass that snapshot to `exp.py export --catalogue` to use its card names and
-numeric evolution levels in the training dataset.
-
-`--max-store-gb` checks the database size in decimal GB after commits. If the
-store passes the limit, the crawl pauses with status `size_limit` and exit code
-0. With a size limit and no target, the crawl retries API errors and revisits
-its oldest fetched players after four hours. It waits when no players are due.
+`--max-store-gb` checks database size in decimal GB after commits. If the
+store passes the limit, the crawl closes with status `size_limit`. With a
+size limit and no target, the collector waits through API outages or when no
+players are due.
 
 Exit codes are 0 for reaching the target or passing the size limit, 1 for
-exhaustion, 2 for API or CLI errors, 3 for timeout, 4 for storage or checkpoint
-errors, and 130 for Ctrl+C.
+exhaustion, 2 for API or CLI errors, 3 for timeout, 4 for storage errors, and
+130 for Ctrl+C.
 
 ### Population filters
 

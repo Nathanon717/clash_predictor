@@ -12,7 +12,7 @@ import pytest
 import requests
 
 from clash_predictor.data import catalogue, collection, dataset, population, seeds
-from clash_predictor.data.battle_store import BattleStore
+from clash_predictor.data.battle_store import BattleStore, _tag_key
 from clash_predictor.data.collection_state import CrawlState, crawl_lock
 from clash_predictor.data.observations import build_observation
 from clash_predictor.data.preparation import catalogue_mapping
@@ -25,13 +25,13 @@ CARDS = [c for c in full_vocab if not c.startswith("Evo ")][:8]
 TOWER = "Tower Princess"
 
 
-def battle(tag, stamp=STAMP, arena="Selected"):
+def battle(tag, stamp=STAMP, arena="Selected", *, owner="#AAA"):
     return {
         "type": "PvP",
         "deckSelection": "collection",
         "battleTime": stamp,
         "arena": {"name": arena},
-        "team": [{"tag": "#AAA"}],
+        "team": [{"tag": owner}],
         "opponent": [
             {"tag": tag, "cards": [{"name": c} for c in CARDS],
              "supportCards": [{"name": TOWER}]}
@@ -107,10 +107,8 @@ def cli(request, monkeypatch, capsys):
             if program == "exp.py":
                 command.append("collect")
             monkeypatch.setattr(collection, "STORE_PATH", path.parent / "battles.sqlite3")
-            resume = "--resume" in args
-            command.extend(["--resume" if resume else "--name", path.name])
-            args = tuple(arg for arg in args if arg != "--resume")
-        if not automatic and "--resume" not in command:
+            command.extend(["--name", path.name])
+        if not automatic:
             command.extend(["--seed", "#AAA"])
         command.extend(args)
         monkeypatch.setattr(sys, "argv", command)
@@ -149,8 +147,8 @@ def test_known_decks_retain_sightings_and_discover_opponents(cli, api, tmp_path)
 
     code, stats = cli(third, "--target", "1", "--workers", "1")
     assert code == 1
-    assert (stats["new_decks"], stats["known_decks"], stats["sightings"]) == (0, 2, 2)
-    assert stats["seed_discovery"]["dry_logs"] == 1
+    assert (stats["new_decks"], stats["known_decks"], stats["sightings"]) == (0, 1, 1)
+    assert stats["seed_discovery"]["dry_logs"] == 0
     with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
         assert store.deck_count == 2
 
@@ -229,7 +227,7 @@ def test_failure_preserves_existing(cli, api, tmp_path, monkeypatch, response, m
     assert path.read_bytes() == original
 
 
-def test_partial_is_explicit_and_unflagged_output_is_protected(cli, api, tmp_path):
+def test_partial_crawl_is_closed_and_reused_name_gets_a_suffix(cli, api, tmp_path):
     install, calls = api
     install({"#AAA": Response(payload=[battle("#BBB")]), "#BBB": Response(payload=[])})
     path = tmp_path / "decks.gz"
@@ -239,9 +237,8 @@ def test_partial_is_explicit_and_unflagged_output_is_protected(cli, api, tmp_pat
     assert stats["new_decks"] == 1
     original = crawl_rows(path)
     code, stats = cli(path, "--target", "1")
-    assert code == 4
-    assert stats["status"] == "output_error"
-    assert len(calls) == 2
+    assert code == 1
+    assert stats["crawl"] == f"{path.name}-2"
     assert crawl_rows(path) == original
 
 
@@ -327,16 +324,16 @@ def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, m
     monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-15T12:00:00.000Z")
     install({
         LADDER_BOARD: rankings("#ONE", "#TWO", "#THREE", "#ONE"),
-        "#ONE": Response(payload=[battle("#TWO"), battle("#WRONG", arena="Other")]),
-        "#TWO": Response(payload=[battle("#TWO"), battle("#THREE")]),
-        "#THREE": Response(payload=[battle("#FOUR")]),
-        "#FOUR": Response(payload=[battle("#FIVE", stamp="20261215T010000.000Z")]),
+        "#ONE": Response(payload=[battle("#TWO", owner="#ONE"), battle("#WRONG", arena="Other", owner="#ONE")]),
+        "#TWO": Response(payload=[battle("#THREE", owner="#TWO")]),
+        "#THREE": Response(payload=[battle("#FOUR", owner="#THREE")]),
+        "#FOUR": Response(payload=[battle("#FIVE", stamp="20261215T010000.000Z", owner="#FOUR")]),
     })
     path = tmp_path / "cold.gz"
     code, stats = cli(path, "--mode", "ladder", "--arena", "Selected",
                       "--target", "4", "--workers", "1", automatic=True)
     assert code == 0
-    assert stats["seed_discovery"]["starting_tags"] == ["#ONE", "#TWO", "#THREE"]
+    assert stats["seed_discovery"]["starting_tags"] == ["#ONE"]
     assert stats["selection_rejections"] == {"arena": 1}
     assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#TWO", "#THREE", "#FOUR"]
     rows = crawl_rows(path)
@@ -349,11 +346,11 @@ def test_cold_start_uses_leaderboard_and_reuses_probe_logs(cli, api, tmp_path, m
     code, stats = cli(tmp_path / "warm.gz", "--arena", "Selected", "--target", "1",
                       automatic=True)
     assert code == 0
-    assert stats["seed_discovery"]["probes"][0]["source"] == "pool"
+    assert stats["seed_discovery"]["probes"] == []
     assert [tag for tag, _, _ in calls] == ["#FIVE"]
 
 
-def test_changed_arena_discovery_survives_stale_hints(cli, api, tmp_path, monkeypatch):
+def test_arena_crawl_exhausts_after_stale_fallback_hints(cli, api, tmp_path, monkeypatch):
     install, calls = api
     monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-15T12:00:00.000Z")
     seeds.HINTS_PATH.write_text(json.dumps({"Selected": ["stale", "#MOVE"]}), encoding="utf-8")
@@ -365,8 +362,8 @@ def test_changed_arena_discovery_survives_stale_hints(cli, api, tmp_path, monkey
     })
     code, stats = cli(tmp_path / "arena.gz", "--mode", "ladder", "--arena", "Selected",
                       "--target", "1", "--workers", "1", automatic=True)
-    assert code == 0
-    assert [tag for tag, _, _ in calls] == ["#STALE", "#MOVE", LADDER_BOARD, "#BRIDGE"]
+    assert code == 1
+    assert [tag for tag, _, _ in calls] == ["#STALE", "#MOVE", LADDER_BOARD]
     assert stats["selection_rejections"] == {"arena": 1}
     assert stats["seed_discovery"]["probes"][1]["owner_coverage"]["arenas"] == {"Other": 1}
     assert json.loads(seeds.POOL_PATH.read_text())["players"]["#STALE"]["outcome"] == "empty_log"
@@ -541,9 +538,7 @@ def test_frontier_moves_player_to_latest_league_and_refills_from_reserve(frontie
     assert frontier.pop() == "#R1"
     assert asked == [3, 3, 5]
     assert frontier.pop() == "#R2"
-    assert frontier.db.execute(
-        "SELECT league FROM crawl_players WHERE tag = '#R1'"
-    ).fetchone() == (5,)
+    assert frontier.pending["#R1"] == (True, 5)
 
 
 def test_seed_pool_keeps_each_league_and_reserves_its_players(monkeypatch):
@@ -855,6 +850,7 @@ def test_collect_and_export_select_the_same_battle_populations(
          {"arena": 1, "ranked_league": 5,
           "missing_trophies": 1, "trophies": 1, "mode": 1, "battle_time": 1}),
     ]
+    monkeypatch.setattr(collection, "REFETCH_AFTER", collection.timedelta(0))
     for i, (extra, expected, rejected) in enumerate(cases):
         calls.clear()
         requested = [*filters, *extra]
@@ -864,7 +860,8 @@ def test_collect_and_export_select_the_same_battle_populations(
         assert code == 1
         crawled = [tag for tag, _, _ in calls]
         # League lanes take turns, so a Ranked opponent can come before #PATH.
-        assert crawled[0] == "#AAA" and "#PATH" in crawled
+        assert crawled[0] == "#AAA"
+        assert "#PATH" in crawled
         assert stats["new_decks"] == 0
         assert stats["known_decks"] == len(expected)
         assert stats["selection_rejections"] == rejected
@@ -1034,89 +1031,6 @@ def test_export_recovers_an_unresolved_card_with_a_new_catalogue_and_vocab(
     assert meta["mapping"]["tokens"] == tokens
     assert meta["vocab_hash"] == hash_tokens(tokens)
 
-@pytest.mark.parametrize("cut", ["before_checkpoint", "after_checkpoint", "in_flight"])
-def test_resume_replays_only_uncommitted_work(cli, api, monkeypatch, tmp_path, cut):
-    install, calls = api
-    monkeypatch.setattr(collection, "COMMIT_LOGS", 1)
-    fixed = "2026-12-15T12:00:00.000Z"
-    monkeypatch.setattr(collection, "utc_now", lambda: fixed)
-    monkeypatch.setattr(population, "utc_now", lambda: fixed)
-    saved_bbb = threading.Event()
-    saved_bbb.set()
-
-    def after_bbb():
-        assert saved_bbb.wait(timeout=5)
-        return Response(payload=[battle("#DDD"), battle("#EEE")])
-
-    logs = {
-        "#AAA": Response(payload=[battle("#BBB"), battle("#CCC")]),
-        "#BBB": Response(payload=[battle("#DDD"), battle("#CCC"), battle("#OTHER", arena="Other")]),
-        "#CCC": after_bbb,
-        # With two workers these may be fetched before the interrupt.
-        "#DDD": Response(payload=[]),
-        "#OTHER": Response(payload=[]),
-    }
-    install(logs)
-    complete = tmp_path / "control" / "complete"
-    complete.parent.mkdir()
-    options = ["--arena", "Selected", "--max-battle-age", "1", "--target", "4"]
-    code, expected = cli(complete, *options, "--workers", "1")
-    assert code == 0
-    calls.clear()
-
-    original = collection.CrawlProgress.consume
-    battle_logs = collection._battle_logs
-
-    def before_commit(self, owner, outcome, battles, **kwargs):
-        result = original(self, owner, outcome, battles, **kwargs)
-        if owner == "#BBB":
-            raise KeyboardInterrupt
-        return result
-
-    def during_batch(*args, **kwargs):
-        with collection.closing(battle_logs(*args, **kwargs)) as results:
-            for result in results:
-                if result[0] == ("#BBB" if cut == "after_checkpoint" else "#CCC"):
-                    raise KeyboardInterrupt
-                yield result
-                if result[0] == "#BBB":
-                    saved_bbb.set()
-
-    path = tmp_path / "resumed.gz"
-    with monkeypatch.context() as interrupt:
-        if cut == "before_checkpoint":
-            interrupt.setattr(collection.CrawlProgress, "consume", before_commit)
-        else:
-            interrupt.setattr(collection, "_battle_logs", during_batch)
-            if cut == "in_flight":
-                saved_bbb.clear()
-        workers = "2" if cut == "in_flight" else "1"
-        code, stopped = cli(path, *options, "--workers", workers)
-    assert code == 130 and stopped["status"] == "interrupted"
-    assert not path.exists()
-
-    requests_before_resume = len(calls)
-    code, conflict = cli(path, "--resume", "--arena", "Other")
-    assert code == 4 and "--arena differs" in conflict["error"]
-    assert len(calls) == requests_before_resume
-
-    monkeypatch.setattr(population, "utc_now", lambda: "2026-12-19T12:00:00Z")
-    code, resumed = cli(path, "--resume")
-    assert code == 0
-    replayed = [tag for tag, _, _ in calls[requests_before_resume:]]
-    if cut == "in_flight":
-        assert "#CCC" in replayed and not {"#AAA", "#BBB"} & set(replayed)
-    else:
-        assert replayed == ["#BBB", "#CCC"]
-    assert crawl_rows(path) == crawl_rows(complete)
-    if cut != "in_flight":
-        assert resumed["requests"] == expected["requests"]
-        assert resumed["player_outcomes"] == expected["player_outcomes"]
-    for field in ("new_decks", "known_decks", "rejection_reasons",
-                  "population_filters", "population_coverage"):
-        assert resumed[field] == expected[field]
-
-
 def test_inspect_legacy_reports_bad_metadata_without_writing(experiment, tmp_path):
     path = tmp_path / "legacy.gz"
     row = {"id": f"#AAA_{STAMP}", "arena": "Selected", "type": "pathOfLegend",
@@ -1144,12 +1058,12 @@ def test_inspect_legacy_reports_bad_metadata_without_writing(experiment, tmp_pat
 def test_collection_refuses_concurrent_writer(cli, api, tmp_path):
     _, calls = api
     path = tmp_path / "decks.gz"
-    with crawl_lock(tmp_path / "battles.sqlite3", path.name):
+    with crawl_lock(tmp_path / "battles.sqlite3"):
         code, stats = cli(path)
-    assert code == 4 and "another collector owns this crawl" in stats["error"]
+    assert code == 4 and "another collector is already crawling this store" in stats["error"]
     assert not calls and not path.exists()
 
-def test_resume_timeout_keeps_checkpointed_sightings(cli, api, monkeypatch, tmp_path):
+def test_timeout_keeps_finished_logs_and_next_crawl_continues(cli, api, monkeypatch, tmp_path):
     install, calls = api
     clock = [100.0]
     monkeypatch.setattr(collection.time, "monotonic", lambda: clock[0])
@@ -1166,38 +1080,14 @@ def test_resume_timeout_keeps_checkpointed_sightings(cli, api, monkeypatch, tmp_
 
     install({"#BBB": Response(payload=[battle("#BBB", stamp="20261215T010000.000Z"),
                                      battle("#CCC")])})
-    code, resumed = cli(path, "--resume")
-    assert code == 0 and resumed["new_decks"] == 2
+    code, successor = cli(path, "--target", "2", "--workers", "1", automatic=True)
+    assert code == 0 and successor["new_decks"] == 2
     assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB", "#BBB"]
-    assert len(crawl_rows(path)) == 2
+    assert len(crawl_rows(path)) == 1
+    assert len(crawl_rows(path.with_name(successor["crawl"]))) == 2
 
 
-def test_resume_startup_uses_saved_seed_probe_and_budget(cli, api, monkeypatch, tmp_path):
-    install, calls = api
-    install({
-        LADDER_BOARD: rankings("#ONE"),
-        "#ONE": Response(payload=[battle("#TWO"), battle("#THREE")]),
-    })
-    path = tmp_path / "auto.gz"
-    normal = collection.CrawlProgress.consume
-
-    def stop(self, owner, outcome, battles, **kwargs):
-        if owner == "#ONE":
-            raise KeyboardInterrupt
-        return normal(self, owner, outcome, battles, **kwargs)
-
-    with monkeypatch.context() as interrupt:
-        interrupt.setattr(collection.CrawlProgress, "consume", stop)
-        code, result = cli(path, "--mode", "ladder", "--target", "2", automatic=True)
-    assert code == 130 and result["accepted"] == 0
-    seeds.HINTS_PATH.write_text(json.dumps({"Selected": ["#NEW"]}), encoding="utf-8")
-    code, resumed = cli(path, "--resume", automatic=True)
-    assert code == 0 and resumed["seed_discovery"]["discovery_requests"] == 2
-    assert resumed["seed_discovery"]["starting_tags"] == ["#ONE"]
-    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#ONE", "#ONE"]
-
-
-def test_resume_recovers_sqlite_after_process_exit(cli, api, tmp_path):
+def test_successor_recovers_sqlite_after_process_exit(cli, api, tmp_path):
     path = tmp_path / "process-exit.gz"
     script = """
 import os
@@ -1250,12 +1140,26 @@ runpy.run_path("collect.py", run_name="__main__")
                              text=True, timeout=30)
     assert process.returncode == 79, process.stderr
     assert not path.exists()
+    with BattleStore(tmp_path / "battles.sqlite3") as store:
+        store.create_crawl("ranked_20261224", settings={"selection": {}})
+        store.create_crawl("test-ongoing", settings={"selection": {}, "fresh_test": {}})
     install, calls = api
     install({"#BBB": Response(payload=[battle("#DDD")])})
-    code, resumed = cli(path, "--resume")
-    assert code == 0 and resumed["accepted"] == 2 and resumed["requests"] == 2
+    code, successor = cli(path, "--target", "1", "--workers", "1", automatic=True)
+    assert code == 0 and successor["accepted"] == 1 and successor["requests"] == 1
     assert [tag for tag, _, _ in calls] == ["#BBB"]
-    assert [row["id"] for row in crawl_rows(path)] == [f"#BBB_{STAMP}", f"#DDD_{STAMP}"]
+    assert [row["id"] for row in crawl_rows(path)] == [f"#BBB_{STAMP}"]
+    assert [row["id"] for row in crawl_rows(path.with_name(successor["crawl"]))] == [f"#DDD_{STAMP}"]
+    with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
+        status, finished, checkpoint, new_decks = store._db.execute(
+            "SELECT status, finished_at, checkpoint, new_decks FROM crawls WHERE name = ?", (path.name,),
+        ).fetchone()
+        assert status == "interrupted" and finished and checkpoint is None and new_decks == 1
+        assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
+        protected = store._db.execute(
+            "SELECT name, finished_at FROM crawls WHERE name IN ('ranked_20261224', 'test-ongoing') ORDER BY name"
+        ).fetchall()
+        assert protected == [("ranked_20261224", None), ("test-ongoing", None)]
 
 
 def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, tmp_path):
@@ -1278,10 +1182,12 @@ def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, t
         code, stopped = cli(path, "--target", "6", "--workers", "1")
     assert code == 130 and stopped["accepted"] == 4
     before = len(calls)
-    code, resumed = cli(path, "--resume", "--workers", "2")
-    assert code == 0 and resumed["accepted"] == 6
+    code, successor = cli(path, "--target", "2", "--workers", "1", automatic=True)
+    assert code == 0 and successor["accepted"] == 2
     assert calls[before][0] == "#P4"
-    assert len({row["id"] for row in crawl_rows(path)}) == 6
+    assert len({row["id"] for row in crawl_rows(path) + crawl_rows(path.with_name(successor["crawl"]))}) == 6
+    assert stopped["requests"] == stopped["players_fetched"] == 5
+    assert stopped["population_coverage"]["modes"] == {"ladder": 4}
 
 
 def test_stuck_log_does_not_stop_the_crawl(cli, api, tmp_path):
@@ -1386,10 +1292,10 @@ def test_each_player_is_saved_once_per_battle_from_either_log(cli, api, tmp_path
     assert by_id[f"#BBB_{STAMP}"]["result"] == "loss"
 
     code, again = cli(tmp_path / "again", "--target", "10", "--workers", "1")
-    assert code == 1 and again["new_decks"] == 0 and again["known_decks"] == 4
+    assert code == 1 and again["new_decks"] == 0 and again["known_decks"] == 2
 
 
-def test_store_size_limit_pauses_at_commit_and_resumes(cli, api, tmp_path, monkeypatch):
+def test_store_size_limit_closes_crawl_at_commit(cli, api, tmp_path, monkeypatch):
     install, calls = api
     install({"#AAA": Response(payload=[battle("#BBB")]),
              "#BBB": Response(payload=[battle("#CCC")])})
@@ -1399,14 +1305,14 @@ def test_store_size_limit_pauses_at_commit_and_resumes(cli, api, tmp_path, monke
     assert code == 0 and paused["status"] == "size_limit"
     assert paused["new_decks"] == 1
     assert [tag for tag, _, _ in calls] == ["#AAA"]
-    code, resumed = cli(path, "--resume", "--max-store-gb", "0.000052")
-    assert code == 0 and resumed["status"] == "target_reached"
-    assert resumed["new_decks"] == 2
+    code, next_crawl = cli(path, "--target", "1", "--workers", "1", "--max-store-gb", "0.000052",
+                           automatic=True)
+    assert code == 0 and next_crawl["status"] == "target_reached"
+    assert next_crawl["new_decks"] == 1
     assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB"]
     with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
-        assert store._db.execute("SELECT state FROM crawl_players ORDER BY seq").fetchall() == [
-            ("done",), ("done",),
-        ]
+        assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
+        assert store._db.execute("SELECT count(*) FROM crawls WHERE finished_at IS NOT NULL").fetchone() == (2,)
 
 
 def test_unlimited_crawl_retries_api_and_revisits_empty_frontier(cli, api, tmp_path, monkeypatch):
@@ -1449,7 +1355,8 @@ def test_unlimited_crawl_retries_unavailable_bootstrap(cli, api, tmp_path, monke
 def test_unlimited_crawl_preserves_large_queue_during_outage(cli, api, tmp_path, monkeypatch):
     install, calls = api
     players = [f"#P{index:04d}" for index in range(500)]
-    monkeypatch.setattr(collection, "leaderboard_players", lambda *_: players)
+    with BattleStore(tmp_path / "battles.sqlite3") as store:
+        add_players(store, [(tag, "ranked", 1, None, None, None) for tag in players])
     monkeypatch.setattr(BattleStore, "size_bytes", property(lambda store: 50000 + 500 * store.deck_count))
     begin_request = collection.BattleLogClient._begin_request
     monkeypatch.setattr(collection.BattleLogClient, "_begin_request",
@@ -1461,30 +1368,33 @@ def test_unlimited_crawl_preserves_large_queue_during_outage(cli, api, tmp_path,
         if waits < 12:
             return Response(status=503)
         recovery_calls.append(tag)
-        return Response(payload=[battle(players[-1])]) if tag == players[-2] else Response(payload=[])
+        if tag == players[-2]:
+            log = battle(players[-1], owner=tag)
+            log["type"] = "pathOfLegend"
+            log["leagueNumber"] = 1
+            return Response(payload=[log])
+        return Response(payload=[])
 
-    install({tag: lambda tag=tag: respond(tag) for tag in players})
+    install({tag: lambda tag=tag: respond(tag) for tag in players} | {RANKED_BOARD: rankings()})
 
     def wait(seconds):
         nonlocal waits
         assert seconds == collection.RETRY_WAIT_S
         with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
-            states = dict(store._db.execute(
-                "SELECT state, count(*) FROM crawl_players WHERE state != 'excluded' GROUP BY state"
-            ))
-        assert set(states) == {"pending", "relevant"}
-        assert sum(states.values()) == len(players)
-        assert states["pending"] <= 7
-        assert len({tag for tag, _, _ in calls}) <= 7
+            assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
+            assert store._db.execute("SELECT count(*) FROM players WHERE mode = 'ranked'").fetchone() == (
+                len(players),
+            )
+        assert len({tag for tag, _, _ in calls}) <= (waits + 1) * 7
         waits += 1
         assert waits <= 12
 
     monkeypatch.setattr(collection.time, "sleep", wait)
-    code, stats = cli(tmp_path / "outage", "--leaderboard", "global", "--workers", "4",
+    code, stats = cli(tmp_path / "outage", "--mode", "ranked", "--workers", "4",
                       "--max-store-gb", "0.0000501", automatic=True)
     assert code == 0 and stats["status"] == "size_limit"
     assert waits == 12 and stats["new_decks"] == 1
-    assert set(players[:7]) <= set(recovery_calls)
+    assert len(recovery_calls) > 400
     assert players[-2] in recovery_calls
 
 
@@ -1534,7 +1444,7 @@ def test_unlimited_crawl_gives_up_on_a_seed_that_always_fails(cli, api, tmp_path
 
     def wait(seconds):
         waits.append(seconds)
-        assert len(waits) <= collection.SEED_PAUSES + 2
+        assert len(waits) <= collection.SEED_PAUSES + 2, [tag for tag, _, _ in calls]
 
     monkeypatch.setattr(collection.time, "sleep", wait)
     code, stats = cli(tmp_path / "seed", "--mode", "ladder", "--mode", "ranked",
@@ -1608,6 +1518,25 @@ def test_fresh_comparison_uses_latest_cutoff_and_known_sightings(fresh_test, api
     assert "#" not in fresh_test.JOURNAL.read_text()
 
 
+def test_fresh_leaderboard_ignores_recent_fetches(fresh_test, api, tmp_path, monkeypatch):
+    pool = tmp_path / "pool.gz"
+    dataset.save_dataset([dict(id="#AAA_20261214T000000.000Z", cards=CARDS, tower_troop=TOWER)], pool)
+    arms = [fresh_test.Contender(name, pool=pool) for name in ("a", "b")]
+    test = fresh_test.FreshTest(("ladder",), 1, "recent", leaderboard="global", workers=1)
+    store_path = tmp_path / "battles.sqlite3"
+    with BattleStore(store_path) as store:
+        add_players(store, [("#AAA", "ladder", None, collection.players.fetch_time(collection.utc_now()), None, None)])
+    monkeypatch.setattr(collection, "leaderboard_players", lambda *_: ["#AAA"])
+    install, calls = api
+    install({"#AAA": Response(payload=[battle("#BBB")])})
+    report = fresh_test.evaluate(arms, test, baseline="b", store_path=store_path)
+    assert report["status"] == "completed"
+    assert [tag for tag, _, _ in calls] == ["#AAA"]
+    with BattleStore(store_path, readonly=True) as store:
+        settings = store._db.execute("SELECT settings FROM crawls WHERE name = 'test-recent'").fetchone()[0]
+        assert json.loads(settings)["leaderboard"] == {"scope": "global"}
+
+
 def test_fresh_missing_cutoff_is_logged_without_crawling(fresh_test, api, tmp_path):
     pool = tmp_path / "unknown.gz"
     dataset.save_dataset([dict(cards=CARDS, tower_troop=TOWER)], pool)
@@ -1621,13 +1550,13 @@ def test_fresh_missing_cutoff_is_logged_without_crawling(fresh_test, api, tmp_pa
 
 
 @pytest.mark.parametrize("failure", ["interrupt", "api", "exhausted"])
-def test_fresh_short_or_interrupted_crawl_resumes_same_sightings(
+def test_fresh_short_or_interrupted_crawl_starts_a_new_sample(
     fresh_test, api, tmp_path, monkeypatch, failure,
 ):
     pool = tmp_path / "pool.gz"
     dataset.save_dataset([dict(id="#AAA_20261214T000000.000Z", cards=CARDS, tower_troop=TOWER)], pool)
     arms = [fresh_test.Contender(name, pool=pool) for name in ("a", "b")]
-    test = fresh_test.FreshTest(("ladder",), 2, "resume", seeds=("#AAA",), workers=1)
+    test = fresh_test.FreshTest(("ladder",), 2, "fresh", seeds=("#AAA",), workers=1)
     store_path = tmp_path / "battles.sqlite3"
     install, calls = api
     first = battle("#BBB")
@@ -1655,30 +1584,107 @@ def test_fresh_short_or_interrupted_crawl_resumes_same_sightings(
     assert fresh_events(fresh_test)[-1]["sightings"] == 1
     calls.clear()
     install({"#AAA": Response(payload=[first, second]), "#BBB": Response(payload=[second])})
-    report = fresh_test.evaluate(arms, test, resume=True, **options)
+    report = fresh_test.evaluate(arms, test, **options)
     assert report["status"] == "completed" and report["sightings"] == 2
-    assert report["known_decks"] == 0
-    assert failure == "exhausted" or calls[0][0] == "#BBB"
+    assert report["known_decks"] == 1
+    assert calls[0][0] == "#AAA"
+    assert report["crawl"] == "test-fresh-2"
     with BattleStore(store_path, readonly=True) as store:
-        _, limits = store.export_limits(["test-resume"])
-        assert limits["test-resume"][1] == 2
+        _, limits = store.export_limits(["test-fresh", "test-fresh-2"])
+        assert limits["test-fresh"][1] == 1
+        assert limits["test-fresh-2"][1] == 2
         assert store.deck_count == 2
 
 
-def test_queue_lookups_do_not_scan_every_player():
+def add_players(store, rows):
+    store._db.executemany(
+        "INSERT INTO players (tag, mode, league, last_fetched_at, arena, trophies) VALUES (?, ?, ?, ?, ?, ?)",
+        ((_tag_key(tag), mode, league, fetched, arena, trophies)
+         for tag, mode, league, fetched, arena, trophies in rows),
+    )
+
+
+def test_due_players_prefer_never_fetched_then_oldest_and_rotate_leagues(monkeypatch):
+    monkeypatch.setattr(collection, "utc_now", lambda: "2026-12-15T12:00:00Z")
+    old, older, recent = "2026-12-15T08:00:00.000000Z", "2026-12-14T08:00:00.000000Z", "2026-12-15T08:00:00.000001Z"
     with BattleStore(":memory:") as store:
+        add_players(store, [
+            ("#OLD", "ranked", 1, old, None, None),
+            ("#OLDER", "ranked", 1, older, None, None),
+            ("#RECENT", "ranked", 1, recent, None, None),
+            ("#BIG", "ranked", 1, None, None, None),
+            ("#BIGGER", "ranked", 1, None, None, None),
+            ("#SPARSE", "ranked", 8, None, None, None),
+            ("#UNKNOWN", None, None, None, None, None),
+            ("#LADDER", "ladder", None, None, None, None),
+        ])
         work = CrawlState(store, store.create_crawl("queue"))
-        frontier = collection.Frontier(work, [f"#P{index:04d}" for index in range(5000)])
+        frontier = collection.PlayerFrontier(work, population.Population(modes=("ranked",)))
+        assert [frontier.pop() for _ in range(7)] == [
+            "#BIG", "#SPARSE", "#BIGGER", "#OLDER", "#OLD", "#UNKNOWN", None,
+        ]
+
+
+@pytest.mark.parametrize("flag,value", [("--arena", "Selected"), ("--trophies", "5000:6000")])
+def test_ladder_crawls_pick_players_with_matching_stored_facts(cli, api, tmp_path, flag, value):
+    with BattleStore(tmp_path / "battles.sqlite3") as store:
+        add_players(store, [
+            ("#WRONG", "ladder", None, None, "Other", 4000),
+            ("#UNKNOWN", None, None, None, None, None),
+            ("#MATCH", "ladder", None, None, "Selected", 5500),
+        ])
+    install, calls = api
+    log = battle("#FOUND", owner="#MATCH")
+    log["opponent"][0]["startingTrophies"] = 5500
+    install({"#MATCH": Response(payload=[log])})
+    code, stats = cli(tmp_path / "ladder", "--mode", "ladder", flag, value, "--target", "1",
+                      "--workers", "1", automatic=True)
+    assert code == 0 and stats["new_decks"] == 1
+    assert [tag for tag, _, _ in calls] == ["#MATCH"]
+
+
+def test_fallback_leaderboard_respects_the_refetch_window(cli, api, tmp_path):
+    with BattleStore(tmp_path / "battles.sqlite3") as store:
+        recent = collection.players.fetch_time(collection.utc_now())
+        add_players(store, [("#RECENT", "ladder", None, recent, None, None)])
+    install, calls = api
+    install({LADDER_BOARD: rankings("#RECENT", "#NEW"), "#NEW": Response(payload=[battle("#FOUND", owner="#NEW")])})
+    code, stats = cli(tmp_path / "reseed", "--mode", "ladder", "--target", "1",
+                      "--workers", "1", automatic=True)
+    assert code == 0 and stats["new_decks"] == 1
+    assert [tag for tag, _, _ in calls] == [LADDER_BOARD, "#NEW"]
+
+
+def test_league_driver_retry_discards_empty_crawl_records(api, tmp_path):
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    collection.add_arguments(parser)
+    args = parser.parse_args(["--mode", "ranked", "--league", "1", "--target", "1", "--name", "round_L1_1"])
+    store_path = tmp_path / "battles.sqlite3"
+    install, _ = api
+    install({RANKED_BOARD: rankings()})
+    assert collection.run(args, store_path=store_path, discard_empty=True) == 1
+    assert collection.run(args, store_path=store_path, discard_empty=True) == 1
+    with BattleStore(store_path, readonly=True) as store:
+        assert store._db.execute("SELECT count(*) FROM crawls").fetchone() == (0,)
+
+
+def test_player_lookups_use_the_due_index():
+    with BattleStore(":memory:") as store:
+        add_players(store, [(f"#P{i:04d}", "ranked", 1, None, None, None) for i in range(5000)])
+        work = CrawlState(store, store.create_crawl("queue"))
+        frontier = collection.PlayerFrontier(work, population.Population(leagues=(7,)))
+        for never in (True, False):
+            sql, params = frontier.query("ranked", 7, never)
+            details = [row[3] for row in store._db.execute("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any("SEARCH players USING INDEX players_due_ranked" in detail for detail in details)
+            assert all("TEMP B-TREE" not in detail for detail in details)
         steps = [0]
 
         def step():
             steps[0] += 1
 
-        frontier.lanes.update(range(1, 8))
         store._db.set_progress_handler(step, 100)
-        for _ in range(8):
-            assert frontier.pop()
-        frontier.pending()
-        frontier.recycle(None)
-        # A scan of the players takes hundreds of these 100-instruction steps per lookup.
-        assert steps[0] < 200
+        assert frontier.pop() is None
+        assert steps[0] == 0

@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 2
+Next: Phase 3
 
 ## Global context
 
@@ -65,6 +65,10 @@ Next: Phase 2
 - [Planning] No crawl is running. `ranked_20261224` was stopped cleanly at the user's request. Do not start a long crawl as part of this plan.
 - [Planning] Out of scope: the seed pool file (`data/raw/seed_pool.json`), which still supplies starting players for fresh tests and when the table has none that suit, including for arena and trophy crawls.
 - [Phase 1] The verified pre-migration backup is `E:/Backups and Storage/clash-battle-store-player-table-20261224/battles.sqlite3`. SHA-256 `258E335D51AF8F1B7AD44168BCAA5ADCC055BBEF2D07A868FA534393E40EDDF1` matched the checked C: snapshot. Keep this copy for the later cleanup.
+- [Phase 1] `--seed` crawls fetch only the given tags and the opponents found from them, so their queue stays in memory for that run and is never saved. They update the shared table and skip anyone fetched in the last 4 hours, except the tags given. This is the only crawl kind, besides fresh tests, that does not choose from the table.
+- [Phase 1] Another session works in this checkout and commits to `main`. Stage only your own files, never commit or revert its changes, and rerun the tests if it lands commits meanwhile. While `main` holds its unpushed commits, commit locally and do not push, and create no remote branches.
+- [Phase 1] The backfill left its own bookkeeping tables in the live store, `player_backfill_progress` and `player_backfill_seen`. Remove them in Phase 3 together with the backfill and its checker.
+- [Phase 2] New crawls leave legacy player lists and checkpoints in place without adding to them. Use the store-wide lock in collection_state.py for the cleanup.
 
 ## Phases
 
@@ -83,23 +87,11 @@ Next: Phase 2
 - `player_backfill.py` and `player_backfill_check.py` migrated and independently verified 4,517,569 players, 1,230,746 with Trophy Road trophies and arena. The 1,000-row sample included both values and their source times. Every completed crawl entry had a fetch time. Lookup took 0.000764 s, the second backfill made zero changes, and 340 tests passed.
 - Both C: trial copies were removed after use. The original C: snapshot passed `quick_check` with 30,703,797 decks and 31,511,405 sightings before the verified E: copy was made.
 
-### 2. Crawls choose players from the shared table
+### 2. Crawls choose players from the shared table [done]
 
-**Outcome:** A crawl picks never-fetched players first, then those fetched longest ago. Stopping is final, and running the same command again carries on naturally.
-
-**Steps:**
-1. Replace the per-crawl queue with selection from `players`. Choose players whose last seen mode, league, arena and trophies suit the crawl, never-fetched first, then fetched longest ago. Players with no known mode come last. Keep the current rotation that stops crowded leagues starving sparse ones. Never refetch anyone fetched within the last 4 hours (the current limit), including players from the seed pool and leaderboards. New crawls stop writing `crawl_players`, but its rows and the saved checkpoints stay untouched until Phase 3.
-2. Keep only short-lived state in memory: players being fetched, players fetched but not yet saved, and players whose fetch failed during this crawl. Failed players may be tried again later, without blocking the queue or looping on one player.
-3. When no suitable player is due, a crawl with a target ends as exhausted, and an unlimited one waits. Both still use seeds and leaderboards when the table has nobody suitable. The stop after 80 dry logs and the reseeding on dry logs stay. A `--leaderboard` crawl still fetches only the listed players, and no longer saves their tags in the crawl record.
-4. Remove `--resume`, saved crawl settings checks and checkpoints from both collection commands. A `--name` already used gets a number added, so the same command can be run again. Ctrl+C, timeouts, API failure and the size limit all save finished logs and close the crawl record with its reason and full totals (an interrupt now saves only a few counts). A killed crawl cannot do that, so the next crawl to take the lock closes its record as interrupted. It leaves alone fresh tests, which may be running, and `ranked_20261224`, which Phase 3 closes. An unlimited crawl still waits out API outages.
-5. Hold one lock for the whole store so only one shared-table crawl runs.
-6. Give fresh tests a private temporary queue that starts empty and is filled the way it is today. Remove their `--resume`: an interrupted test is run again under a new name, and the journal still records the interruption.
-7. Make `crawl_leagues.py` start a new crawl for the decks still missing, instead of resuming. Retrying through an outage or a dry league must not pile up empty crawl records.
-8. Update `README.md`, `docs/battle_store.md`, `docs/fresh_test.md` and any other doc or help text about resuming a crawl. `docs/developer_experience_and_integration.md` links to the README heading "Collect and resume a crawl". Tell the user that their local `data/raw/ranked_20261224_resume.cmd` no longer works.
-
-**Verify:** `python -m pytest` passes, with tests for: never-fetched before oldest-fetched; the 4-hour limit; a crawl killed mid-way whose successor neither loses a log nor refetches committed players, and closes its record; an outage that starts with a large queue; a sparse league keeping its share; a refused second crawl; excluded tags never fetched; a fresh test ignoring last-fetched times; and an arena crawl and a trophy-range crawl choosing matching players. A test also checks that the player lookups use their index. Live: two Ranked crawls of 10,000 new decks, the second fetching none of the first's players (compare last-fetched times). On a C: copy of the full store with its filled table, an unpaced replay of at least 500,000 new decks, for players the table chooses, sustains at least 5,000 decks/s and is no slower at the end than at the start. Delete the copy.
-
-**Implementer notes:** Read `Frontier`, `CrawlProgress`, `_crawl` and `_crawl_named` in `data/collection.py`, `CrawlState` in `data/collection_state.py`, and `_run` in `experiments/fresh_test.py`. SQLite once ignored the queue index and scanned 2M players for each pick, which cut a crawl from 1,950 to 430 decks/s and never showed on small stores. Check speed at full size. Progress lines and final totals must not count the table either. SQLite sorts empty values first, so one index on mode, league and last-fetched time can serve both groups. Changing last seen time must not rewrite that index. The Ranked API limit is about 72 requests/s for a minute before it answers 429.
+- Collection and the league driver start a new crawl on each invocation. Fresh tests sample independently of fetch times. Shared collection selects due players through the mode and Ranked-league indexes, which are updated only when the indexed facts change.
+- 341 tests passed. The final live Ranked pair added 10,000 decks each, with 342 and 329 updated fetch timestamps respectively and zero overlap. An initial sandboxed attempt could not reach RoyaleAPI and was closed as interrupted by the next collector.
+- An unpaced 500,000-deck replay using same-league fixture logs for players selected from a C: copy averaged 8,748 decks/s. Its first and last 100,000 decks ran at 8,534 and 8,825 decks/s. The C: replay copies were deleted.
 
 ### 3. The old per-crawl player data is gone
 

@@ -1,12 +1,12 @@
 """Crawl Ranked decks league by league in equal batches, round after round.
 
-    python crawl_leagues.py run       crawl until stopped (rerun it to resume)
+    python crawl_leagues.py run       crawl until stopped (rerun it to continue)
     python crawl_leagues.py status    per-league totals and the league being crawled
     python crawl_leagues.py stop      finish the current round, then exit
 
 Each league has a series of named crawls in the shared battle store. A round
 brings every league up to the next multiple of ``--batch`` decks, league 1 first.
-Interrupted crawls resume with their saved settings. A league that runs dry
+Each crawl targets the decks still missing. A league that runs dry
 gives way to the next and is retried until it reaches the round's goal.
 """
 
@@ -74,14 +74,11 @@ class Driver:
         tmp.replace(self.status_path)
 
     def collect(self, league, goal):
-        total, unfinished, name = league_total(self.args.prefix, league)
-        if unfinished:
-            command = ["--resume", unfinished]
-        else:
-            command = ["--name", name, "--target", str(goal - total), "--mode", "ranked",
-                       "--league", str(league), "--max-battle-age", str(self.args.max_age)]
-        command = [sys.executable, "collect.py", *command]
-        print(f"\n== league {league}: {total:,}/{goal:,} -> {' '.join(command[1:])}", flush=True)
+        total, _, name = league_total(self.args.prefix, league)
+        command = ["--name", name, "--target", str(goal - total), "--mode", "ranked",
+                   "--league", str(league), "--max-battle-age", str(self.args.max_age)]
+        command = [sys.executable, str(Path(__file__).resolve()), "_collect", *command]
+        print(f"\n== league {league}: {total:,}/{goal:,} -> {' '.join(command[3:])}", flush=True)
         self.write_status(state="crawling", league=league, goal=goal)
         process = subprocess.Popen(command, cwd=ROOT)
         try:
@@ -172,11 +169,17 @@ def main():
     try:
         return driver.run()
     except KeyboardInterrupt:
-        print("\nInterrupted; rerun `python crawl_leagues.py run` to resume.", file=sys.stderr)
+        print("\nInterrupted; rerun `python crawl_leagues.py run` to continue.", file=sys.stderr)
         return 130
     finally:
         driver.write_status(state="stopped", league=None)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["_collect"]:
+        from clash_predictor.data import collection
+
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        collection.add_arguments(parser)
+        raise SystemExit(collection.run(parser.parse_args(sys.argv[2:]), discard_empty=True))
     raise SystemExit(main())

@@ -4,8 +4,11 @@ The collector and fresh tests share `data/datasets/battles.sqlite3`. Each
 `#TAG_<battleTime>` identifies one player's deck, so a battle may have two
 stored perspectives. The first saved observation is immutable. A crawl records
 its first eligible sighting of each deck, including its sequence and collection
-log, even when another crawl already saved the deck. Players discovered in
-known battles can still enter the frontier.
+log, even when another crawl already saved the deck. The `players` table
+maintains one row per known player, including participants in logs whose
+decks were filtered out. Each row tracks the player's latest known name,
+clan, mode, Ranked league, Trophy Road arena and trophies, and the last
+successful log fetch. An empty log counts as a successful fetch.
 
 Each SQLite connection belongs to one thread. Use a read-only connection for
 study scripts and read the live store in short batches. The collector can
@@ -22,21 +25,19 @@ equality can hide differences in the recorded JSON. Tests use temporary stores.
 
 ## Long-running collection
 
-The December 24 Ranked crawl uses the name `ranked_20261224`. Leave an active
-collector running and keep its database in place. If it exits before reaching
-its limit, check its log and resume the same crawl when the original process
-is no longer running.
+Start a new crawl with the population and size limit you want.
 
 ```powershell
-python collect.py --resume ranked_20261224 --max-store-gb 50
+python collect.py --name ranked --mode ranked --max-store-gb 50
 ```
 
 The limit is 50 decimal GB for the main database file. The `-wal` and `-shm`
-sidecars are not counted, because a long read can inflate the WAL for a while.
-The collector persists the queue and can wait through API outages. The
-collector's final full-store replay ran at 6,586 decks/s (75.1% of the former
-collector in the unpaced test). It exceeded the 5,000 decks/s threshold used
-for the migration. With API-paced requests it reached 3,110 decks/s (98.5%).
+sidecars are excluded because a long read can inflate the WAL. One collector
+owns the store-wide lock at a time. Fresh tests use their own candidate list
+and can write to the same store. SQLite commits each batch of sightings and
+player updates together. A killed process leaves an unfinished crawl
+record, which the next collector closes. Collection with a size limit and
+no target waits through outages and between eligible fetches.
 
 ## December 2026 migration
 
