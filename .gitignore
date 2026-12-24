@@ -37,3 +37,6 @@ htmlcov/
 /data/datasets/battles.sqlite3
 /data/datasets/battles.sqlite3-wal
 /data/datasets/battles.sqlite3-shm
+/data/datasets/.battles.sqlite3.legacy-import.lock
+/data/datasets/.battles.sqlite3.legacy-import.lock-journal
+/data/datasets/battles.sqlite3.legacy-*

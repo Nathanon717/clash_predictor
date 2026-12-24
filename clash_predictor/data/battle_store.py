@@ -285,6 +285,11 @@ class BattleStore:
 
     def add_batch(self, crawl_id, observations):
         """Record a finished batch atomically, retaining only each crawl's first sighting."""
+        batch = self._prepare_batch(observations)
+        with self._write():
+            return self._add_prepared_batch(crawl_id, batch)
+
+    def _prepare_batch(self, observations):
         versions = set()
         prepared = []
         for row in observations:
@@ -297,7 +302,7 @@ class BattleStore:
             prepared.append((columns, *self._split(row, versions)))
         self._register_cards(versions)
         dictionary = self._codecs[1]
-        batch = [
+        return [
             (columns, _compress([deck, {
                 group: [(self._card_ids[details], dynamic) for details, dynamic in items]
                 for group, items in encoded.items()
@@ -305,45 +310,45 @@ class BattleStore:
             for columns, deck, sighting, encoded in prepared
         ]
 
+    def _add_prepared_batch(self, crawl_id, batch):
         results = []
-        with self._write():
-            crawl = self._db.execute("SELECT sightings FROM crawls WHERE crawl_id = ?",
-                                     (crawl_id,)).fetchone()
-            if crawl is None:
-                raise KeyError(f"unknown crawl: {crawl_id}")
-            seq, = crawl
-            new_decks = new_sightings = 0
-            for columns, payload, sighting in batch:
-                inserted = self._db.execute(
-                    """INSERT INTO decks
-                       (identity_time, owner, battle_time, mode, battle_type, arena, trophies,
-                        owner_league, battle_league, codec, payload)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-                       ON CONFLICT(identity_time, owner) DO NOTHING""",
-                    (*columns, payload),
-                )
-                new_deck = bool(inserted.rowcount)
-                deck_id = inserted.lastrowid if new_deck else self._db.execute(
-                    "SELECT deck_id FROM decks WHERE identity_time = ? AND owner = ?", columns[:2]
-                ).fetchone()[0]
-                seen = self._db.execute(
-                    """INSERT INTO sightings VALUES (?, ?, ?, ?)
-                       ON CONFLICT(crawl_id, deck_id) DO NOTHING""",
-                    (crawl_id, seq + 1, deck_id, sighting),
-                )
-                new_sighting = bool(seen.rowcount)
-                seq += new_sighting
-                new_sightings += new_sighting
-                new_decks += new_deck
-                results.append(Added(deck_id, new_deck, new_sighting))
-            if new_sightings:
-                self._db.execute(
-                    "UPDATE crawls SET sightings = ?, new_decks = new_decks + ? WHERE crawl_id = ?",
-                    (seq, new_decks, crawl_id),
-                )
-            if new_decks:
-                self._db.execute("UPDATE totals SET decks = decks + ? WHERE singleton = 1",
-                                 (new_decks,))
+        crawl = self._db.execute("SELECT sightings FROM crawls WHERE crawl_id = ?",
+                                 (crawl_id,)).fetchone()
+        if crawl is None:
+            raise KeyError(f"unknown crawl: {crawl_id}")
+        seq, = crawl
+        new_decks = new_sightings = 0
+        for columns, payload, sighting in batch:
+            inserted = self._db.execute(
+                """INSERT INTO decks
+                   (identity_time, owner, battle_time, mode, battle_type, arena, trophies,
+                    owner_league, battle_league, codec, payload)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                   ON CONFLICT(identity_time, owner) DO NOTHING""",
+                (*columns, payload),
+            )
+            new_deck = bool(inserted.rowcount)
+            deck_id = inserted.lastrowid if new_deck else self._db.execute(
+                "SELECT deck_id FROM decks WHERE identity_time = ? AND owner = ?", columns[:2]
+            ).fetchone()[0]
+            seen = self._db.execute(
+                """INSERT INTO sightings VALUES (?, ?, ?, ?)
+                   ON CONFLICT(crawl_id, deck_id) DO NOTHING""",
+                (crawl_id, seq + 1, deck_id, sighting),
+            )
+            new_sighting = bool(seen.rowcount)
+            seq += new_sighting
+            new_sightings += new_sighting
+            new_decks += new_deck
+            results.append(Added(deck_id, new_deck, new_sighting))
+        if new_sightings:
+            self._db.execute(
+                "UPDATE crawls SET sightings = ?, new_decks = new_decks + ? WHERE crawl_id = ?",
+                (seq, new_decks, crawl_id),
+            )
+        if new_decks:
+            self._db.execute("UPDATE totals SET decks = decks + ? WHERE singleton = 1",
+                             (new_decks,))
         return results
 
     def _decode(self, codec, payload, sighting):

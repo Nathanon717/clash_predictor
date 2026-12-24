@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 2
+Next: Phase 3
 
 ## Global context
 
@@ -63,6 +63,8 @@ Next: Phase 2
 
 - [Phase 1] Unscoped store reads return immutable deck data. Reconstruct a crawl through its first sightings in sequence to recover its original `collected_at` and `log` fields.
 
+- [Phase 2] Keep the legacy raw files and states until the approved cleanup. The import verification report, including difference counts and examples needed before deletion, is git-ignored at `data/datasets/battles.sqlite3.legacy-check.json`.
+
 ## Phases
 
 > Tag a phase `[in progress]` when you start it, `[done]` when its Verify
@@ -79,21 +81,12 @@ Next: Phase 2
 - A 3,500-row sample favored versioned card details plus a compression dictionary (173 versus 596 compressed payload bytes per deck). The full seven-file check read back 70,000 exact observations, at 567.06 bytes per deck including indexes. The suite passed 332 tests.
 - A competing journal-mode change can bypass SQLite's busy handler during first open. The store retries this startup race within the configured timeout.
 
-### 2. All existing data is in the store
+### 2. All existing data is in the store [done]
 
-**Outcome:** Every raw observation file is imported as its own crawl with its original metadata, and the lists of fetched players are kept where they still exist. The old files are untouched.
-
-**Steps:**
-1. Write an importer that reads the raw files in `data/datasets/observations/` and `data/datasets/audit-20261216-000334/observations/`, commits in batches, resumes after an interruption, and does nothing on a second run.
-2. Keep one crawl per collection run ID, named after its output. The six runs of each `leagues_L*` file are numbered in date order. `crawl_20261218` has two files from one run; import the 6,968,677-row one and check the smaller is contained in it.
-3. Take each run's fetched players (`players.state = 'done'`, in `seq` order) from its old state. Each `leagues_L*` state holds only its latest run (match by run ID), so the other 35 league runs and the two audit runs have no list: record that it is missing. Import old crawls as finished: their queues and checkpoints are not carried over.
-4. Import the newest run first. Where two runs share a deck, the kept copy is then the one with player names and clans. Compare the copies without `collected_at` and `log`, count the differences by field, and keep a few examples in a git-ignored report. Do not stop for them: the old files still exist, and the user sees the counts before anything is deleted.
-5. Write a check that rebuilds each crawl's rows from the store and compares them with its raw file.
-6. Test on `league_timing` in a temporary store, then run the full import and check detached.
-
-**Verify:** The check passes for every raw file: the same number of rows, in the same order, each equal apart from the differences counted in step 4. Those differences touch nothing a training file uses (cards, evolution levels, tower, arena, mode, type). Report total decks, how many were duplicates between crawls, and the store's size (expected around 7 GB).
-
-**Implementer notes:** There are 55 raw files in `observations/` with 14,436,755 rows, not counting the smaller `crawl_20261218` file, and 10,100 rows in the two audit files. The other `audit-*` folders hold output from automated tests: never import them. A 1-in-32 sample of IDs puts duplicates between crawls near 240,000. About 14,000 duplicates compared in full, all from crawls with the same fields, showed no differences, so expect only missing `name` and `clan`. `observations/.dataset-6kpzpvx_.tmp` is a leftover partial export: do not import it. `experiments/local/modes/*.jsonl.gz` are other-mode captures and stay out.
+- `python -m clash_predictor.data.battle_import` provides resumable `import` and `check` commands. The check verified 57 raw files across 56 crawls, including the smaller `crawl_20261218` export as a subset. The old raw files and states were preserved.
+- The store contains 14,206,576 decks and uses 7,175,036,928 bytes. The import recorded 240,279 duplicate decks across crawls and 37 crawls with missing fetched-player lists.
+- The check found 8,432 differing rows. Each of `player.name`, `player.clan`, `opponent.name`, and `opponent.clan` differed on 8,432 rows. Zero differences affected training fields.
+- The 70,000-row `league_timing` check matched every row and fetched-player list. Repeating the import left the temporary database byte-for-byte identical. An interruption during duplicate comparison rolled back its batch and resumed from the last committed sighting. The full pytest suite passed.
 
 ### 3. Training files are exports from the store
 
