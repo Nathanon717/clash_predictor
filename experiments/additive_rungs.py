@@ -3,6 +3,9 @@
   python -m experiments.additive_rungs fit       train the linear rung (logistic regression)
   python -m experiments.additive_rungs compare   score every last rung on the validation fold
 
+Both take --state DIR, default experiments/local/additive_rungs. Fits resume
+from it after Ctrl+C, and finished fits are reused.
+
 The backoff chain (experiments/backoff_chain.py) leaves the MLP only the
 contexts that no pool deck matches. This study puts simpler models in its
 place. They are listed in order of how they combine the revealed cards,
@@ -245,7 +248,10 @@ def compare(device="cuda"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("fit", "compare"))
+    parser.add_argument("--state", type=Path, default=OUT,
+                        help="directory for resumable fits, checkpoints and scores")
     args = parser.parse_args()
+    OUT = args.state
     if not torch.cuda.is_available():
         parser.error("CUDA required for the scale study fits and the full pool")
     if args.command == "fit":
