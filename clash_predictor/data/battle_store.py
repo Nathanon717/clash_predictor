@@ -13,12 +13,13 @@ import tempfile
 import time
 import zlib
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
 from clash_predictor.config import DATASET_DIR
+from clash_predictor.data import players
 from clash_predictor.data.observations import canonical_source_line
 from clash_predictor.data.population import BattleFields
 
@@ -212,16 +213,51 @@ class BattleStore:
                 time.sleep(0.01)
 
     def _initialize(self):
-        if self._db.execute("PRAGMA user_version").fetchone()[0] != 0:
+        version, = self._db.execute("PRAGMA user_version").fetchone()
+        if version not in (0, _SCHEMA_VERSION):
+            return
+        if version and players.LADDER_COLUMNS.keys() <= self._player_columns():
             return
         with self._write():
-            if self._db.execute("PRAGMA user_version").fetchone()[0] != 0:
-                return
-            for statement in _SCHEMA:
+            if self._db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                for statement in _SCHEMA:
+                    self._db.execute(statement)
+                self._db.execute("INSERT INTO codecs VALUES (1, ?)", (_DICTIONARY,))
+                self._db.execute("INSERT INTO totals VALUES (1, 0)")
+                self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            for statement in players.SCHEMA:
                 self._db.execute(statement)
-            self._db.execute("INSERT INTO codecs VALUES (1, ?)", (_DICTIONARY,))
-            self._db.execute("INSERT INTO totals VALUES (1, 0)")
-            self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            columns = self._player_columns()
+            for name, kind in players.LADDER_COLUMNS.items():
+                if name not in columns:
+                    self._db.execute(f"ALTER TABLE players ADD COLUMN {name} {kind}")
+
+    def _player_columns(self):
+        return {row[1] for row in self._db.execute("PRAGMA table_info(players)")}
+
+    def has_player_table(self):
+        return self._db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'players'"
+        ).fetchone() is not None
+
+    def lookup_players(self, name):
+        if not self.has_player_table():
+            return []
+        columns = self._player_columns()
+        trophies = "trophies" if "trophies" in columns else "NULL"
+        arena = "arena" if "arena" in columns else "NULL"
+        rows = self._db.execute(
+            f"""SELECT tag, name, clan_tag, clan_name, last_seen_at, mode, league, {trophies}, {arena}
+               FROM players WHERE name_key = ? ORDER BY last_seen_at DESC, tag""",
+            (players.name_key(name),),
+        )
+        return [
+            {"tag": _untag_key(tag), "name": name, "clan_tag": clan_tag, "clan_name": clan_name,
+             "last_seen_at": (_EPOCH + timedelta(microseconds=seen_at)).isoformat().replace("+00:00", "Z")
+             if seen_at is not None else None, "mode": mode, "league": league,
+             "trophies": trophies, "arena": arena}
+            for tag, name, clan_tag, clan_name, seen_at, mode, league, trophies, arena in rows
+        ]
 
     def __enter__(self):
         return self
@@ -540,8 +576,19 @@ def main():
     backup = commands.add_parser("backup", help="copy the store while it is in use")
     backup.add_argument("destination", type=Path)
     backup.add_argument("--store", type=Path, default=STORE_PATH)
+    lookup = commands.add_parser("lookup-player", help="find all players with this name")
+    lookup.add_argument("name")
+    lookup.add_argument("--store", type=Path, default=STORE_PATH)
     args = parser.parse_args()
-    backup_store(args.store, args.destination)
+    if args.command == "backup":
+        backup_store(args.store, args.destination)
+    else:
+        import sys
+
+        sys.stdout.reconfigure(encoding="utf-8")
+        with BattleStore(args.store, readonly=True) as store:
+            for player in store.lookup_players(args.name):
+                print(json.dumps(player, ensure_ascii=False))
 
 
 if __name__ == "__main__":

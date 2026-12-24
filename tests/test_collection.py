@@ -214,6 +214,14 @@ def test_failure_preserves_existing(cli, api, tmp_path, monkeypatch, response, m
     assert stats["requests"] == len(calls) == requests
     if outcome is not None:
         assert stats["player_outcomes"] == {outcome: 1}
+        with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
+            fetched, problem = store._db.execute(
+                "SELECT last_fetched_at, fetch_problem FROM players WHERE tag = '#AAA'"
+            ).fetchone()
+        if outcome == "empty_log":
+            assert fetched is not None and problem is None
+        else:
+            assert fetched is None and problem == ("invalid" if outcome == "bad_tag" else "failed")
     if response.status_code in (429, 503):
         key = "throttled" if response.status_code == 429 else "server_error"
         assert stats["api_errors"] == {key: 1}

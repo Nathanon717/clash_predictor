@@ -20,8 +20,8 @@ from uuid import uuid4
 import requests
 
 from clash_predictor.config import API_BASE, EXCLUDED_TAGS, get_api_key
-from clash_predictor.data import population, seeds
-from clash_predictor.data.battle_store import STORE_PATH, BattleStore, _tag_key, _untag_key
+from clash_predictor.data import players, population, seeds
+from clash_predictor.data.battle_store import STORE_PATH, BattleStore, _microseconds, _tag_key, _untag_key
 from clash_predictor.data.catalogue import load_snapshot, refresh_catalogue, utc_now
 from clash_predictor.data.collection_state import CrawlState, crawl_lock
 from clash_predictor.data.observations import SOURCE_SCHEMA, build_observation, legacy_deck
@@ -131,6 +131,7 @@ class BattleLogClient:
         self.requests = self.retries = self.answers = 0
         self.errors = Counter()
         self.player_outcomes = Counter()
+        self.fetch_problems = []
         self.measured = local()
 
     def measure(self, request):
@@ -249,12 +250,19 @@ class BattleLogClient:
                 break
         return outcome, None
 
-    def record_player(self, outcome):
+    def record_player(self, outcome, tag):
         with self.lock:
             if outcome != "cancelled" and not self.stopped.is_set() and self.remaining() != 0:
                 self.player_outcomes[outcome] += 1
+                if outcome not in HEALTHY_LOGS:
+                    self.fetch_problems.append((tag, outcome, utc_now()))
                 if outcome == "authentication_failed":
                     self.authentication_failed.set()
+
+    def take_fetch_problems(self):
+        with self.lock:
+            problems, self.fetch_problems = self.fetch_problems, []
+            return problems
 
     def stop(self):
         with self.lock:
@@ -275,7 +283,7 @@ def _fetch_logs(client, jobs, results):
             except Exception as error:
                 results.put((tag, error, None, None))
             else:
-                client.record_player(outcome)
+                client.record_player(outcome, tag)
                 results.put((tag, outcome, battles, counts))
 
 
@@ -473,6 +481,7 @@ class Frontier:
     def discover(self, tag, relevant, league=None):
         state = "relevant" if relevant else "other"
         key = _tag_key(tag)
+        self.db.execute("INSERT INTO players (tag) VALUES (?) ON CONFLICT(tag) DO NOTHING", (key,))
         self.position += 1
         self.db.execute(
             """INSERT INTO crawl_players (crawl_id, seq, tag, state, league)
@@ -500,7 +509,13 @@ class Frontier:
         row = self.db.execute(
             "SELECT state FROM crawl_players WHERE crawl_id = ? AND tag = ?", (self.id, _tag_key(tag))
         ).fetchone()
-        return row is not None and row[0] in {"pending", "probe", "done", "excluded", "failed", "invalid"}
+        return (row is not None and row[0] in {"pending", "probe", "done", "excluded", "failed", "invalid"}
+                or self.blocked(tag))
+
+    def blocked(self, tag):
+        return tag in EXCLUDED_TAGS or self.db.execute(
+            "SELECT 1 FROM players WHERE tag = ? AND fetch_problem = 'invalid'", (_tag_key(tag),)
+        ).fetchone() is not None
 
     def complete(self, tag, outcome, fetched_at):
         state = "done" if outcome in HEALTHY_LOGS else "failed"
@@ -513,11 +528,18 @@ class Frontier:
         )
 
     def pending(self):
-        return [_untag_key(tag) for tag, in self.db.execute(
+        tags = [_untag_key(tag) for tag, in self.db.execute(
             """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
                WHERE crawl_id = ? AND state = 'pending' ORDER BY seq""",
             (self.id,),
         )]
+        available = []
+        for tag in tags:
+            if self.blocked(tag):
+                self.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
+            else:
+                available.append(tag)
+        return available
 
     def count(self, *states):
         if not states:
@@ -558,15 +580,16 @@ class Frontier:
 
     def _lane_head(self, lane, states):
         for state in states:
-            row = self.db.execute(
-                # Left to itself, SQLite walks the primary key, which takes longer
-                # with every player the crawl has found.
-                """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
-                   WHERE crawl_id = ? AND state = ? AND league IS ? ORDER BY seq LIMIT 1""",
-                (self.id, state, lane),
-            ).fetchone()
-            if row:
-                return _untag_key(row[0])
+            while row := self.db.execute(
+                    # The primary key would scan more rows as the crawl grows.
+                    """SELECT tag FROM crawl_players INDEXED BY crawl_player_queue
+                       WHERE crawl_id = ? AND state = ? AND league IS ? ORDER BY seq LIMIT 1""",
+                    (self.id, state, lane),
+            ).fetchone():
+                tag = _untag_key(row[0])
+                if not self.blocked(tag):
+                    return tag
+                self.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
         return None
 
     def pop(self):
@@ -711,10 +734,15 @@ class SeedDiscovery:
             self.requests += 1
             self.checkpoint()
         tag = self.pending["tag"]
+        if self.frontier.blocked(tag):
+            self.frontier.move(tag, "excluded" if tag in EXCLUDED_TAGS else "invalid")
+            self.pending = None
+            self.checkpoint()
+            return None
         outcome, battles, counts = _probe_request(
             self.client, lambda session: self.client.fetch(tag, session, attempts=1)
         )
-        self.client.record_player(outcome)
+        self.client.record_player(outcome, tag)
         if (outcome == "cancelled" or self.client.remaining() == 0
                 or self.client.unavailable.is_set() and not self._give_up()
                 or outcome == "authentication_failed" and not diagnostic):
@@ -741,7 +769,9 @@ class CrawlProgress:
         self.coverage = population.PopulationCoverage(saved.get("coverage"))
         self.unlimited = self.work.max_bytes is not None and math.isinf(target)
         self.frontier_changes = {}
-        self.completed = {}
+        self.player_battles = []
+        self.completed = []
+        self.fetch_problems = []
         self.dry = saved.get("dry", 0)
         self.last_reseed = saved.get("last_reseed", 0)
         self.start_yield = saved.get("start_yield", {})
@@ -768,13 +798,24 @@ class CrawlProgress:
             self.frontier.move(tag, "probe")
         for tag, (relevant, league) in self.frontier_changes.items():
             self.frontier.discover(tag, relevant, league)
-        for tag, (outcome, time) in self.completed.items():
+        self.work.db.executemany(players.BATTLE_UPSERT, self.player_battles)
+        for tag, outcome, time in self.completed:
             self.frontier.complete(tag, outcome, time)
+
+        # A terminal API error can halt collection before the result reaches
+        # consume(). Preserve the problem without advancing that crawl's queue.
+        for tag, outcome, time in (*self.completed, *self.fetch_problems):
+            problem = None if outcome in HEALTHY_LOGS else "invalid" if outcome == "bad_tag" else "failed"
+            time = players.fetch_time(time)
+            self.work.db.execute(players.FETCH_UPSERT,
+                                 (_tag_key(tag), time if problem is None else None, problem, time))
 
     def flush(self, pending_probe):
         self.work.commit(lambda: self.apply_frontier(pending_probe))
         self.frontier_changes.clear()
+        self.player_battles.clear()
         self.completed.clear()
+        self.fetch_problems.clear()
 
     def record_log(self, result, outcome):
         if result["sightings"]:
@@ -788,6 +829,28 @@ class CrawlProgress:
             self.coverage.record(fields)
         return seen, new
 
+    def see_players(self, battle, identity):
+        if not isinstance(battle, dict):
+            return
+        try:
+            seen_at = _microseconds(population._timestamp(_battle_timestamp(battle.get("battleTime"))))
+        except ValueError:
+            seen_at = None
+        battle_type = battle.get("type")
+        mode = population.MODES.get(battle_type) if identity and isinstance(battle_type, str) else None
+        league = population._number(battle.get("leagueNumber"), 1)
+        arena = population._object(battle.get("arena")).get("name")
+        for side in ("team", "opponent"):
+            participants = battle.get(side)
+            if not isinstance(participants, list):
+                continue
+            for participant in participants:
+                tag = seeds.player_tag(participant.get("tag")) if isinstance(participant, dict) else None
+                if tag:
+                    self.player_battles.append(
+                        players.battle_facts(_tag_key(tag), participant, seen_at, mode, league, arena)
+                    )
+
     def consume(self, owner, outcome, battles, *, diagnostic=False):
         coverage = population.PopulationCoverage()
         collected_at = utc_now()
@@ -800,9 +863,11 @@ class CrawlProgress:
             try:
                 identity = _identity(battle)
             except ValueError:
+                self.see_players(battle, None)
                 if self.work.count < self.target:
                     self.rejected["malformed_battle"] += 1
                 continue
+            self.see_players(battle, identity)
             if identity is None:
                 if self.work.count < self.target:
                     self.rejected["battle_format"] += 1
@@ -856,7 +921,7 @@ class CrawlProgress:
             accepted += owner_new
         report = coverage.report()
         self.pool.record(owner, outcome, report, sample, eligible, latest_activity)
-        self.completed[owner] = (outcome, collected_at)
+        self.completed.append((owner, outcome, collected_at))
         return {"sample": sample, "eligible": eligible, "accepted": accepted,
                 "sightings": sightings, "selection_rejections": dict(rejection_counts),
                 "owner_coverage": report}
@@ -1059,6 +1124,8 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
             "player_outcomes": committed_outcomes, "catalogue": catalogue,
             "progress": progress.state(), "discovery": discovery.state() if discovery else {},
         }
+        if client:
+            progress.fetch_problems.extend(client.take_fetch_problems())
         progress.flush(discovery.pending if discovery else None)
         pool.changed.clear()
         unsaved, saved_at = 0, time.monotonic()
