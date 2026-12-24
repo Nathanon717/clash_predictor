@@ -66,7 +66,7 @@ Next: Phase 3
 - [Planning] Out of scope: the seed pool file (`data/raw/seed_pool.json`), which still supplies starting players for fresh tests and when the table has none that suit, including for arena and trophy crawls.
 - [Phase 1] The verified pre-migration backup is `E:/Backups and Storage/clash-battle-store-player-table-20261224/battles.sqlite3`. SHA-256 `258E335D51AF8F1B7AD44168BCAA5ADCC055BBEF2D07A868FA534393E40EDDF1` matched the checked C: snapshot. Keep this copy for the later cleanup.
 - [Phase 1] `--seed` crawls fetch only the given tags and the opponents found from them, so their queue stays in memory for that run and is never saved. They update the shared table and skip anyone fetched in the last 4 hours, except the tags given. This is the only crawl kind, besides fresh tests, that does not choose from the table.
-- [Phase 1] Another session works in this checkout and commits to `main`. Stage only your own files, never commit or revert its changes, and rerun the tests if it lands commits meanwhile. While `main` holds its unpushed commits, commit locally and do not push, and create no remote branches.
+- [Phase 1] Another session works in this checkout and commits to `main`. Stage only your own files, never commit or revert its changes, and rerun the tests if it lands commits meanwhile. Push `main` after committing, unless it holds that session's unpushed commits: then leave yours local. Create no branches.
 - [Phase 1] The backfill left its own bookkeeping tables in the live store, `player_backfill_progress` and `player_backfill_seen`. Remove them in Phase 3 together with the backfill and its checker.
 - [Phase 2] New crawls leave legacy player lists and checkpoints in place without adding to them. Use the store-wide lock in collection_state.py for the cleanup.
 
@@ -93,7 +93,7 @@ Next: Phase 3
 - 341 tests passed. The final live Ranked pair added 10,000 decks each, with 342 and 329 updated fetch timestamps respectively and zero overlap. An initial sandboxed attempt could not reach RoyaleAPI and was closed as interrupted by the next collector.
 - An unpaced 500,000-deck replay using same-league fixture logs for players selected from a C: copy averaged 8,748 decks/s. Its first and last 100,000 decks ran at 8,534 and 8,825 decks/s. The C: replay copies were deleted.
 
-### 3. The old per-crawl player data is gone
+### 3. The old per-crawl player data is gone [in progress]
 
 **Outcome:** `crawl_players` and crawl checkpoints no longer exist, and nothing reads them.
 

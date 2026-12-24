@@ -104,7 +104,7 @@ def close_abandoned_crawls(store, finished_at):
                   stats = json_set(stats, '$.status', 'interrupted', '$.accepted', new_decks,
                                    '$.new_decks', new_decks, '$.sightings', sightings,
                                    '$.known_decks', sightings - new_decks)
-           WHERE finished_at IS NULL AND name != 'ranked_20261224'
+           WHERE finished_at IS NULL
              AND json_type(settings, '$.fresh_test') IS NULL
              AND json_type(settings, '$.selection') IS NOT NULL""",
         (finished_at,),

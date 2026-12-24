@@ -71,8 +71,7 @@ _SCHEMA = (
         crawl_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
         settings TEXT NOT NULL, filters TEXT NOT NULL, stats TEXT NOT NULL,
         started_at TEXT, finished_at TEXT, status TEXT NOT NULL,
-        sightings INTEGER NOT NULL DEFAULT 0, new_decks INTEGER NOT NULL DEFAULT 0,
-        checkpoint TEXT
+        sightings INTEGER NOT NULL DEFAULT 0, new_decks INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE decks (
         deck_id INTEGER PRIMARY KEY, identity_time NOT NULL, owner NOT NULL,
@@ -85,12 +84,6 @@ _SCHEMA = (
         seq INTEGER NOT NULL, deck_id INTEGER NOT NULL REFERENCES decks,
         payload BLOB, PRIMARY KEY (crawl_id, seq), UNIQUE (crawl_id, deck_id)
     ) WITHOUT ROWID""",
-    """CREATE TABLE crawl_players (
-        crawl_id INTEGER NOT NULL REFERENCES crawls, seq INTEGER NOT NULL,
-        tag NOT NULL, state TEXT NOT NULL, league INTEGER, fetched_at TEXT,
-        PRIMARY KEY (crawl_id, seq), UNIQUE (crawl_id, tag)
-    ) WITHOUT ROWID""",
-    "CREATE INDEX crawl_player_queue ON crawl_players (crawl_id, state, league, seq)",
 )
 
 
@@ -503,13 +496,6 @@ class BattleStore:
             return last_deck_id, crawls
         finally:
             self._db.rollback()
-
-    def fetched_players(self, crawl_id):
-        """Return fetched player tags in the crawl's original queue order."""
-        return [_untag_key(tag) for tag, in self._db.execute(
-            "SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = 'done' ORDER BY seq",
-            (crawl_id,),
-        )]
 
     def iter_observations(self, crawl_id=None, *, batch_size=1000, through=None):
         """Stream a fixed prefix in insertion or crawl sighting order.

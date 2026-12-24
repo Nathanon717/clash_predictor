@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from clash_predictor.data.battle_store import BattleStore
+from experiments.fetched_players import fetched_players
 
 LADDER = "PvP"
 PROFILE_FIELDS = ("battleCount", "starPoints", "expLevel", "expPoints", "totalExpPoints",
@@ -61,9 +62,9 @@ def extract(name, out):
     with BattleStore(readonly=True) as store:
         _, crawls = store.export_limits((name,))
         crawl_id, through = crawls[name]
-        fetched = store.fetched_players(crawl_id)
+        fetched = fetched_players(name)
         if not fetched:
-            raise ValueError(f"{name} has no fetched players in the store")
+            raise ValueError(f"{name} has no archived fetched players")
         with open(out, "w") as f:
             f.write(json.dumps({"source": name, "fetched": fetched}) + "\n")
             for n, row in enumerate(rows(store.iter_observations(crawl_id, through=through))):

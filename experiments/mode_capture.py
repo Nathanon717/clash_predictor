@@ -13,16 +13,13 @@ from threading import local
 
 import requests
 
-from clash_predictor.data.battle_store import BattleStore
 from clash_predictor.data.collection import BattleLogClient, get_api_key
 from clash_predictor.vocab import variant_token
+from experiments.fetched_players import fetched_players
 
 
 def source_players():
-    name = "broad_20261216"
-    with BattleStore(readonly=True) as store:
-        _, crawls = store.export_limits((name,))
-        return store.fetched_players(crawls[name][0])
+    return fetched_players("broad_20261216")
 
 
 def main(follow):
@@ -30,7 +27,7 @@ def main(follow):
     folder.mkdir(parents=True, exist_ok=True)
     players = source_players()
     if not players:
-        raise ValueError("broad_20261216 has no fetched players in the store")
+        raise ValueError("broad_20261216 has no archived fetched players")
     random.Random(42).shuffle(players)
     suffix = "_follow" if follow else ""
     visited = set()

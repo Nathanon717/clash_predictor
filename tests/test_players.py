@@ -1,9 +1,8 @@
-import gzip
 import json
 import subprocess
 import sys
 
-from clash_predictor.data import collection, player_backfill, player_backfill_check, population, seeds
+from clash_predictor.data import collection, population, seeds
 from clash_predictor.data.battle_store import BattleStore, _tag_key
 from clash_predictor.data.collection_state import CrawlState
 
@@ -137,57 +136,3 @@ def test_player_lookup_matches_all_unicode_names_with_utf8_output(tmp_path):
     output = subprocess.check_output(command).decode("utf-8")
     assert "Дракон" in output
     assert [json.loads(line)["tag"] for line in output.splitlines()] == ["#02", "#08"]
-
-
-def test_backfill_imported_sightings_queue_archive_and_rerun(tmp_path, capsys):
-    path = tmp_path / "store"
-    legacy = tmp_path / "archive.tsv.gz"
-    with gzip.open(legacy, "wt", encoding="utf-8") as archive:
-        archive.write("crawl\tseq\ttag\tstate\tleague\nold\t1\t#29\tother\t5\n")
-    with BattleStore(path) as store:
-        crawl = store.create_crawl("imported", finished_at="2026-12-24T00:00:00Z")
-        store.add(crawl, {
-            "id": "#02_20261220T123456.000Z", "battle_time": "2026-12-20T12:34:56.000Z",
-            "player": {"tag": "#02", "name": "Echo"}, "opponent": {"tag": "#08", "name": "Other"},
-            "battle_type": "pathOfLegend", "league_number": 3,
-            "collected_at": "2026-12-21T00:00:00Z", "log": {"size": 1},
-        })
-        store.add(crawl, {
-            "id": "#02_20261220T123457.000Z", "battle_time": "2026-12-20T12:34:57.000Z",
-            "player": {"tag": "#02", "startingTrophies": 3740},
-            "opponent": {"tag": "#08", "startingTrophies": 3801},
-            "battle_type": "PvP", "arena": {"name": "Test Arena"},
-        })
-        store._db.executemany("INSERT INTO crawl_players VALUES (?, ?, ?, ?, ?, ?)", [
-            (crawl, 1, _tag_key("#08"), "done", 7, None),
-            (crawl, 2, _tag_key("#09"), "done", 6, None),
-            (crawl, 3, _tag_key("#22"), "failed", None, None),
-            (crawl, 4, _tag_key("#02"), "done", 7, "2026-12-23T00:00:00Z"),
-        ])
-        store._db.execute("DROP TABLE players")
-    with BattleStore(path, readonly=True) as store:
-        assert not store.has_player_table()
-
-    player_backfill.backfill(path, legacy, 1, sample=1)
-    with BattleStore(path) as store:
-        # A previous build finished these ranges before it tracked Trophy Road facts.
-        store._db.execute("DELETE FROM player_backfill_progress WHERE stage = 'ladder'")
-        for field in ("trophies", "trophies_at", "arena", "arena_at"):
-            store._db.execute(f"ALTER TABLE players DROP COLUMN {field}")
-    player_backfill.backfill(path, legacy, 1)
-    with BattleStore(path, readonly=True) as store:
-        assert store._db.execute("PRAGMA user_version").fetchone() == (1,)
-        assert _player(store, "#02")["league"] == 3
-        assert _player(store, "#02")["last_fetched_at"].startswith("2026-12-23")
-        assert _player(store, "#08")["last_fetched_at"].startswith("2026-12-21")
-        assert _player(store, "#09")["last_fetched_at"].startswith("2026-12-24")
-        assert _player(store, "#22")["fetch_problem"] == "failed"
-        assert _player(store, "#29")["league"] == 5
-        assert _player(store, "#02")["trophies"] == 3740
-        assert _player(store, "#08")["trophies"] == 3801
-        assert _player(store, "#08")["arena"] == "Test Arena"
-
-    player_backfill.backfill(path, legacy, 1)
-    assert capsys.readouterr().out.endswith("SQLite changes: 0\n")
-    player_backfill_check.verify(path, legacy, 1)
-    assert "Verified 5 distinct players, 5 sampled rows" in capsys.readouterr().out

@@ -1141,7 +1141,6 @@ runpy.run_path("collect.py", run_name="__main__")
     assert process.returncode == 79, process.stderr
     assert not path.exists()
     with BattleStore(tmp_path / "battles.sqlite3") as store:
-        store.create_crawl("ranked_20261224", settings={"selection": {}})
         store.create_crawl("test-ongoing", settings={"selection": {}, "fresh_test": {}})
     install, calls = api
     install({"#BBB": Response(payload=[battle("#DDD")])})
@@ -1151,15 +1150,13 @@ runpy.run_path("collect.py", run_name="__main__")
     assert [row["id"] for row in crawl_rows(path)] == [f"#BBB_{STAMP}"]
     assert [row["id"] for row in crawl_rows(path.with_name(successor["crawl"]))] == [f"#DDD_{STAMP}"]
     with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
-        status, finished, checkpoint, new_decks = store._db.execute(
-            "SELECT status, finished_at, checkpoint, new_decks FROM crawls WHERE name = ?", (path.name,),
+        status, finished, new_decks = store._db.execute(
+            "SELECT status, finished_at, new_decks FROM crawls WHERE name = ?", (path.name,),
         ).fetchone()
-        assert status == "interrupted" and finished and checkpoint is None and new_decks == 1
-        assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
-        protected = store._db.execute(
-            "SELECT name, finished_at FROM crawls WHERE name IN ('ranked_20261224', 'test-ongoing') ORDER BY name"
-        ).fetchall()
-        assert protected == [("ranked_20261224", None), ("test-ongoing", None)]
+        assert status == "interrupted" and finished and new_decks == 1
+        assert store._db.execute(
+            "SELECT finished_at FROM crawls WHERE name = 'test-ongoing'"
+        ).fetchone() == (None,)
 
 
 def test_interrupt_keeps_finished_logs_of_an_open_batch(cli, api, monkeypatch, tmp_path):
@@ -1311,7 +1308,6 @@ def test_store_size_limit_closes_crawl_at_commit(cli, api, tmp_path, monkeypatch
     assert next_crawl["new_decks"] == 1
     assert [tag for tag, _, _ in calls] == ["#AAA", "#BBB"]
     with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
-        assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
         assert store._db.execute("SELECT count(*) FROM crawls WHERE finished_at IS NOT NULL").fetchone() == (2,)
 
 
@@ -1381,7 +1377,6 @@ def test_unlimited_crawl_preserves_large_queue_during_outage(cli, api, tmp_path,
         nonlocal waits
         assert seconds == collection.RETRY_WAIT_S
         with BattleStore(tmp_path / "battles.sqlite3", readonly=True) as store:
-            assert store._db.execute("SELECT count(*) FROM crawl_players").fetchone() == (0,)
             assert store._db.execute("SELECT count(*) FROM players WHERE mode = 'ranked'").fetchone() == (
                 len(players),
             )

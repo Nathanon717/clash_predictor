@@ -55,6 +55,20 @@ saved in `data/raw/legacy_queued_players_20261224.tsv.gz`, with a copy beside
 the backup. Keep both copies. The archive has 5,763,354 queue entries covering
 3,624,618 distinct players.
 
+The historical fetched-player lists are in
+`data/raw/legacy_fetched_players_20261224.jsonl.gz`. A second copy sits beside
+`E:/Backups and Storage/clash-battle-store-player-table-20261224/battles.sqlite3`.
+Both copies were checked against all 1,101,439 fetched entries before the
+per-crawl queues were removed. Each JSON line contains the crawl name, original
+queue sequence, player tag, and recorded fetch time. A null fetch time means the
+legacy queue did not record one. The bot study and mode capture read this archive
+in queue order to reproduce their historical player samples.
+
+The interrupted `ranked_20261224` record now has a finish time taken from its
+last recorded fetch. Its stats retain the request counters, player outcomes,
+population coverage, and elapsed time. The cleanup preserved the deck,
+sighting, and crawl counts and left freed pages available for SQLite to reuse.
+
 `data/` measured 65,435,312,289 bytes before deletion. Subtracting the approved
 deletions leaves 7,782,617,530 bytes before intervening growth. The later
 measurement counted 14,307,372,976 bytes in accessible files while Ranked
