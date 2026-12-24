@@ -59,7 +59,7 @@ class Corpus:
             for i, row in enumerate(rows):
                 digest.update(canonical_source_line(row))
                 self.counts["input"] += 1
-                tag, when = player_time(row)
+                tag, when = player_time(row) if isinstance(row, dict) else (None, None)
                 if when is not None and (self.newest_battle_time is None or when > self.newest_battle_time):
                     self.newest_battle_time = when
                 if not is_deck_record(row):
