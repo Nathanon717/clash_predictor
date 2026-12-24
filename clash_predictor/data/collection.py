@@ -530,8 +530,14 @@ class Frontier:
             (self.id, *states),
         ).fetchone()[0]
 
-    def recycle(self, before):
+    def recycle(self, before, *, all_failed=False):
         with self.work.store._write():
+            if all_failed:
+                self.db.execute(
+                    "UPDATE crawl_players SET state = 'relevant' WHERE crawl_id = ? AND state = 'failed'",
+                    (self.id,),
+                )
+                return
             if before is None:
                 tags = self.db.execute(
                     "SELECT tag FROM crawl_players WHERE crawl_id = ? AND state = 'failed' LIMIT 100",
@@ -744,7 +750,7 @@ class CrawlProgress:
                 "startup_done": self.startup_done}
 
     def stopped(self):
-        return (self.work.limited or self.work.accepted >= self.target
+        return (self.work.limited or self.work.count >= self.target
                 or self.automatic and not self.unlimited and self.dry >= DRY_LIMIT)
 
     def discover(self, tag, relevant, league):
@@ -790,11 +796,11 @@ class CrawlProgress:
             try:
                 identity = _identity(battle)
             except ValueError:
-                if self.work.accepted < self.target:
+                if self.work.count < self.target:
                     self.rejected["malformed_battle"] += 1
                 continue
             if identity is None:
-                if self.work.accepted < self.target:
+                if self.work.count < self.target:
                     self.rejected["battle_format"] += 1
                 try:
                     latest_activity = max(latest_activity, _battle_timestamp(battle.get("battleTime")))
@@ -810,7 +816,7 @@ class CrawlProgress:
             })
             coverage.record(own_fields)
             sample += 1
-            full = self.work.accepted >= self.target
+            full = self.work.count >= self.target
             if not full and not diagnostic and self.expand:
                 self.discover(tag, not self.automatic, own_fields.battle_league)
             try:
@@ -855,7 +861,7 @@ class CrawlProgress:
         """Apply the population filters to the log owner's perspective too."""
         sightings, accepted = 0, 0
         for battle in battles or ():
-            if self.work.accepted >= self.target:
+            if self.work.count >= self.target:
                 break
             try:
                 identity = _identity(battle)
@@ -934,7 +940,7 @@ class CrawlProgress:
                 checkpoint(flush_pending=True, timed=timed)
 
         manual_starts = set() if self.automatic else set(starting_tags)
-        initial = self.work.accepted
+        initial = self.work.count
         printed_at = started
         next_progress = (initial // print_every + 1) * print_every if print_every else 0
         try:
@@ -949,16 +955,16 @@ class CrawlProgress:
                     self.record_log(result, outcome)
                     checkpoint(counts, outcome, batch=not self.stopped())
                     between_logs = True
-                    if (print_every and self.work.accepted >= next_progress
+                    if (print_every and self.work.count >= next_progress
                             and time.monotonic() - printed_at >= PROGRESS_INTERVAL_S):
                         printed_at = time.monotonic()
                         elapsed = max(time.monotonic() - started, 0.001)
                         print(f"{self.work.accepted:,} new decks, "
                               f"{self.work.sightings - self.work.saved:,} known, "
-                              f"{(self.work.accepted - initial) / elapsed:,.1f}/s, "
+                              f"{(self.work.count - initial) / elapsed:,.1f}/s, "
                               f"{len(self.frontier):,} queued, "
                               f"{client.concurrency.limit} parallel", file=sys.stderr, flush=True)
-                        next_progress = (self.work.accepted // print_every + 1) * print_every
+                        next_progress = (self.work.count // print_every + 1) * print_every
                     if self.stopped():
                         break
         except KeyboardInterrupt:
@@ -982,7 +988,7 @@ def crawl(seed, target, arena=None, max_workers=8, max_time=None, print_every=50
 
 
 def _crawl(work, seed, target, max_workers, max_time, print_every, selection, diagnostic=False,
-           leaderboard=None):
+           leaderboard=None, retry_exhausted=False):
     started = time.monotonic()
     deadline = None if max_time is None else started + max_time
     supplied = [seed] if isinstance(seed, str) else list(seed or ())
@@ -1005,7 +1011,13 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
         frontier.reserve = pool.reserve
         frontier.lanes.update(pool.leagues())
     if saved and not work.limited:
-        frontier.recycle(None)
+        frontier.recycle(None, all_failed=work.count_sightings)
+        if retry_exhausted:
+            frontier.recycle(utc_now())
+            saved.get("progress", {}).update(dry=0, last_reseed=0)
+            discovery_state = saved.get("discovery")
+            if discovery_state is not None and not discovery_state.get("pending"):
+                discovery_state.update(requests=0, leaderboards=[], probes=[])
     progress = CrawlProgress(selection, pool, frontier, target, automatic, saved.get("progress", {}),
                              expand=not fixed)
     client = discovery = snapshot = None
@@ -1054,7 +1066,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
     elif None in tags:
         player_outcomes["bad_tag"] += 1
         status = "api_failure"
-    elif target > work.accepted:
+    elif target > work.count:
         try:
             key = get_api_key()
             if not key:
@@ -1088,7 +1100,7 @@ def _crawl(work, seed, target, max_workers, max_time, print_every, selection, di
                 status = "size_limit"
             elif client.authentication_failed.is_set() or client.unavailable.is_set():
                 status = "api_failure"
-            elif work.accepted == target or (diagnostic and any(
+            elif work.count == target or (diagnostic and any(
                 probe["eligible"] for probe in discovery.probes
             )):
                 status = "target_reached"
@@ -1301,7 +1313,7 @@ def _start_options(args, selection):
     }
 
 
-def _crawl_named(work, config, selection):
+def _crawl_named(work, config, selection, *, retry_exhausted=False):
     target = math.inf if config["target"] is None else config["target"]
     leaderboard = config["leaderboard"]
     while True:
@@ -1325,7 +1337,8 @@ def _crawl_named(work, config, selection):
             work.db.execute("UPDATE crawls SET settings = ? WHERE crawl_id = ?",
                             (json.dumps(config), work.id))
         stats, _ = _crawl(work, config["seed"], target, config["workers"], config["max_time"],
-                          500, selection, leaderboard=(leaderboard or {}).get("tags"))
+                          500, selection, leaderboard=(leaderboard or {}).get("tags"),
+                          retry_exhausted=retry_exhausted)
         if not math.isinf(target) or stats["status"] == "size_limit":
             return stats
         # A fresh client clears its authentication and transport state. Sleep
@@ -1374,6 +1387,8 @@ def run(args, *, store_path=None):
                     raise ValueError(f"unknown crawl: {name}")
                 crawl_id, settings, finished_at = row
                 config = json.loads(settings)
+                if "fresh_test" in config:
+                    raise ValueError("resume this crawl with exp.py fresh-test --resume")
                 if config.get("source_schema") != SOURCE_SCHEMA or "selection" not in config:
                     raise ValueError("crawl has no compatible saved collection settings")
                 if finished_at is not None:

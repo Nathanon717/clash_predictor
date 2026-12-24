@@ -405,6 +405,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", help="write full JSON to a new file and print only the summary")
     sp.set_defaults(func=cmd_benchmark)
 
+    sp = sub.add_parser("fresh-test", help="Crawl fresh battles and compare predictors on the sightings")
+    from clash_predictor.experiments.fresh_test import add_arguments as fresh_test_arguments
+    fresh_test_arguments(sp)
+
     sp = sub.add_parser("history", help="index local historical evidence separately from research runs")
     sp.add_argument("--kind", choices=("notebook", "legacy", "csv", "web", "wandb", "notes"))
     sp.add_argument("--search", help="case-insensitive substring in indexed evidence")

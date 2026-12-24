@@ -29,11 +29,12 @@ def crawl_lock(store_path, name):
 class CrawlState:
     """A named crawl's checkpoint and uncommitted sightings."""
 
-    def __init__(self, store, crawl_id, max_bytes=None):
+    def __init__(self, store, crawl_id, max_bytes=None, *, count_sightings=False):
         self.store = store
         self.db = store._db
         self.id = crawl_id
         self.max_bytes = max_bytes
+        self.count_sightings = count_sightings
         self.limited = False
         progress, self.saved, self.sightings = self.db.execute(
             "SELECT checkpoint, new_decks, sightings FROM crawls WHERE crawl_id = ?", (crawl_id,)
@@ -42,6 +43,10 @@ class CrawlState:
         self.accepted = self.saved
         self.pending = {}
         self.check_size()
+
+    @property
+    def count(self):
+        return self.sightings + len(self.pending) if self.count_sightings else self.accepted
 
     def check_size(self):
         if self.max_bytes is not None:

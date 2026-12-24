@@ -50,6 +50,7 @@ class Corpus:
 
     def __init__(self, rows, meta=None):
         self.meta = meta or {}
+        self.newest_battle_time = None
         self.counts = Counter()
         digest = hashlib.sha256()
         names, types, arenas = {}, {}, {}
@@ -58,6 +59,9 @@ class Corpus:
             for i, row in enumerate(rows):
                 digest.update(canonical_source_line(row))
                 self.counts["input"] += 1
+                tag, when = player_time(row)
+                if when is not None and (self.newest_battle_time is None or when > self.newest_battle_time):
+                    self.newest_battle_time = when
                 if not is_deck_record(row):
                     self.counts["invalid"] += 1
                     continue
@@ -68,7 +72,6 @@ class Corpus:
                 else:
                     self.counts["missing_id"] += 1
                     key = _key(f"row:{i}")
-                tag, when = player_time(row)
                 if when is None:
                     self.counts["missing_player_time"] += 1
                 tokens = [names.setdefault(c, len(names)) for c in (*row["cards"], row["tower_troop"])]
@@ -299,6 +302,7 @@ def export_training(source, train, manifest, output, *, vocabulary=None):
     from clash_predictor.data.preparation import TrainingStage
 
     ordinals = train.corpus.data["ordinal"][train.indices]
+    newest = _utc(train.corpus.data["time"][train.indices].max(initial=_MISSING))
 
     def selected():
         digest = hashlib.sha256()
@@ -320,5 +324,5 @@ def export_training(source, train, manifest, output, *, vocabulary=None):
     with closing(sqlite3.connect("")) as db:
         stage = TrainingStage(db, deduplicate=False)
         stage.add(selected())
-        meta.update(partition=manifest, subset="train", **stage.metadata())
+        meta.update(partition=manifest, subset="train", newest_battle_time=newest, **stage.metadata())
         save_dataset(stage.rows(), output, meta=meta, replace=False)

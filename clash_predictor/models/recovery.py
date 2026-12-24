@@ -60,9 +60,13 @@ class Recovery:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             return
         saved = read_weights(self.path)
+        previous_config = saved.get("config") if isinstance(saved, dict) else None
+        expected = self.config
+        if isinstance(previous_config, dict) and "newest_battle_time" not in previous_config:
+            expected = {key: value for key, value in expected.items() if key != "newest_battle_time"}
         if (not isinstance(saved, dict) or saved.get("format") != 1
                 or saved.get("stage") not in ("pretraining", "main")
-                or saved.get("config") != self.config):
+                or previous_config != expected):
             raise ValueError("training state differs from data, configuration or runtime")
         try:
             if saved.get("signature") != _signature(saved):

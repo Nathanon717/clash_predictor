@@ -109,7 +109,7 @@ Next: Phase 5
 - The profile led to reuse of compressed sighting metadata and parsed battle timestamps. One 32 MiB SQLite cache trial reached 6,924 decks/s. The reported final results use the default cache.
 - Temporary store copies and the replay worktree were removed. The indefinite Ranked crawl remains for the orchestrator after the plan is complete.
 
-### 5. A test crawls its own data
+### 5. A test crawls its own data [in progress]
 
 **Outcome:** A test is defined by crawl settings and a size. Running it crawls, scores every given model on the same decks, and logs the result.
 

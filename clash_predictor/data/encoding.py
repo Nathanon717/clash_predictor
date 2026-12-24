@@ -318,6 +318,9 @@ def training_inputs(decks, validation, evo_mode, vocabulary, val_frac, seed, *, 
     val = PackedDecks(validation, evo_mode, vocabulary)
     counts = {"n_train_decks": train.n_input, "n_train_scored_decks": len(train.rows),
               "n_validation_decks": val.n_input, "n_validation_scored_decks": len(val.rows)}
+    newest = max((view.corpus.newest_battle_time for view in (decks, validation)
+                  if view.corpus.newest_battle_time is not None), default=None)
+    counts["newest_battle_time"] = newest.isoformat().replace("+00:00", "Z") if newest else None
     counts["train_unsupported_tokens"] = sorted(train.unsupported)
     counts["validation_unsupported_tokens"] = sorted(val.unsupported)
     counts["train_target_ids"] = train.target_ids

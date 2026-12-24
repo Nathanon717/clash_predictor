@@ -1532,3 +1532,124 @@ def test_unlimited_crawl_gives_up_on_a_seed_that_always_fails(cli, api, tmp_path
     assert code == 0 and stats["status"] == "size_limit"
     assert stats["new_decks"] == 1
     assert "#BAD" in [tag for tag, _, _ in calls]
+
+@pytest.fixture
+def fresh_test(tmp_path, monkeypatch):
+    from clash_predictor.experiments import fresh_test
+
+    monkeypatch.setattr(fresh_test, "JOURNAL", tmp_path / "events.jsonl")
+    monkeypatch.setattr(fresh_test, "_revision", lambda: "test-revision")
+    return fresh_test
+
+
+def fresh_events(fresh_test):
+    return [json.loads(line) for line in fresh_test.JOURNAL.read_text().splitlines()]
+
+
+def test_fresh_comparison_uses_latest_cutoff_and_known_sightings(fresh_test, api, tmp_path):
+    import numpy as np
+    from clash_predictor.models import train_torch
+
+    pool = tmp_path / "pool.gz"
+    dataset.save_dataset([dict(id="#AAA_20261215T000000.000Z", cards=CARDS, tower_troop=TOWER)], pool,
+                         meta={"newest_battle_time": "2026-12-15T00:00:00Z"})
+    # The model views omit the newest row, as when a test fold is held out.
+    from clash_predictor.data.splitting import Corpus, DeckView
+    corpus = Corpus([dict(id=f"#AAA_20261215T00000{s}.000Z", cards=CARDS, tower_troop=TOWER)
+                     for s in range(3)])
+    model = train_torch(DeckView(corpus, np.array([0])), validation_decks=DeckView(corpus, np.array([1])),
+                        embed_dim=4, hidden=[8], max_epochs=1, batch=8, device="cpu", log=lambda *args: None)
+    checkpoint = tmp_path / "model.pt"
+    model.save(checkpoint)
+    assert model.meta["newest_battle_time"] == "2026-12-15T00:00:02Z"
+
+    before = battle("#BBB", "20261215T000001.000Z")
+    equal = battle("#CCC", "20261215T000002.000Z")
+    newer = battle("#DDD", "20261215T000002.001Z")
+    ranked = dict(battle("#EEE", "20261215T000003.000Z"), type="pathOfLegend")
+    install, _ = api
+    install({"#AAA": Response(payload=[before, equal, newer, ranked])})
+    store_path = tmp_path / "battles.sqlite3"
+    known = build_observation(newer, "#DDD_20261215T000002.001Z", "#DDD", "#AAA",
+                              "2026-12-15T00:00:02.001Z", "2026-12-15T00:00:04Z")
+    with BattleStore(store_path) as store:
+        store.add(store.create_crawl("earlier"), known)
+    test = fresh_test.FreshTest(("ladder", "ranked"), 2, "comparison", seeds=("#AAA",), workers=1)
+    result = fresh_test.evaluate([
+        fresh_test.Contender("hybrid", checkpoint=checkpoint, pool=pool),
+        fresh_test.Contender("pool", pool=pool),
+        fresh_test.Contender("net", checkpoint=checkpoint),
+    ], test, baseline="pool", store_path=store_path)
+
+    assert result["status"] == "completed"
+    assert result["known_decks"] == 1
+    assert result["overall"]["decks"] == 2
+    assert result["overall"]["scores"]["pool"]["mean_recall"] == 1
+    assert result["overall"]["comparisons"]["hybrid"]["delta"] == 0
+    assert {mode: report["decks"] for mode, report in result["by_mode"].items()} == {"ranked": 1, "ladder": 1}
+    with BattleStore(store_path, readonly=True) as store:
+        _, limits = store.export_limits(["test-comparison"])
+        assert [row.observation["id"] for row in store.iter_observations(limits["test-comparison"][0])] == [
+            "#DDD_20261215T000002.001Z", "#EEE_20261215T000003.000Z"]
+    events = fresh_events(fresh_test)
+    assert [event["status"] for event in events] == ["started", "completed"]
+    assert events[0]["cutoff"] == "2026-12-15T00:00:02Z"
+    assert events[0]["contenders"][0]["checkpoint"]["sha256"]
+    assert "#" not in fresh_test.JOURNAL.read_text()
+
+
+def test_fresh_missing_cutoff_is_logged_without_crawling(fresh_test, api, tmp_path):
+    pool = tmp_path / "unknown.gz"
+    dataset.save_dataset([dict(cards=CARDS, tower_troop=TOWER)], pool)
+    _, calls = api
+    arms = [fresh_test.Contender(name, pool=pool) for name in ("a", "b")]
+    store = tmp_path / "battles.sqlite3"
+    with pytest.raises(ValueError, match="no source cutoff"):
+        fresh_test.evaluate(arms, fresh_test.FreshTest(("ladder",), 1), baseline="b", store_path=store)
+    assert [event["status"] for event in fresh_events(fresh_test)] == ["started", "failed"]
+    assert not calls and not store.exists()
+
+
+@pytest.mark.parametrize("failure", ["interrupt", "api", "exhausted"])
+def test_fresh_short_or_interrupted_crawl_resumes_same_sightings(
+    fresh_test, api, tmp_path, monkeypatch, failure,
+):
+    pool = tmp_path / "pool.gz"
+    dataset.save_dataset([dict(id="#AAA_20261214T000000.000Z", cards=CARDS, tower_troop=TOWER)], pool)
+    arms = [fresh_test.Contender(name, pool=pool) for name in ("a", "b")]
+    test = fresh_test.FreshTest(("ladder",), 2, "resume", seeds=("#AAA",), workers=1)
+    store_path = tmp_path / "battles.sqlite3"
+    install, calls = api
+    first = battle("#BBB")
+    second = battle("#CCC", "20261215T000001.000Z")
+    consume = collection.CrawlProgress.consume
+
+    def stop_after_first(self, owner, *args, **kwargs):
+        if owner == "#BBB":
+            raise KeyboardInterrupt
+        return consume(self, owner, *args, **kwargs)
+
+    outcome = Response(status=403) if failure == "api" else Response(payload=[])
+    install({"#AAA": Response(payload=[first]), "#BBB": outcome})
+    options = dict(baseline="b", store_path=store_path)
+    if failure == "interrupt":
+        monkeypatch.setattr(collection.CrawlProgress, "consume", stop_after_first)
+        with pytest.raises(KeyboardInterrupt):
+            fresh_test.evaluate(arms, test, **options)
+        monkeypatch.setattr(collection.CrawlProgress, "consume", consume)
+    else:
+        short = fresh_test.evaluate(arms, test, **options)
+        assert short["status"] == "short"
+        assert short["crawl_status"] == {"api": "api_failure", "exhausted": "exhausted"}[failure]
+        assert "overall" not in short
+    assert fresh_events(fresh_test)[-1]["sightings"] == 1
+    calls.clear()
+    install({"#AAA": Response(payload=[first, second]), "#BBB": Response(payload=[second])})
+    report = fresh_test.evaluate(arms, test, resume=True, **options)
+    assert report["status"] == "completed" and report["sightings"] == 2
+    assert report["known_decks"] == 0
+    assert failure == "exhausted" or calls[0][0] == "#BBB"
+    with BattleStore(store_path, readonly=True) as store:
+        _, limits = store.export_limits(["test-resume"])
+        assert limits["test-resume"][1] == 2
+        assert store.deck_count == 2

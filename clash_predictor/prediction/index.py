@@ -14,9 +14,10 @@ from .inference import retrieval_unknown
 class RetrievalIndex:
     """Keep row multiplicity. Packed rows must already be replay-free and immutable."""
 
-    def __init__(self, train):
+    def __init__(self, train, *, dataset_meta=None):
         self.vocabulary = train.vocabulary
         self.mode = train.evo_mode
+        self.dataset_meta = dataset_meta or {}
         self.rows = train.rows
         self.size = train.size
         n = len(self.rows)
@@ -46,7 +47,7 @@ class RetrievalIndex:
 
         with open_pool(path) as (meta, rows, vocabulary, mode):
             packed = PackedDecks(_pool(rows, meta), mode, vocabulary, allow_empty=True)
-        return cls(packed)
+        return cls(packed, dataset_meta=meta)
 
     def query(self, cards, tower, *, exact_tower=False):
         """Named query on the packed training index. Return support and all inclusion scores."""
