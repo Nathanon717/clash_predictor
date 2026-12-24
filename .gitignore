@@ -34,3 +34,6 @@ experiments/historical/
 htmlcov/
 .env.*
 !.env.example
+/data/datasets/battles.sqlite3
+/data/datasets/battles.sqlite3-wal
+/data/datasets/battles.sqlite3-shm

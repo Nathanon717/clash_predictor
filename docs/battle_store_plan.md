@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 1
+Next: Phase 2
 
 ## Global context
 
@@ -61,6 +61,8 @@ Next: Phase 1
 - [Planning] Any command that may outlast the session must be resumable, log to a git-ignored file and run detached. A process started with `Start-Process` was once killed with its agent session; `Invoke-CimMethod Win32_Process Create` starts one that survives. If a session ends before the command does, the handoff names the log, the process ID and the resume command.
 - [Planning] User ruling, 24 December 2026: once the plan is done, an indefinite Ranked crawl starts, and only the store passing 50 GB in total stops it. Phase 4 builds what it needs. Starting it is not part of any phase.
 
+- [Phase 1] Unscoped store reads return immutable deck data. Reconstruct a crawl through its first sightings in sequence to recover its original `collected_at` and `log` fields.
+
 ## Phases
 
 > Tag a phase `[in progress]` when you start it, `[done]` when its Verify
@@ -71,21 +73,11 @@ Next: Phase 1
 > Verify passes: load the `phase-done` skill.
 > A future phase that turns out wrong is edited only with the user's approval.
 
-### 1. A store module saves and returns decks compactly
+### 1. A store module saves and returns decks compactly [done]
 
-**Outcome:** A new module under `clash_predictor/data/` owns the store: it creates it, adds decks, records sightings and streams observations back. Nothing uses it yet.
-
-**Steps:**
-1. Design the schema around four things: decks (unique per player and battle time), sightings, crawls (unique name, settings, filters, dates, stats, status), and per-crawl working state (player queue, checkpoint). The fields that exports filter on (battle time, mode, battle type, arena, trophies, and both the owner's and the battle's league, since the league filter falls back from one to the other) are real columns.
-2. Move static card details (name, icon URLs, rarity, elixir, maximum levels) into a table stored once per distinct version, if measurement shows it beats dictionary compression alone. Compare both on real rows and keep the simpler one unless the gain is clear.
-3. Adding a deck is one operation that saves it if new, records the sighting if it is this crawl's first, and says which happened.
-4. Let two crawls and a reader use the store at once: WAL, a busy timeout, and write transactions that open only to write a finished batch. Compressing, fetching and waiting happen outside them.
-5. Add a backup command that makes a consistent copy to a given path while the store is in use.
-6. Add the store and its `-wal` and `-shm` files to `.gitignore`, which does not cover them today.
-
-**Verify:** `python -m pytest` passes, with tests for exact round trips (missing, null and unknown fields included), a deck seen by two crawls, the same battle from both players' logs, a deck met twice in one crawl, two concurrent writers that both keep progressing, and a backup taken during writes. On all seven `league_timing_L*` raw files, imported into a temporary store, every observation reads back equal and the store averages at most 600 bytes per deck, indexes included.
-
-**Implementer notes:** `clash_predictor/data/observations.py:build_observation` defines the observation; raw rows from before 18 December evening lack the player `name` and `clan` keys, and those before 20 December lack `log`. `collected_at` and `log` describe the sighting, not the battle, so they belong there. Any compression dictionary must live in the store with a version, because old rows need it forever. In the old states `seen` holds each 35-character ID twice (table and index); integer keys for tag and time avoid that, but tags that do not fit the encoding must still work. The store will reach about 100 million decks: putting time before player in the unique key keeps new entries close together on disk, and totals should be kept as counters, not `count(*)`. `sqlite3`'s stepwise backup starts over whenever another process commits, so copy in one step. Open the old states read-only.
+- `clash_predictor/data/battle_store.py` provides `BattleStore` and `python -m clash_predictor.data.battle_store backup DESTINATION`. The collector and existing data have yet to be migrated.
+- A 3,500-row sample favored versioned card details plus a compression dictionary (173 versus 596 compressed payload bytes per deck). The full seven-file check read back 70,000 exact observations, at 567.06 bytes per deck including indexes. The suite passed 332 tests.
+- A competing journal-mode change can bypass SQLite's busy handler during first open. The store retries this startup race within the configured timeout.
 
 ### 2. All existing data is in the store
 
