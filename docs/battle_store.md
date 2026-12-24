@@ -31,7 +31,8 @@ is no longer running.
 python collect.py --resume ranked_20261224 --max-store-gb 50
 ```
 
-The limit is 50 decimal GB for the store and its SQLite sidecars combined.
+The limit is 50 decimal GB for the main database file. The `-wal` and `-shm`
+sidecars are not counted, because a long read can inflate the WAL for a while.
 The collector persists the queue and can wait through API outages. The
 collector's final full-store replay ran at 6,586 decks/s (75.1% of the former
 collector in the unpaced test). It exceeded the 5,000 decks/s threshold used
