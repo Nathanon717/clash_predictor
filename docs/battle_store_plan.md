@@ -38,18 +38,13 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Phase 6 in progress, steps 4?5. The handoff count called for a fresh session. The study changes and sharded checker are committed, and all 327 pytest tests passed in three disjoint groups. Mode-capture player order, the bot extract and the owner's retrieval pool passed their store smoke checks. The mode and league study checks are in the detached smoke job. The documented broad audit replay matched its published deck-row hash. No data has been deleted and the Ranked crawl has not started.
+BLOCKED: May the 94 old data files listed in `.test-tmp/cleanup/delete-inventory.tsv` (57,652,694,759 bytes) be deleted?
 
-The backup is `E:/Backups and Storage/clash-battle-store-20261224/battles.sqlite3` (7,207,931,904 bytes). Detached PID 4340 verifies both databases, backup first, with three read-only shards each. See `.test-tmp/cleanup/import-checks.log` and the shard logs and reports alongside it. If interrupted, resume from the repo root with `python -u -c "import runpy; runpy.run_path('.test-tmp/cleanup/import_checks.py')"`. The supervisor validates complete coverage and writes `backup-combined.json` and `live-combined.json`. Detached study PID 29880 logs to `.test-tmp/cleanup/study-checks.log`.
+Phase 6 steps 1-5 are done and committed. Only step 6 remains, and it needs the user's own approval. The inventory's SHA-256 is `393a2fbebc66b24e075b0ef35542c59ff2af24b7e7581af0ce3615fd31226ffc`. It covers the old crawl states and locks, the raw observation files, and the `.tmp` leftover (a truncated copy of the broad crawl, 1,294,029 matching rows).
 
-The exact 94 deletion candidates and byte sizes are in `.test-tmp/cleanup/delete-inventory.tsv` (SHA-256 `393a2fbebc66b24e075b0ef35542c59ff2af24b7e7581af0ce3615fd31226ffc`). They total 57,652,694,759 bytes. The temporary gzip is a truncated copy of the broad crawl with 1,294,029 matching complete rows. The pre-cleanup inventory measured 65,435,312,289 bytes before the local audit replay export. The prior import recorded 8,432 differing rows, each differing on the two participants' names and clans, with zero training-field differences.
+The import check passed on 24 December 2026 for all 56 crawls, on both the live store and the backup at `E:/Backups and Storage/clash-battle-store-20261224/battles.sqlite3` (7,207,931,904 bytes, 14,259,543 decks). 8,432 rows differ, only in the participants' names and clans, and none in training fields. `data/` measured 65,435,312,289 bytes before cleanup. All study smoke checks passed.
 
-Wait for the detached checks, then record their totals and stop at step 5 as BLOCKED for explicit deletion approval. Include the inventory and backup location in that handoff and state that a Ranked crawl may be writing to the store when step 6 resumes. The orchestrator owns starting that crawl after the BLOCKED handoff.
-
-```load
-run git status --short
-run tail -n 12 .test-tmp/cleanup/import-checks.log .test-tmp/cleanup/study-checks.log
-```
+The indefinite crawl `ranked_20261224` may be writing to the store when step 6 resumes: do not stop it, move the store or change its schema, and commit code changes without assuming the store is idle.
 
 ## Global context
 
