@@ -101,6 +101,46 @@ in the repository, and the numbers count misses from four reveals on.
   reveals, because the pool holds decks from the same days as the training
   deck. Hold out later days to simulate them better.
 
+## Can an additive model be the last rung?
+
+Plan, 24 December 2026, fixed before any of these rungs was scored. The
+nearest decks lost to the MLP by about 7 points of miss recall. That leaves
+open whether the MLP's hidden layers matter, or whether any model that adds
+up evidence card by card would do as well. Each rung below replaces the MLP
+at the end of the chain, on the same validation contexts.
+
+| Last rung | How it combines the reveals, tower and mode |
+| --- | --- |
+| Popularity | Ignores the reveals |
+| Naive Bayes | Adds one log-odds term per reveal, each counted on its own |
+| Linear | Logistic regression, the same kind of terms fitted jointly |
+| MLP | The mode-aware MLP. Hidden layers let one card's effect depend on the others |
+
+- The linear rung is the MLP's network without hidden layers, trained with
+  Baseline v1's budget and mode embedding. Its 224-wide embedding exceeds the
+  211-token vocabulary, so it can represent any logistic regression on these
+  inputs. Learning rates 0.003, 0.01, 0.03 and 0.1 are screened on seed 11
+  by validation Mean Recall@H, as the MLP's were, then seeds 22 and 33 run.
+- Naive Bayes adds one to every count. Reveals and towers never seen in
+  training add nothing. It counts the MLP's 553,654 training decks. A second
+  copy counts all 2,301,117 pool decks, as a deployed one would.
+- **Primary endpoint:** validation miss recall, MLP minus naive Bayes and
+  MLP minus linear. Learned rungs average three seeds. The intervals are
+  owner-clustered 95% intervals. With a margin of one point of miss recall,
+  about 0.14 points overall, a rung **matches the MLP** if the upper bound
+  is below 1. The **MLP is clearly better** if the lower bound is above 1.
+  Otherwise the result is unresolved.
+- The step from naive Bayes to linear measures the cost of counting the same
+  evidence twice. The step from linear to the MLP measures what the hidden
+  layers add. Chain Mean Recall@H with strict backoff and k = 1 is secondary.
+- This is development on the validation fold, which also chose the MLP's
+  learning rate. Run a fresh test only if a rung matches the MLP.
+
+```sh
+python -m experiments.additive_rungs fit
+python -m experiments.additive_rungs compare
+```
+
 ## Related ideas
 
 - **Backoff and smoothing** in n-gram language models use exact counts where

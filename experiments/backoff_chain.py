@@ -116,10 +116,13 @@ def miss_recall(recall, missed):
 
 
 def prepare(device):
-    """Packed training-period pool and validation contexts. Rebuilt when the source pool changes."""
+    """Packed training-period pool, the MLP's training decks and validation contexts.
+
+    Rebuilt when the source pool changes.
+    """
     path, vocab = OUT / "validation.npz", vocabulary()
     stat = mode_scale.POOL.stat()
-    stamp = f"1:{stat.st_size}:{stat.st_mtime_ns}:{EVAL_SEED}:{EVAL_DRAWS}:{vocab.metadata()['mapping_sha256']}"
+    stamp = f"2:{stat.st_size}:{stat.st_mtime_ns}:{EVAL_SEED}:{EVAL_DRAWS}:{vocab.metadata()['mapping_sha256']}"
     if path.exists():
         with np.load(path) as saved:
             if saved["stamp"].item() == stamp:
@@ -133,11 +136,12 @@ def prepare(device):
     times = data.corpus.data["time"]
     if times[view.indices].max() >= times[data.val.indices].min():
         raise ValueError("retrieval pool overlaps the validation period")
-    packed = PackedDecks(view, "default", vocab)
-    if len(packed.rows) != len(view):
+    packed, train = PackedDecks(view, "default", vocab), PackedDecks(data.train, "default", vocab)
+    if len(packed.rows) != len(view) or len(train.rows) != len(data.train):
         raise ValueError("unsupported cards in the retrieval pool")
     owners = data.corpus.data["owner"][data.val.indices]
     out = dict(stamp=stamp, rows=packed.rows, row_modes=game_mode_ids(view), modes=game_mode_ids(data.val),
+               train_rows=train.rows, train_modes=game_mode_ids(data.train),
                groups=np.unique(owners, return_inverse=True)[1])
     pool = Pool(out["rows"], out["row_modes"], vocab.size, device)
     for r, x, y in data.contexts("val"):
@@ -149,15 +153,17 @@ def prepare(device):
 
 
 def evaluate(data, vocab, arms, device):
-    """Recall@H by arm, deck and reveal count.
+    """Recall@H by arm, deck and reveal count, and the part of it from misses.
 
     arms(r, cards_and_tower, modes, rungs, matches, nearest) returns one list of
     score arrays per arm. Recall is averaged over each list, for example over seeds.
+    Both results map each arm to a (decks, 7) array. The second averages recall
+    times the miss indicator over each deck's contexts; see from_misses.
     """
     pool = Pool(data["rows"], data["row_modes"], vocab.size, device)
     candidates = LabelSpace(vocab, "default").torch_candidates(device)
     ties = torch.as_tensor(np.argsort(vocab.tokens), device=device)
-    decks, recalls = len(data["modes"]), {}
+    decks, recalls, on_misses = len(data["modes"]), {}, {}
     for r in REVEALS:
         x, y = data[f"x{r}"].astype(np.int64), torch.as_tensor(data[f"y{r}"].astype(np.int64), device=device)
         modes = np.repeat(data["modes"], len(x) // decks)
@@ -177,13 +183,24 @@ def evaluate(data, vocab, arms, device):
                           votes[3] * allowed / matches[3][:, None])
             for name, runs in scored.items():
                 tops.setdefault(name, []).append(torch.stack([top_cards(p, 8 - r, ties) for p in runs]))
+        missed = torch.cat(missed)[inverse].cpu().numpy()
+        if not np.array_equal(missed, data[f"missed{r}"]):
+            raise ValueError("saved misses disagree with the pool")
         for name, parts in tops.items():
             runs = torch.cat(parts, dim=1)
             score = 100 * sum(hits(top[inverse], y) for top in runs).cpu().numpy() / len(runs)
             recalls.setdefault(name, np.empty((decks, 7)))[:, r - 1] = score.reshape(decks, -1).mean(axis=1)
-        share = 100 * torch.cat(missed)[inverse].float().mean().item()
-        print(f"  {r} revealed: {len(queries):,} distinct queries, {share:.1f}% missed", flush=True)
-    return recalls
+            on_misses.setdefault(name, np.empty((decks, 7)))[:, r - 1] = (score * missed).reshape(decks, -1).mean(axis=1)
+        print(f"  {r} revealed: {len(queries):,} distinct queries, {100 * missed.mean():.1f}% missed", flush=True)
+    return recalls, on_misses
+
+
+def from_misses(on_misses, data):
+    """Per-deck miss recall from evaluate's miss parts, weighted as in miss_recall."""
+    share = np.mean([data[f"missed{r}"].mean() for r in REVEALS])
+    if not share:
+        raise ValueError("every context matches the pool")
+    return on_misses.mean(axis=1) / share
 
 
 def earlier_route(r, rungs, matches, p):
@@ -227,7 +244,7 @@ def cross_fit(recalls, groups):
 
 def compare(device="cuda"):
     data, vocab = prepare(device)
-    recalls = evaluate(data, vocab, study_arms(mode_models(vocab, device), device), device)
+    recalls, _ = evaluate(data, vocab, study_arms(mode_models(vocab, device), device), device)
     recalls["chain, k cross-fitted"] = cross_fit(recalls, data["groups"])
     reference, summary = recalls["earlier route"], {}
     print("\nValidation Mean Recall@H %, change from the earlier route with a paired owner-clustered 95% interval")

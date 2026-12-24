@@ -24,17 +24,18 @@ def reference(seed):
     return baseline.OUT / "models" / f"{baseline.key(V1)}_s{seed}.pt"
 
 
-def check_model(data, meta, variant, lr, seed):
+def check_model(data, meta, variant, lr, seed, cfg=None):
+    cfg = cfg or V1  # read at call time, so a patched V1 applies
     expected = dict(game_mode=variant, lr=lr, seed=seed, task="multilabel", mask_seed=0,
-                    embed_dim=V1["embed"], hidden=V1["hidden"], dropout=V1["dropout"],
-                    batch=V1["batch"], epochs=baseline.EPOCHS, evo_mode="default",
+                    embed_dim=cfg["embed"], hidden=cfg["hidden"], dropout=cfg["dropout"],
+                    batch=cfg["batch"], epochs=baseline.EPOCHS, evo_mode="default",
                     mapping_sha256=data.vocab.metadata()["mapping_sha256"],
                     train_sha256=view_digest(data.train), validation_sha256=view_digest(data.val))
     for k, v in expected.items():
         if meta.get(k) != v:
             raise ValueError(f"{variant or 'baseline'} seed {seed} differs on {k}")
-    training = dict(optimizer=V1["optimizer"], weight_decay=V1["weight_decay"], schedule=V1["schedule"],
-                    warmup_steps=V1["warmup"], masks_per_deck=baseline.MASKS, monitor="val_loss")
+    training = dict(optimizer=cfg["optimizer"], weight_decay=cfg["weight_decay"], schedule=cfg["schedule"],
+                    warmup_steps=cfg["warmup"], masks_per_deck=baseline.MASKS, monitor="val_loss")
     if any(meta["training"][k] != v for k, v in training.items()):
         raise ValueError(f"{variant or 'baseline'} seed {seed} has different training settings")
 
