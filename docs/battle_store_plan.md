@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 5
+Next: Phase 6
 
 ## Global context
 
@@ -109,22 +109,12 @@ Next: Phase 5
 - The profile led to reuse of compressed sighting metadata and parsed battle timestamps. One 32 MiB SQLite cache trial reached 6,924 decks/s. The reported final results use the default cache.
 - Temporary store copies and the replay worktree were removed. The indefinite Ranked crawl remains for the orchestrator after the plan is complete.
 
-### 5. A test crawls its own data [in progress]
+### 5. A test crawls its own data [done]
 
-**Outcome:** A test is defined by crawl settings and a size. Running it crawls, scores every given model on the same decks, and logs the result.
-
-**Steps:**
-1. Record the newest battle time of the source dataset in every new checkpoint. Use the whole file, validation and test folds included, since those also shaped the model. Retrieval pools have the same value from their export. For older artifacts, work it out from the dataset they name, or require it as an argument.
-2. Add the Python API and an `exp.py` command, along the lines of `evaluate([candidate, baseline], FreshTest(modes=["ranked", "ladder"], size=50_000))`. It must accept retrieval and hybrid predictors as well as checkpoints.
-3. The crawl is an ordinary one named for the test, limited to battles after the latest cutoff among everything being scored. Its decks stay in the store and can be trained on afterwards.
-4. Score the crawl's sightings, including decks the store already had, and report how many those were. `size` is the number of decks to score, so it counts sightings here, unlike `--target`.
-5. Require a baseline. Use the existing contexts and Mean Recall@H, with paired intervals clustered by player (`clash_predictor/experiments/comparison.py`). Report the overall result, over all scored decks as crawled, and each mode.
-6. Append to a log file tracked by git: a line when the test starts (settings, models and their hashes, cutoff, what is being compared) and one when it ends, including failures. Aggregate numbers only.
-7. If the crawl ends short of `size`, stop without scoring and say so. Resuming the test continues the same crawl.
-
-**Verify:** `python -m pytest` passes with a fake API, including: decks at or before the cutoff are never scored, a missing cutoff is refused, a failed test is logged, and an interrupted test resumes. One live test of 5,000 decks compares two existing models end to end and appears in the log.
-
-**Implementer notes:** `experiments/confirm_dec17.py` does most of the scoring already: contexts, several arms, paired intervals and the refusal to run from a dirty tree. That refusal must ignore the test log itself, or the start line would block resuming. The collector's start filter includes its bound, so a battle exactly at the cutoff would pass it. The test must work while another crawl writes to the store. The user chose a normal crawl on purpose: do not cap decks per player, because clustering by player already keeps repeats from creating false certainty. Scores from different crawls are not comparable, so never print an old test's score beside a new one as if they were. The fixed validation set stays the tool for everyday tuning.
+- `exp.py fresh-test` and `clash_predictor/experiments/fresh_test.py` compare checkpoints, retrieval pools and hybrids on the same sightings with paired player-clustered intervals. New checkpoint cutoffs cover the whole source corpus.
+- All 331 tests passed in three disjoint pytest groups. The fake API verified strict cutoff exclusion, missing-cutoff failure logging, known-deck sightings and resume after interruption, API failure and exhaustion.
+- The live test used seed-11 Baseline v1 and the mode-aware embedding MLP selected at learning rate 0.003. Both checkpoint metadata files matched each other and the reconstructed training and validation fingerprints. The whole source pool, including held-out folds, set their legacy cutoff to 2026-12-17 12:35:05.973 UTC.
+- The sandboxed attempt timed out with zero sightings. The same crawl resumed with network access and a cached catalogue, scoring all 5,000 decks (4,748 Ranked, 252 Trophy Road, 121 previously known). Mean Recall@H rose by 1.01 percentage points overall (paired 95% CI +0.72 to +1.29). Start, timeout, resume and completion are in `experiments/fresh_tests.jsonl`.
 
 ### 6. Sealing and the old files are gone
 
