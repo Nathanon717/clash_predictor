@@ -369,14 +369,33 @@ class BattleStore:
             deck.update(_decompress(sighting, dictionary))
         return deck
 
-    def iter_observations(self, crawl_id=None, *, batch_size=1000):
+    def export_limits(self, names):
+        """Capture the deck limit and named crawl prefixes in one short read."""
+        self._db.execute("BEGIN")
+        try:
+            last_deck_id, = self._db.execute("SELECT coalesce(max(deck_id), 0) FROM decks").fetchone()
+            crawls = {}
+            for name in names:
+                row = self._db.execute("SELECT crawl_id, sightings FROM crawls WHERE name = ?",
+                                       (name,)).fetchone()
+                if row is None:
+                    raise ValueError(f"unknown crawl: {name}")
+                crawls[name] = row
+            return last_deck_id, crawls
+        finally:
+            self._db.rollback()
+
+    def iter_observations(self, crawl_id=None, *, batch_size=1000, through=None):
         """Stream a fixed prefix in insertion or crawl sighting order.
 
         An unscoped read returns immutable deck observations without sighting
-        fields. Finish each SELECT before yielding so slow readers release WAL.
+        fields. An explicit prefix ends at the given deck ID or sighting sequence.
+        Finish each SELECT before yielding so slow readers release WAL.
         """
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        if through is not None and (type(through) is not int or through < 0):
+            raise ValueError("through must be a nonnegative integer")
         if crawl_id is None:
             limit, = self._db.execute("SELECT coalesce(max(deck_id), 0) FROM decks").fetchone()
             query = """SELECT deck_id, NULL, codec, payload, NULL FROM decks
@@ -393,6 +412,8 @@ class BattleStore:
                        WHERE s.crawl_id = ? AND s.seq > ? AND s.seq <= ?
                        ORDER BY s.seq LIMIT ?"""
             prefix = (crawl_id,)
+        if through is not None:
+            limit = min(limit, through)
         after = 0
         while after < limit:
             rows = self._db.execute(query, (*prefix, after, limit, batch_size)).fetchall()

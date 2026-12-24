@@ -478,6 +478,27 @@ and unavailable fields to identify those gaps. Historical header labels and
 counts can disagree with the rows. The inspection command reads the files
 without changing them, and keeps header coverage scoped to the source crawl.
 
+### Export training data from the battle store
+
+```bash
+python exp.py export --mode ranked --league 3 --out ranked_l3.json.gz
+python exp.py export --crawl first_run --crawl second_run --out combined.json.gz
+python exp.py export --repeat combined.json.gz --out combined_copy.json.gz
+```
+
+By default, export reads `data/datasets/battles.sqlite3`. Use `--store` for
+another database. You can combine the population filters with `--crawl`.
+With crawls selected, export follows the order of the arguments and each
+crawl's sightings, keeping the first sighting of each deck. Without a crawl
+filter, export follows deck insertion order.
+
+Use `--catalogue` with the full ID of a cached snapshot to project with its
+cards and numeric evolution levels. Without a snapshot, export defaults to
+the pinned vocabulary and observed names. The header records the projection,
+resolved filters, deck and crawl limits, row checksum and newest exported
+battle time. Repeating an export uses those limits even after more data is
+collected. Give each export a new output filename.
+
 ### Offline preparation
 
 Rebuild a training gzip offline using the `source_path` reported by collection.

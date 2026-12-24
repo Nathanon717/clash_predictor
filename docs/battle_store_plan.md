@@ -38,7 +38,7 @@
 > Begin your final response by repeating 1-4 for each time you did the check, and if there was
 > a time that you failed to check.
 
-Next: Phase 3
+Next: Phase 4
 
 ## Global context
 
@@ -65,6 +65,8 @@ Next: Phase 3
 
 - [Phase 2] Keep the legacy raw files and states until the approved cleanup. The import verification report, including difference counts and examples needed before deletion, is git-ignored at `data/datasets/battles.sqlite3.legacy-check.json`.
 
+- [Phase 3] Training exports carry `newest_battle_time` for the latest row actually emitted, or null when none has a timestamp.
+
 ## Phases
 
 > Tag a phase `[in progress]` when you start it, `[done]` when its Verify
@@ -88,18 +90,10 @@ Next: Phase 3
 - The check found 8,432 differing rows. Each of `player.name`, `player.clan`, `opponent.name`, and `opponent.clan` differed on 8,432 rows. Zero differences affected training fields.
 - The 70,000-row `league_timing` check matched every row and fetched-player list. Repeating the import left the temporary database byte-for-byte identical. An interruption during duplicate comparison rolled back its batch and resumed from the last committed sighting. The full pytest suite passed.
 
-### 3. Training files are exports from the store
+### 3. Training files are exports from the store [done]
 
-**Outcome:** One command writes a training file from the store, chosen by filters, by crawl, or both. The same export can be repeated later even though the store has grown.
-
-**Steps:**
-1. Add an export command that reuses the selection rules in `clash_predictor/data/population.py` and the projection in `observations.py` and `preparation.py` beside it. Keep the current training file format, so training, benchmarks and retrieval need no change.
-2. Record in the metadata the filters, the crawls, the last deck and the last sighting included, the row checksum and the newest battle time in the file.
-3. Allow repeating an export from a training file's own metadata.
-
-**Verify:** `python -m pytest` passes. Exports of `ladder_20261217`, `ranked_20261217` and `leagues_L1` give the same `deck_rows_sha256` as the existing files. Adding decks and sightings to a test store, including new sightings of old decks, does not change a repeated export.
-
-**Implementer notes:** Write test exports to new names, never over the existing training files. Row order affects the checksum, so per-crawl exports follow sighting order. `leagues_L*` files are six runs in sequence. Old files were projected with the catalogue snapshot named in their metadata; use that one when comparing. A mismatch is accepted only if every differing row is one of the differences counted during import; anything else is a bug to fix. Read in batches instead of one long transaction, which would keep a running crawl's WAL from being cleared.
+- `exp.py export` in `clash_predictor/data/battle_export.py` pins the deck and sighting limits. Crawl arguments are processed in order and each deck uses its first sighting across them. Replay checks the source and training row digests before publishing.
+- The full suite passed 334 tests. The ladder, Ranked and six-run League 1 exports matched all three legacy training checksums exactly using their recorded catalogue snapshot. Scoped and unscoped replay matched after adding new decks and sightings of existing decks.
 
 ### 4. Crawls write to the store
 

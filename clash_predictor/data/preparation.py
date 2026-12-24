@@ -110,6 +110,11 @@ def add_arguments(parser):
     population.add_arguments(parser)
     parser.add_argument("--catalogue", default="source",
                         help="source, none, or the full ID of a cached catalogue snapshot")
+    add_projection_arguments(parser)
+    parser.add_argument("--replace", action="store_true", help="replace an existing output")
+
+
+def add_projection_arguments(parser):
     parser.add_argument("--vocab",
                         help="catalogue (default with a snapshot), pinned (default without one), "
                              "or path to an ordered vocabulary or cards.json file")
@@ -121,7 +126,17 @@ def add_arguments(parser):
                         help="prefer observed names or names from the selected snapshot "
                              "(default catalogue with the catalogue vocabulary, otherwise observed)")
     parser.add_argument("--dedupe", action="store_true", help="collapse identical compositions")
-    parser.add_argument("--replace", action="store_true", help="replace an existing output")
+
+
+def resolve_projection(snapshot, args):
+    vocab, variants, names = projection_defaults(snapshot, args.vocab, args.variants, args.names)
+    if names == "catalogue" and snapshot is None:
+        raise ValueError("--names catalogue requires a catalogue snapshot")
+    if vocab == "catalogue":
+        mapping = catalogue_mapping(snapshot, variants)
+    else:
+        mapping = PINNED_MAPPING if vocab == "pinned" else load_mapping(vocab)
+    return mapping, variants, names
 
 
 def run(args):
@@ -147,13 +162,7 @@ def _prepare(args, selection, source, output, meta, observations, db):
         raise ValueError(f"expected source observations with schema {SOURCE_SCHEMA}")
     catalogue_id = meta["catalogue_snapshot_id"] if args.catalogue == "source" else args.catalogue
     snapshot = None if catalogue_id in (None, "none") else load_snapshot(catalogue_id)
-    vocab, variants, names = projection_defaults(snapshot, args.vocab, args.variants, args.names)
-    if names == "catalogue" and snapshot is None:
-        raise ValueError("--names catalogue requires a catalogue snapshot")
-    if vocab == "catalogue":
-        mapping = catalogue_mapping(snapshot, variants)
-    else:
-        mapping = PINNED_MAPPING if vocab == "pinned" else load_mapping(vocab)
+    mapping, variants, names = resolve_projection(snapshot, args)
     stage = TrainingStage(db, args.dedupe)
     db.execute("CREATE TABLE identities (id TEXT PRIMARY KEY)")
     digest = hashlib.sha256()

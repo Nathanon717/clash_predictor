@@ -450,7 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="Print the full evaluation report as JSON")
     sp.set_defaults(func=cmd_eval)
 
-    from clash_predictor.data import collection, inspection, preparation
+    from clash_predictor.data import battle_export, collection, inspection, preparation
     sp = sub.add_parser("collect", help="Crawl battle logs and save observations and decks")
     collection.add_arguments(sp)
     sp.set_defaults(func=collection.run)
@@ -461,6 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("prepare", help="Build a training dataset from saved observations")
     preparation.add_arguments(sp)
     sp.set_defaults(func=preparation.run)
+
+    sp = sub.add_parser("export", help="Build a repeatable training dataset from the battle store")
+    battle_export.add_arguments(sp)
+    sp.set_defaults(func=battle_export.run)
 
     sp = sub.add_parser("inspect", help="Audit saved observations or training decks offline")
     inspection.add_arguments(sp)
