@@ -10,6 +10,14 @@ decks were filtered out. Each row tracks the player's latest known name,
 clan, mode, Ranked league, Trophy Road arena and trophies, and the last
 successful log fetch. An empty log counts as a successful fetch.
 
+Last seen means the newest battle the player appears in. Profile and selection
+fields each retain their own source time and use the newest applicable value,
+with deterministic ties for out-of-order imports. A named participant with no
+clan clears the previous clan. Observations without a name leave both fields
+alone. Trophy Road trophies come from the participant's starting trophies,
+and arena comes from that battle. Both fields can be used to select players
+for a crawl. A failed request leaves the last successful fetch time intact.
+
 Each SQLite connection belongs to one thread. Use a read-only connection for
 study scripts and read the live store in short batches. The collector can
 write while those scripts read. Use the store's backup command for a
@@ -64,10 +72,20 @@ queue sequence, player tag, and recorded fetch time. A null fetch time means the
 legacy queue did not record one. The bot study and mode capture read this archive
 in queue order to reproduce their historical player samples.
 
+Keep the pre-cleanup store backup beside the fetched-player archive. Its
+SHA-256 was verified before the queue removal and matched the pre-migration
+snapshot that passed `quick_check` on C:.
+
+```text
+258E335D51AF8F1B7AD44168BCAA5ADCC055BBEF2D07A868FA534393E40EDDF1
+```
+
 The interrupted `ranked_20261224` record now has a finish time taken from its
 last recorded fetch. Its stats retain the request counters, player outcomes,
 population coverage, and elapsed time. The cleanup preserved the deck,
-sighting, and crawl counts and left freed pages available for SQLite to reuse.
+sighting, and crawl counts at 30,743,797, 31,559,489, and 73 respectively.
+SQLite's `quick_check` passed on the live store after cleanup. Freed pages
+remain available for SQLite to reuse.
 
 `data/` measured 65,435,312,289 bytes before deletion. Subtracting the approved
 deletions leaves 7,782,617,530 bytes before intervening growth. The later
